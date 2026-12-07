@@ -5762,7 +5762,7 @@ def generate_location_anchors(project_id: int, body: dict = None):
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
         sm = dict(p.source_meta or {})
-        locs = list(sm.get("locations") or [])
+        locs = [dict(x) if isinstance(x, dict) else x for x in (sm.get("locations") or [])]
         if not locs:
             raise HTTPException(status_code=422, detail="当前项目暂无场景圣经，请先运行 AI 生成短剧剧本提取核心场景。")
         vc = _project_visual_constitution(p)
@@ -5807,8 +5807,10 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 loc["image_key"] = "mock/location_%s.png" % (lid or "01")
                 loc["style_key"] = style_key
             generated += 1
+        from sqlalchemy.orm.attributes import flag_modified
         sm["locations"] = locs
         p.source_meta = sm
+        flag_modified(p, "source_meta")
         s.commit()
     return {"generated": generated, "locations": locs, "real": real_mode}
 

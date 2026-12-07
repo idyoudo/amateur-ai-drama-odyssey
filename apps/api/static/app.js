@@ -6363,6 +6363,52 @@ function profileUpdatePreview() {
     else if (key.startsWith("sk-ws-") || url.includes("aliyuncs.com") || url.includes("volces.com")) bm.value = "payg";
   }
 }
+const PROFILE_STAGE_GUIDES = {
+  dashscope_payg: {
+    stage: "全流程保底主方案（M2 剧本 + M3 定妆 + M4 关键帧 + M5 80% 常规视频 + M7 情感配音）",
+    how: "填阿里云百炼按量通用 Key（sk- 或 sk-ws-）和业务空间/官方 Base URL，系统自动拆成文本与视频双端点。",
+    next: "作为主方案激活生效（建议默认勾选「立即生效」），1 个 Key 就能跑通整集。",
+  },
+  dashscope_token_plan: {
+    stage: "交互式调试备用通道（与按量通用完全同协议，扣 Token Plan 套餐 Credits）",
+    how: "填百炼 Token Plan 专属 Key（sk-sp-）和 token-plan.cn-beijing.maas.aliyuncs.com。",
+    next: "建议存为「备用方案」，正式批量跑剧切按量通用，交互调试时一键切换。",
+  },
+  volcengine: {
+    stage: "M5 黄金 3 秒钩子 / 近景飙戏对白 / 2–3 人同框对手戏（红果爆款主力底座）",
+    how: "在火山方舟控制台开通 Seedance 2.0/2.5 接入点，粘贴 API Key，模型名填推理接入点 ID 或 doubao-seedance-2-0-pro。",
+    next: "建议「不勾选立即生效」（保留百炼做主方案），保存后在下方混编路由把「近景情绪对白」和「多人同框」指向本方案即可。",
+  },
+  kling_official: {
+    stage: "M5 打斗、奔跑、推搡、追逐等大动作物理镜（肢体受力最稳、不易穿模）",
+    how: "填可灵开放平台 API Key（支持直接填 Bearer Token，或按 AccessKey:SecretKey 格式填，系统自动签 JWT）。",
+    next: "建议「不勾选立即生效」，保存后在下方混编路由把「大动作物理 / 打斗奔跑」指向本方案即可。",
+  },
+  vidu_official: {
+    stage: "M5 多人同框对手戏（最多 7 张参考图绑定，2–3 人同框不换脸不串人）",
+    how: "填生数 Vidu 开放平台 API Key（官方 Token 鉴权），默认地址 https://api.vidu.cn/ent/v2。",
+    next: "建议「不勾选立即生效」，保存后在下方混编路由把「多人同框对手戏」指向本方案即可。",
+  },
+  google_gemini: {
+    stage: "M5 海外出海短剧（TikTok / ReelShort）近景飙戏与写实电影特写（原生 48kHz 音画）",
+    how: "填 Google AI Studio / Gemini API Key（AIza...），需服务器可访问 googleapis.com。",
+    next: "建议「不勾选立即生效」，保存后在下方混编路由把「黄金 3 秒 / 近景情绪对白」指向本方案即可。",
+  },
+  gateway_302: {
+    stage: "1 个聚合 Key 体验多家顶流模型（免逐家注册充值）",
+    how: "填 302.AI API Key，模型名按 302 文档填写即可。",
+    next: "可作为主方案或专项混编方案使用。",
+  },
+  custom: {
+    stage: "自定义 OpenAI 兼容或自托管模型服务",
+    how: "填入服务商的 Base URL、API Key 与对应模型名，保存后点「测试连通」确认即可。",
+    next: "可切为主方案，或在下方混编路由绑定到任意镜头档位。",
+  },
+};
+function _profileGuideHtml(key) {
+  const g = PROFILE_STAGE_GUIDES[key] || PROFILE_STAGE_GUIDES.custom;
+  return `<b>适用环节：</b>${esc(g.stage)}<br><b>怎么填：</b>${esc(g.how)}<br><b>保存后怎么做：</b>${esc(g.next)}`;
+}
 function profileApplyTemplate(tplId) {
   const t = ((MODELS.data || {}).profile_templates || []).find(x => x.id === tplId);
   if (!t) return;
@@ -6378,6 +6424,14 @@ function profileApplyTemplate(tplId) {
   set("#pf_m_video", m.video || "");
   set("#pf_m_tts", m.tts || "");
   set("#pf_note", t.note || "");
+  const gb = $("#pf_guide_box");
+  if (gb) gb.innerHTML = _profileGuideHtml(tplId);
+  // 专精视频模板默认不覆盖当前主方案（存为备用给混编路由使用）
+  const act = $("#pf_activate");
+  const hasActive = ((MODELS.data || {}).profiles || []).some(p => p.active);
+  if (act && hasActive) {
+    act.checked = (tplId === "dashscope_payg");
+  }
   profileUpdatePreview();
 }
 function openProfileModal(id, isCopy) {
@@ -6412,10 +6466,13 @@ function openProfileModal(id, isCopy) {
       <button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
     <div class="mbody"><div class="stack">
       ${!editing && templates.length ? `<div>
-        <small class="muted" style="display:block;margin-bottom:6px">快速套用平台模板（自动带出推荐 Base URL 与模型名，再填 Key 即可）</small>
+        <small class="muted" style="display:block;margin-bottom:6px">快速套用平台模板（点一下自动带出推荐 Base URL、模型名与使用说明，再填 Key 即可）</small>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           ${templates.map(t => `<button type="button" class="btn ghost sm" onclick="profileApplyTemplate('${esc(t.id)}')">${esc(t.name)}</button>`).join("")}
         </div></div>` : ""}
+      <div id="pf_guide_box" style="font-size:var(--fs-meta);line-height:1.7;padding:9px 12px;border:1px solid var(--accent-line);background:var(--accent-soft);border-radius:var(--radius-md);color:var(--ink-2)">
+        ${_profileGuideHtml(editing ? (init.vendor === "volcengine" ? "volcengine" : init.vendor === "kling" ? "kling_official" : init.vendor === "vidu" ? "vidu_official" : init.vendor === "google" ? "google_gemini" : init.billing_mode === "token_plan" ? "dashscope_token_plan" : "dashscope_payg") : "dashscope_payg")}
+      </div>
       <input type="hidden" id="pf_vendor" value="${esc(init.vendor)}">
       <div class="prov-form-grid">
         <label class="fld"><small>方案名称（每条方案只生成 1 条记录）</small>
@@ -6601,6 +6658,83 @@ async function saveGlobalRoutingPolicy() {
     await reloadModels();
   } catch (e) { toast("保存失败：" + e.message); }
 }
+async function applyResearchPlan(plan) {
+  const profiles = (MODELS.data || {}).profiles || [];
+  const findReady = (matchFn) => profiles.find(p => p.api_key_set && (p.models || {}).video && matchFn(p));
+  const seedance = findReady(p => p.vendor === "volcengine" || /seedance|volces/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
+  const kling = findReady(p => p.vendor === "kling" || /kling/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
+  const vidu = findReady(p => p.vendor === "vidu" || /vidu/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
+  const veo = findReady(p => p.vendor === "google" || /veo|googleapis/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
+  if (plan === "A") {
+    try {
+      await api("/api/models/routing-policy", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: false, tier_takes: { standard: 1, dialogue_closeup: 1, action: 1, multi_character: 1 } }),
+      });
+      toast("已套用方案 A：百炼 1-Key 保底快跑版（¥50–120/集）");
+      await reloadModels();
+    } catch (e) { toast("套用失败：" + e.message); }
+    return;
+  }
+  if (plan === "B") {
+    const missing = [];
+    if (!seedance) missing.push("火山方舟 Seedance 2.0");
+    if (!kling) missing.push("可灵 Kling 3.0");
+    if (!seedance && !kling && !vidu) {
+      toast("方案 B 至少需要先录入 1 家专精模型 Key（推荐先填火山方舟 Seedance 或可灵 Kling）");
+      openProfileWithTemplate("volcengine");
+      return;
+    }
+    try {
+      await api("/api/models/routing-policy", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          tier_profiles: {
+            standard: null,
+            dialogue_closeup: seedance ? seedance.id : null,
+            action: kling ? kling.id : null,
+            multi_character: vidu ? vidu.id : (seedance ? seedance.id : null),
+          },
+          tier_takes: { standard: 1, dialogue_closeup: 2, action: 2, multi_character: 1 },
+        }),
+      });
+      toast(missing.length
+        ? `已启用方案 B 混编（已自动绑定可用专精模型；后续补齐 ${missing.join(" / ")} 后再点一次即可满配）`
+        : "已满配启用方案 B：国内爆款混编精品版（¥150–350/集）");
+      await reloadModels();
+    } catch (e) { toast("套用失败：" + e.message); }
+    return;
+  }
+  if (plan === "C") {
+    if (!veo) {
+      toast("方案 C 需要先录入 Google Veo 3.1 Key，已为你打开预填模板");
+      openProfileWithTemplate("google_gemini");
+      return;
+    }
+    try {
+      await api("/api/models/routing-policy", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          tier_profiles: {
+            standard: null,
+            dialogue_closeup: veo.id,
+            action: kling ? kling.id : veo.id,
+            multi_character: veo.id,
+          },
+          tier_takes: { standard: 1, dialogue_closeup: 2, action: 1, multi_character: 1 },
+        }),
+      });
+      toast("已启用方案 C：海外出海精品版（Google Veo 3.1）");
+      await reloadModels();
+    } catch (e) { toast("套用失败：" + e.message); }
+  }
+}
+function scrollToRoutingCard() {
+  const el = $("#routing_policy_card");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 function renderModels() {
   const d = MODELS.data || {};
   const config = d.config || {}, providers = d.providers || {}, profiles = d.profiles || [];
@@ -6675,7 +6809,73 @@ function renderModels() {
   </div>`;
   const rp = d.routing_policy || {};
   const rTiers = d.routing_tiers || [];
-  const routingSection = `<div class="card" style="margin-bottom:16px">
+  const step1Done = coreCount === coreKinds.length && !!activeProfile;
+  const specialistProfs = profiles.filter(p => p.api_key_set && (p.models || {}).video && p.vendor !== "dashscope");
+  const step2Done = specialistProfs.length > 0;
+  const step3Done = !!rp.enabled && Object.values(rp.tier_profiles || {}).some(v => !!v);
+  const guideCard = `<div class="card" style="margin-bottom:16px">
+    <div class="model-kind-head">
+      <div class="mk-title">${ico("doc")}<div><b>3 步配齐短剧模型（一眼看懂 · 不用一次配全）</b>
+        <span>先把 1 套主方案跑通，再按想拉高的画面短板补 1–2 个专精 Key，系统自动按镜头分派并控预算</span></div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${canEdit ? `<button class="btn ghost sm" onclick="applyResearchPlan('A')" title="单主方案低成本快跑">套用方案 A · 百炼快跑</button>
+        <button class="btn ghost sm" onclick="applyResearchPlan('B')" title="80% 百炼 + 20% Seedance/可灵/Vidu">套用方案 B · 国内爆款混编</button>
+        <button class="btn ghost sm" onclick="applyResearchPlan('C')" title="出海原生 48kHz 英文音画">套用方案 C · 海外 Veo 3.1</button>` : ""}
+      </div>
+    </div>
+    <div class="grid3" style="margin-top:10px;gap:10px">
+      <div style="padding:12px 14px;border:1px solid ${step1Done ? "var(--ok-line)" : "var(--line)"};background:${step1Done ? "var(--ok-soft)" : "var(--surface-2)"};border-radius:var(--radius-md)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <b style="font-size:var(--fs-table)">第 1 步 · 1 个 Key 保底跑通</b>
+          <span class="pill ${step1Done ? "ok" : "gold"}" style="font-size:var(--fs-micro)">${step1Done ? "✓ 已就绪" : "必做"}</span>
+        </div>
+        <div class="muted" style="font-size:var(--fs-meta);line-height:1.65">
+          用 <b>阿里云百炼（按量通用）</b> 1 个 Key 全包：剧本 + 定妆图 + 80% 常规视频 + 情感配音（约 ¥50–120/集），5 分钟就能出整集。
+        </div>
+        ${canEdit && !step1Done ? `<button class="btn sm" style="margin-top:8px" onclick="openProfileWithTemplate('dashscope_payg')">＋ 配百炼主方案</button>` : ""}
+      </div>
+      <div style="padding:12px 14px;border:1px solid ${step2Done ? "var(--ok-line)" : "var(--line)"};background:${step2Done ? "var(--ok-soft)" : "var(--surface-2)"};border-radius:var(--radius-md)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <b style="font-size:var(--fs-table)">第 2 步 · 按短板补 1–2 个顶流 Key</b>
+          <span class="pill ${step2Done ? "ok" : ""}" style="font-size:var(--fs-micro)">${step2Done ? `已接入 ${specialistProfs.length} 家` : "按需选配"}</span>
+        </div>
+        <div class="muted" style="font-size:var(--fs-meta);line-height:1.65">
+          <b>近景飙戏/表情</b>补 <b>Seedance 2.0</b>（或 <b>Veo 3.1</b>）；<b>打斗奔跑</b>补 <b>可灵 3.0</b>；<b>多人同框</b>补 <b>Vidu Q2</b>。添加时存为备用，不覆盖主方案。
+        </div>
+        ${canEdit ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px">
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ Seedance</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('vidu_official')">＋ Vidu</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Veo</button>
+        </div>` : ""}
+      </div>
+      <div style="padding:12px 14px;border:1px solid ${step3Done ? "var(--ok-line)" : "var(--line)"};background:${step3Done ? "var(--ok-soft)" : "var(--surface-2)"};border-radius:var(--radius-md)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <b style="font-size:var(--fs-table)">第 3 步 · 开混编 + 设预算护栏</b>
+          <span class="pill ${step3Done ? "ok" : ""}" style="font-size:var(--fs-micro)">${step3Done ? "✓ 已生效" : "待开启"}</span>
+        </div>
+        <div class="muted" style="font-size:var(--fs-meta);line-height:1.65">
+          在下方勾选「启用混编」、把专精方案选进对应镜头档位并设预算上限。未配的档位自动降级主方案，绝不中断出片。
+        </div>
+        <button class="btn ghost sm" style="margin-top:8px" onclick="scrollToRoutingCard()">去下方绑定镜头档位 ↓</button>
+      </div>
+    </div>
+    <details class="meta-fold" style="margin:12px 0 0">
+      <summary><b>什么制作环节配什么模型？（2026 调研报告速查表 · 点击展开）</b><span style="margin-left:auto;font-size:var(--fs-meta)">方案 A ¥50–120/集 ｜ 方案 B ¥150–350/集 ｜ 方案 C ¥180–400/集 ▾</span></summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th>制作环节</th><th>干什么用</th><th>保底推荐（方案 A）</th><th>顶流升级（方案 B / C）</th><th>怎么配</th></tr></thead>
+        <tbody>
+          <tr><td><b>M2 剧本开发</b></td><td>拆集、写台词、动作与情绪指令</td><td>百炼 <code>qwen4-max</code></td><td>同左（中文编剧性价比最高）</td><td>主方案自带</td></tr>
+          <tr><td><b>M3 定妆 / M4 关键帧</b></td><td>角色三视图定妆、每镜首帧画面</td><td>百炼 <code>wan2.7-image-pro</code></td><td>火山方舟 <code>Seedream 5.0</code></td><td>主方案自带</td></tr>
+          <tr><td><b>M7 情感配音</b></td><td>8 角色独立音色 + 情绪/语速控制</td><td>百炼 <code>qwen-audio-3.0-tts-plus</code></td><td>同左（先配音再驱动口型，锁死角色声音不串音）</td><td>主方案自带</td></tr>
+          <tr><td><b>M5 常规镜头（80%）</b></td><td>空镜、过场、中远景叙事</td><td>百炼 <code>wan3.0-video</code>（~¥1/秒）</td><td>继续用百炼跑量省钱</td><td>路由「常规跑量」</td></tr>
+          <tr><td><b>M5 黄金钩子 / 近景对白</b></td><td>开场 3 秒、近景飙戏微表情与口型</td><td>百炼音频驱动（68–75 分）</td><td><b>Seedance 2.0/2.5</b>（国内） / <b>Veo 3.1</b>（出海）</td><td>路由「近景情绪对白」</td></tr>
+          <tr><td><b>M5 打斗大动作镜</b></td><td>追逐、推搡、摔打、跟拍环绕</td><td>百炼常规（偶发穿模）</td><td><b>可灵 Kling 3.0</b>（物理受力最强）</td><td>路由「大动作物理」</td></tr>
+          <tr><td><b>M5 多人同框镜</b></td><td>2–3 人同框对峙不换脸</td><td>百炼常规</td><td><b>Seedance 2.0</b> / <b>生数 Vidu Q2</b>（7 参考图）</td><td>路由「多人同框」</td></tr>
+        </tbody></table></div>
+    </details>
+  </div>`;
+  const routingSection = `<div class="card" id="routing_policy_card" style="margin-bottom:16px">
     <div class="model-kind-head">
       <div class="mk-title">${ico("route")}<div><b>按镜头混合编队路由 & 默认预算护栏（好钢用在刀刃上）</b>
         <span>80% 常规镜头走当前性价比主方案（如百炼 Wan 3.0），关键 20% 镜头（近景飙戏 / 大动作打斗 / 多人同框）按场景路由给顶流商业模型；未绑定的档位自动无痛降级主方案</span></div></div>
@@ -6725,7 +6925,7 @@ function renderModels() {
       ${activeProfile ? `<span class="pill ${activeProfile.billing_mode === "token_plan" ? "gold" : "ok"}">当前方案：${esc(activeProfile.name)}</span>` : ""}
       <span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
       <span class="pill">总计 ${available.length}/6 类</span></div>`,
-    body: `${usageStrip}${profilesSection}${routingSection}
+    body: `${usageStrip}${guideCard}${profilesSection}${routingSection}
     <details style="margin:18px 0" ${profiles.length ? "" : "open"}>
       <summary style="cursor:pointer;font-weight:600;padding:8px 0">高级：按单类独立配置与混搭（核心 ${coreCount}/3 · 进阶 ${optCount}/3 · 由上方方案统一接管时无需展开）</summary>
       <p class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin:6px 0 12px">
