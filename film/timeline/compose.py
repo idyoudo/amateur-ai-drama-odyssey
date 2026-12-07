@@ -619,7 +619,10 @@ def compose_episode_mp4(
                 target_sec = 3.2 if dialogue else 2.6
 
             voice_offset = 0.0 if (is_audio_driven or use_native_audio) else 0.06
-            if apath and voice_dur > 0:
+            if use_native_audio and v_info["has_audio"]:
+                # 原生音画联合生成（Wan 3.0）：有台词镜保留完整发声时长（最多 4.85s）防截断半句；无台词镜按目标节奏切
+                out_dur = min(avail_dur, max(target_sec, 4.6) if dialogue else target_sec)
+            elif apath and voice_dur > 0:
                 needed = voice_offset + voice_dur + 0.12
                 out_dur = min(avail_dur, max(target_sec, needed))
                 if needed > avail_dur and raw_dur >= needed:
@@ -632,12 +635,14 @@ def compose_episode_mp4(
             # 先构建 Track 1 对白 WAV，再用 RMS 能量包络实测人声起止时间给字幕精准对齐！
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
             if use_native_audio and v_info["has_audio"]:
-                voice_count += 1
+                if dialogue:
+                    voice_count += 1
+                nat_vol = "" if dialogue else "volume=0.55,"
                 af_nat = (
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    "highpass=f=85,apad=whole_dur=%.3f,atrim=0:%.3f,"
+                    "highpass=f=85,%sapad=whole_dur=%.3f,atrim=0:%.3f,"
                     "afade=t=in:st=0:d=0.015,afade=t=out:st=%.3f:d=0.03"
-                ) % (out_dur, out_dur, max(0.0, out_dur - 0.03))
+                ) % (nat_vol, out_dur, out_dur, max(0.0, out_dur - 0.03))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-ss", "%.3f" % trim_head, "-t", "%.3f" % out_dur,

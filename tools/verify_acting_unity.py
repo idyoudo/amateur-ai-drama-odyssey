@@ -108,6 +108,19 @@ shots, _ = director_storyboard.generate_continuous_storyboard(
 )
 dlg_sh = next(s for s in shots if s.get("dialogue"))
 check("导演分镜自动编译说话表演 video_prompt", "猛拍桌子指着大门" in (dlg_sh["continuity"].get("video_prompt") or ""))
+check("说话表演 video_prompt 嵌入原话中文台词供 Wan 3.0 原生发声", "滚出去！" in (dlg_sh["continuity"].get("video_prompt") or ""))
+
+# 7. Qwen-Audio-3.0 实测兼容音色映射 + 人设 Freestyle 指令（禁止 400 静默退化单女声）
+check(
+    "qwen-audio-3.0 少年音色映射到实测可用男声 longanlufeng",
+    acting.resolve_compatible_voice("longjielidou", "qwen-audio-3.0-tts-plus") == "longanlufeng",
+)
+check(
+    "qwen-audio-3.0 大叔音色映射到实测可用沉稳男声 longanzhi",
+    acting.resolve_compatible_voice("longlaotie", "qwen-audio-3.0-tts-plus") == "longanzhi",
+)
+boy_act = acting.resolve_vocal_acting(emotion="惊喜", dialogue="救命啊！水里有怪兽！", voice_key="longjielidou")
+check("Freestyle 指令融合少年声线人设与情绪", "少年童声" in boy_act["instruction"] and "surprised" in boy_act["instruction"], boy_act["instruction"])
 
 total = _total[0]
 passed = total - len(_failed)

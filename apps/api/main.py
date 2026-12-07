@@ -1,6 +1,7 @@
 """AADO 控制面 API（FastAPI；API 薄：入队 + 查询 + 人工终审，重计算归 worker）。"""
 import json
 import os
+import threading
 from datetime import datetime
 from typing import List, Optional
 
@@ -684,8 +685,175 @@ def _models_payload():
             "providers": _providers_by_kind(),
             "profiles": profiles,
             "active_profile_id": active_prof["id"] if active_prof else None,
+            "routing_policy": _get_routing_policy("global"),
             "core_ready": sup_config.core_ready(_model_config),
             "available": sup_config.available_kinds(_model_config)}
+
+
+def _profiles_raw_map():
+    """内部使用：按 profile_id 索引含明文 api_key 的字典，仅用于运行时路由与适配器构建，永不对外返回。"""
+    with Session() as s:
+        rows = s.scalars(select(jobs_db.ModelProfile).order_by(jobs_db.ModelProfile.id)).all()
+    return {
+        r.id: {
+            "id": r.id, "name": r.name, "billing_mode": r.billing_mode, "vendor": r.vendor,
+            "base_url": r.base_url or "", "api_key": r.api_key or "",
+            "models": dict(r.models or {}), "url_overrides": dict(r.url_overrides or {}),
+            "active": bool(r.active),
+        } for r in rows
+    }
+
+
+def _policy_default(scope="global"):
+    return {
+        "scope": scope,
+        "enabled": False,
+        "tier_profiles": {"standard": None, "dialogue_closeup": None, "action": None, "multi_character": None},
+        "tier_takes": {"standard": 1, "dialogue_closeup": 1, "action": 1, "multi_character": 1},
+        "budget_cap_cny": 5000.0,
+        "warn_pct": 80,
+        "hard_stop": True,
+        "custom_unit_prices": {},
+        "inherited": False,
+    }
+
+
+def _policy_json(row):
+    d = _policy_default(row.scope)
+    d["enabled"] = bool(row.enabled)
+    tp = dict(d["tier_profiles"])
+    for k, v in (row.tier_profiles or {}).items():
+        if k in tp:
+            tp[k] = int(v) if v not in (None, "", 0) else None
+    tt = dict(d["tier_takes"])
+    for k, v in (row.tier_takes or {}).items():
+        if k in tt:
+            try:
+                tt[k] = max(1, min(4, int(v)))
+            except (TypeError, ValueError):
+                pass
+    d["tier_profiles"] = tp
+    d["tier_takes"] = tt
+    d["budget_cap_cny"] = float(row.budget_cap_cny if row.budget_cap_cny is not None else 5000.0)
+    d["warn_pct"] = max(10, min(100, int(row.warn_pct if row.warn_pct is not None else 80)))
+    d["hard_stop"] = bool(row.hard_stop if row.hard_stop is not None else True)
+    d["custom_unit_prices"] = dict(row.custom_unit_prices or {})
+    return d
+
+
+def _get_routing_policy(scope="global"):
+    with Session() as s:
+        row = s.scalars(select(jobs_db.RoutingBudgetPolicy).where(
+            jobs_db.RoutingBudgetPolicy.scope == scope)).first()
+        if row is not None:
+            return _policy_json(row)
+        if scope != "global":
+            g = s.scalars(select(jobs_db.RoutingBudgetPolicy).where(
+                jobs_db.RoutingBudgetPolicy.scope == "global")).first()
+            if g is not None:
+                out = _policy_json(g)
+                out["scope"] = scope
+                out["inherited"] = True
+                return out
+    out = _policy_default(scope)
+    out["inherited"] = (scope != "global")
+    return out
+
+
+def _save_routing_policy(scope, body):
+    from film.suppliers import route as sup_route
+    body = body or {}
+    cur = _get_routing_policy(scope)
+    enabled = bool(body.get("enabled", cur["enabled"]))
+    tp = dict(cur["tier_profiles"])
+    if isinstance(body.get("tier_profiles"), dict):
+        for k in sup_route.SHOT_ROUTING_TIER_IDS:
+            if k in body["tier_profiles"]:
+                raw_v = body["tier_profiles"][k]
+                if raw_v in (None, "", 0, "0"):
+                    tp[k] = None
+                else:
+                    try:
+                        tp[k] = int(raw_v)
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=422, detail="%s 绑定的方案 ID 非法" % k)
+    tt = dict(cur["tier_takes"])
+    if isinstance(body.get("tier_takes"), dict):
+        for k in sup_route.SHOT_ROUTING_TIER_IDS:
+            if k in body["tier_takes"]:
+                try:
+                    tt[k] = max(1, min(4, int(body["tier_takes"][k])))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail="%s 抽卡次数须为 1–4 的整数" % k)
+    try:
+        cap = float(body.get("budget_cap_cny", cur["budget_cap_cny"]))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="预算上限须为数字")
+    if cap < 0 or cap > 100000000:
+        raise HTTPException(status_code=422, detail="预算上限范围非法")
+    try:
+        warn_pct = int(body.get("warn_pct", cur["warn_pct"]))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="预警百分比须为整数")
+    warn_pct = max(10, min(100, warn_pct))
+    hard_stop = bool(body.get("hard_stop", cur["hard_stop"]))
+    custom_prices = dict(cur["custom_unit_prices"])
+    if isinstance(body.get("custom_unit_prices"), dict):
+        cleaned = {}
+        for k, v in body["custom_unit_prices"].items():
+            if str(k or "").strip() and v not in (None, ""):
+                try:
+                    cleaned[str(k).strip()[:64]] = max(0.0, round(float(v), 3))
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail="自定义单价格式非法：%s" % k)
+        custom_prices = cleaned
+    with Session() as s:
+        row = s.scalars(select(jobs_db.RoutingBudgetPolicy).where(
+            jobs_db.RoutingBudgetPolicy.scope == scope)).first()
+        if row is None:
+            row = jobs_db.RoutingBudgetPolicy(scope=scope)
+            s.add(row)
+        row.enabled = enabled
+        row.tier_profiles = tp
+        row.tier_takes = tt
+        row.budget_cap_cny = cap
+        row.warn_pct = warn_pct
+        row.hard_stop = hard_stop
+        row.custom_unit_prices = custom_prices
+        s.commit()
+        s.refresh(row)
+        return _policy_json(row)
+
+
+def _resolve_shot_video_cfg(sh, explicit_profile_id=None):
+    """为单条镜头解析视频配置：支持显式指定方案，否则按项目/全局混编路由策略自动派发。"""
+    from film.suppliers import route as sup_route
+    default_vid = _project_model_config(sh.project_id).get("video", {})
+    profs = _profiles_raw_map()
+    if explicit_profile_id not in (None, "", 0):
+        try:
+            pid = int(explicit_profile_id)
+        except (TypeError, ValueError):
+            pid = None
+        prof = profs.get(pid) if pid else None
+        if prof is not None:
+            vid = sup_config.resolve_profile_config(prof).get("video")
+            if vid and sup_config.is_configured(vid):
+                tier, reason = sup_route.classify_shot_tier({
+                    "shot_no": sh.shot_no, "size": sh.size, "move": sh.move,
+                    "characters": sh.characters or [], "dialogue": sh.dialogue or "",
+                    "prompt": sh.prompt or "", "continuity": sh.continuity or {},
+                })
+                return {"tier": tier, "reason": "导演手动指定方案", "takes": 1,
+                        "routed": True, "fallback": False,
+                        "profile_id": prof["id"], "profile_name": prof["name"], "video_cfg": vid}
+    pol = _get_routing_policy("project:%d" % sh.project_id)
+    shot_dict = {
+        "shot_no": sh.shot_no, "size": sh.size, "move": sh.move,
+        "characters": sh.characters or [], "dialogue": sh.dialogue or "",
+        "prompt": sh.prompt or "", "continuity": sh.continuity or {},
+    }
+    return sup_route.resolve_video_route(shot_dict, default_vid, pol, profs)
 
 
 def _reload_models():
@@ -723,6 +891,8 @@ def _provider_values(kind, cfg, current=None):
 
 @app.get("/api/models/config")
 def get_model_config():
+    from film.cost import confirm as c6
+    from film.suppliers import route as sup_route
     return dict(_models_payload(),
                 persistence=_persistence_info(),
                 core_kinds=list(sup_config.CORE_KINDS),
@@ -731,12 +901,33 @@ def get_model_config():
                 starter_bundles=list(sup_config.STARTER_BUNDLES),
                 profile_templates=list(sup_config.PROFILE_TEMPLATES),
                 billing_modes=dict(sup_config.PROFILE_BILLING_MODES),
+                routing_tiers=list(sup_route.SHOT_ROUTING_TIERS),
+                video_unit_prices=[{"prefix": p, "cny_per_sec": v} for p, v in c6.VIDEO_MODEL_PRICES_CNY_PER_SEC],
                 capabilities=list(sup_config.CAPABILITY_FIELDS),
                 presets=sup_config.PRESETS,
                 provider_groups=list(sup_config.PROVIDER_GROUPS),
                 routing={"hero": "高质量档（hero/对白正脸镜）", "ambient": "经济档（氛围/过场镜）"},
                 licenses={"bundle_forbidden": ["ComfyUI", "HunyuanVideo"],
                           "non_commercial": ["InsightFace", "ArcFace"]})
+
+
+@app.get("/api/models/routing-policy")
+def get_global_routing_policy():
+    from film.cost import confirm as c6
+    from film.suppliers import route as sup_route
+    return {
+        "policy": _get_routing_policy("global"),
+        "tiers": list(sup_route.SHOT_ROUTING_TIERS),
+        "video_unit_prices": [{"prefix": p, "cny_per_sec": v} for p, v in c6.VIDEO_MODEL_PRICES_CNY_PER_SEC],
+        "profiles": _all_profiles(),
+    }
+
+
+@app.put("/api/models/routing-policy")
+def update_global_routing_policy(body: dict):
+    """保存全局按镜头混编路由策略与默认预算护栏。"""
+    pol = _save_routing_policy("global", body)
+    return dict(_models_payload(), policy=pol)
 
 
 def _profile_values(body, current=None):
@@ -902,24 +1093,42 @@ def test_model_profile(profile_id: int):
         overrides = dict(row.url_overrides or {})
     if not key:
         return {"ok": False, "detail": "该方案未设置 API Key", "profile_id": profile_id}
-    probe_base = sup_config.derive_kind_url(base_url, "text", overrides)
+    from film.suppliers import adapters as _admod
+    probe_base = sup_config.derive_kind_url(base_url, "text", overrides) or base_url
     if not probe_base:
         return {"ok": False, "detail": "该方案未设置 Base URL", "profile_id": profile_id}
-    probe_url = probe_base.rstrip("/") + "/models"
+    headers = {"Authorization": "Bearer " + key}
+    if _admod.is_google_veo_url(base_url):
+        g_base = base_url.rstrip("/")
+        if g_base.lower().endswith("/openai"):
+            g_base = g_base[:-len("/openai")]
+        probe_url = g_base + "/models"
+        headers = {"x-goog-api-key": key}
+    elif _admod.is_kling_url(base_url):
+        probe_url = base_url.rstrip("/") + "/videos/text2video?pageNum=1&pageSize=1"
+        headers = {"Authorization": "Bearer " + _admod._make_kling_jwt(key)}
+    elif _admod.is_vidu_url(base_url):
+        probe_url = base_url.rstrip("/") + "/tasks/0/creations"
+        headers = {"Authorization": key if key.lower().startswith(("token ", "bearer ")) else ("Token " + key)}
+    else:
+        probe_url = probe_base.rstrip("/") + "/models"
     t0 = _time.time()
     try:
-        r = _httpx.get(probe_url, headers={"Authorization": "Bearer " + key}, timeout=10.0)
+        r = _httpx.get(probe_url, headers=headers, timeout=10.0)
         ms = int((_time.time() - t0) * 1000)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "status_code": 0, "elapsed_ms": int((_time.time() - t0) * 1000),
                 "probe_url": probe_url, "detail": "网络不可达：%s" % str(e)[:180]}
-    if r.status_code == 200:
+    # Vidu 无公开 /models 列表接口，404 表示鉴权已通过只是测试任务号不存在；401/403 才表示 Key 无效
+    if r.status_code == 200 or (_admod.is_vidu_url(base_url) and r.status_code == 404):
         avail_ids = set()
         try:
             body = r.json()
-            for item in (body.get("data") or []):
-                if isinstance(item, dict) and item.get("id"):
-                    avail_ids.add(str(item["id"]))
+            for item in (body.get("data") or body.get("models") or []):
+                if isinstance(item, dict):
+                    mid = item.get("id") or item.get("name")
+                    if mid:
+                        avail_ids.add(str(mid).replace("models/", ""))
         except Exception:  # noqa: BLE001
             pass
         checked = {}
@@ -2506,23 +2715,33 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
     cont = dict(sh.continuity or {})
     speaker_name = str(cont.get("speaker") or "").strip()
     lookup_names = ([speaker_name] if speaker_name else []) + list(sh.characters or [])
-    if not voice and lookup_names:
+    char_persona = ""
+    if lookup_names:
         for cand_name in lookup_names:
             c_row = s.scalars(select(jobs_db.Character).where(
                 jobs_db.Character.project_id == sh.project_id,
                 jobs_db.Character.name == cand_name)).first()
-            if c_row and c_row.voice_key and c_row.voice_key != "v1":
-                voice = c_row.voice_key
-                break
+            if c_row is not None:
+                if not voice and c_row.voice_key and c_row.voice_key != "v1":
+                    voice = c_row.voice_key
+                bib = ((c_row.source_meta or {}).get("bible") or {})
+                per = bib.get("persona") or {}
+                parts = [str(per.get("archetype") or bib.get("archetype") or "").strip(),
+                         str(per.get("speech_style") or bib.get("speech_style") or "").strip()]
+                char_persona = "、".join([x for x in parts if x])[:36]
+                if voice:
+                    break
     acting_spec = acting_mod.resolve_vocal_acting(
         emotion=str(body.get("emotion") or cont.get("emotion") or ""),
         dialogue=text,
         vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
+        char_persona=char_persona,
+        voice_key=voice,
     )
     if real_mode:
         sub = tts_ad.submit({
             "prompt": text,
-            "voice": voice or "longanyang",
+            "voice": voice or "longanlufeng",
             "instruction": acting_spec["instruction"],
             "rate": acting_spec["rate"],
         })
@@ -2530,7 +2749,10 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
         cont["source_voice_url"] = raw_voice_url
         cont["voice_url"] = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
         cont["voice_status"] = "已完成"
-        cont["voice_key"] = voice or "longanyang"
+        cont["voice_key"] = voice or "longanlufeng"
+        cont["voice_actual_key"] = sub.get("actual_voice") or cont["voice_key"]
+        cont["acting_applied"] = bool(sub.get("acting_applied", True))
+        cont["tts_fallback_reason"] = sub.get("fallback_reason") or ""
         cont["acting_instruction"] = acting_spec["instruction"]
         cont["acting_rate"] = acting_spec["rate"]
         _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
@@ -2540,7 +2762,10 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
     else:
         cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
         cont["voice_status"] = "已完成"
-        cont["voice_key"] = voice or "longanyang"
+        cont["voice_key"] = voice or "longanlufeng"
+        cont["voice_actual_key"] = cont["voice_key"]
+        cont["acting_applied"] = True
+        cont["tts_fallback_reason"] = ""
         cont["acting_instruction"] = acting_spec["instruction"]
         cont["acting_rate"] = acting_spec["rate"]
     sh.continuity = cont
@@ -2587,7 +2812,8 @@ def gen_shot_video(shot_id: int, body: dict = None):
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
-        vid_cfg = _project_model_config(sh.project_id).get("video", {})
+        route_res = _resolve_shot_video_cfg(sh, explicit_profile_id=body.get("profile_id"))
+        vid_cfg = route_res["video_cfg"]
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
         bibles_v, portraits_v = _project_character_maps(s, sh.project_id)
@@ -2633,7 +2859,17 @@ def gen_shot_video(shot_id: int, body: dict = None):
                         refs.append(resolved)
         if real_mode:
             dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
-            submit_payload = {"prompt": prompt, "reference_images": refs, "duration": dur}
+            p_row = s.get(jobs_db.Project, sh.project_id)
+            is_short_v = ((p_row.episode_seconds if p_row else 1800) or 1800) <= 300
+            raw_aspect = str(((p_row.delivery_spec or {}).get("master") if p_row else "") or ("9:16" if is_short_v else "16:9"))
+            vid_ratio = "9:16" if "9:16" in raw_aspect else ("21:9" if "2.39" in raw_aspect or "21:9" in raw_aspect else "16:9")
+            submit_payload = {
+                "prompt": prompt,
+                "reference_images": refs,
+                "duration": dur,
+                "ratio": vid_ratio,
+                "resolution": "720P",
+            }
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
             try:
@@ -2644,10 +2880,16 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
             cont["video_model"] = vid_cfg.get("model") or ""
+            cont["video_profile_id"] = route_res.get("profile_id")
+            cont["video_profile_name"] = route_res.get("profile_name") or ""
+            cont["routed_tier"] = route_res.get("tier") or "standard"
+            cont["routed_reason"] = route_res.get("reason") or ""
             cont["video_duration_req"] = dur
             cont["video_submitted_at"] = _time.time()
             cont["video_prompt"] = prompt
             cont["audio_driven"] = bool(sub.get("audio_driven"))
+            cont["use_native_audio"] = bool(sub.get("native_audio"))
+            cont["video_fallback_reason"] = sub.get("fallback_reason") or ""
             cont["usage_logged"] = False
             cont.pop("video_error", None)
             cont.pop("video_url", None)
@@ -2658,12 +2900,17 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_model"] = "演示数据"
             cont["video_prompt"] = prompt
             cont["audio_driven"] = bool((sh.dialogue or "").strip())
+            cont["use_native_audio"] = False
+            cont["video_fallback_reason"] = ""
             cont.pop("video_error", None)
         sh.continuity = cont
         s.commit()
     return {"shot_id": shot_id, "status": cont["video_status"],
             "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"),
-            "audio_driven": bool(cont.get("audio_driven")), "real": real_mode}
+            "audio_driven": bool(cont.get("audio_driven")),
+            "use_native_audio": bool(cont.get("use_native_audio")),
+            "fallback_reason": cont.get("video_fallback_reason") or "",
+            "real": real_mode}
 
 
 @app.post("/api/shots/{shot_id}/video/refresh")
@@ -2679,7 +2926,15 @@ def refresh_shot_video(shot_id: int):
         if not tid or str(tid).startswith("mock:"):
             return {"shot_id": shot_id, "status": cont.get("video_status") or "未生成",
                     "video_url": cont.get("video_url")}
-        vid_ad = sup_adapter.make_adapter("video", _project_model_config(sh.project_id).get("video", {}))
+        poll_cfg = _project_model_config(sh.project_id).get("video", {})
+        vpid = cont.get("video_profile_id")
+        if vpid:
+            prof = _profiles_raw_map().get(vpid)
+            if prof:
+                pv = sup_config.resolve_profile_config(prof).get("video")
+                if pv and sup_config.is_configured(pv):
+                    poll_cfg = pv
+        vid_ad = sup_adapter.make_adapter("video", poll_cfg)
         if isinstance(vid_ad, sup_adapter.MockProvider):
             return {"shot_id": shot_id, "status": cont.get("video_status") or "已完成",
                     "video_url": cont.get("video_url")}
@@ -4535,9 +4790,66 @@ def provider_tasks(project_id: int):
             "note": "未配置时使用演示数据；配置后切换真实供应商，三段式流程不变"}
 
 
+def _project_mixed_estimate(s, project_id, policy=None):
+    from film.cost import confirm as c6
+    shots = s.scalars(select(jobs_db.Shot).where(
+        jobs_db.Shot.project_id == project_id).order_by(
+        jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
+    shot_dicts = [{
+        "shot_no": sh.shot_no, "size": sh.size, "move": sh.move,
+        "duration": sh.duration or 5, "characters": sh.characters or [],
+        "dialogue": sh.dialogue or "", "prompt": sh.prompt or "",
+        "continuity": sh.continuity or {},
+    } for sh in shots]
+    pol = policy or _get_routing_policy("project:%d" % project_id)
+    default_vid = _project_model_config(project_id).get("video", {})
+    return c6.estimate_mixed_fleet_cost(
+        shot_dicts, default_vid, pol, _profiles_raw_map(),
+        custom_prices=pol.get("custom_unit_prices"),
+    )
+
+
+@app.get("/api/dramas/{project_id}/budget-policy")
+def get_project_budget_policy(project_id: int):
+    """获取项目级混编路由与预算护栏，附带逐档镜头预估与对比。"""
+    from film.suppliers import route as sup_route
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        pol = _get_routing_policy("project:%d" % project_id)
+        est = _project_mixed_estimate(s, project_id, policy=pol)
+    return {
+        "policy": pol,
+        "estimate": est,
+        "tiers": list(sup_route.SHOT_ROUTING_TIERS),
+        "profiles": _all_profiles(),
+    }
+
+
+@app.put("/api/dramas/{project_id}/budget-policy")
+def update_project_budget_policy(project_id: int, body: dict):
+    """更新项目级预算上限与按镜头混编路由；传 reset_to_global=True 可恢复继承全局策略。"""
+    body = body or {}
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if body.get("reset_to_global") is True:
+            s.query(jobs_db.RoutingBudgetPolicy).filter(
+                jobs_db.RoutingBudgetPolicy.scope == ("project:%d" % project_id)).delete()
+            s.commit()
+            pol = _get_routing_policy("project:%d" % project_id)
+        else:
+            pol = _save_routing_policy("project:%d" % project_id, body)
+        est = _project_mixed_estimate(s, project_id, policy=pol)
+    return {"policy": pol, "estimate": est}
+
+
 @app.get("/api/dramas/{project_id}/cost-dashboard")
 def cost_dashboard(project_id: int):
-    """成本看板（M14.7：北极星 + 过程指标 + 影视过程指标 + 真实百炼 Token 与调用量账本）。"""
+    """成本看板（M14.7：北极星 + 过程指标 + 影视过程指标 + 真实百炼 Token 与混编预算预估）。"""
+    from film.suppliers import route as sup_route
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
@@ -4545,12 +4857,23 @@ def cost_dashboard(project_id: int):
         n_shots = s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == project_id).count()
         n_chars = s.query(jobs_db.Character).filter(jobs_db.Character.project_id == project_id).count()
         real_usage = _usage_summary(s, project_id=project_id)
+        pol = _get_routing_policy("project:%d" % project_id)
+        mixed_est = _project_mixed_estimate(s, project_id, policy=pol)
     total_min = (p.episodes or 6) * (p.minutes or 30)
-    est_cost = total_min * 400
+    est_cost = mixed_est["mixed_total_cny"] if n_shots else (total_min * 400)
+    cap_cny = float(pol.get("budget_cap_cny") or 5000.0)
+    warn_pct = int(pol.get("warn_pct") or 80)
+    b_level = "over" if est_cost > cap_cny else ("warn_%d" % warn_pct if cap_cny and (est_cost / cap_cny * 100) >= warn_pct else "ok")
     return {
         "north_star": {"metric": "可交付母版分钟 / 总成本", "deliverable_minutes": total_min,
-                       "est_cost_cny": est_cost, "minutes_per_yuan": round(total_min / est_cost, 4) if est_cost else 0},
-        "budget": {"cap_cny": 100000, "committed_cny": est_cost, "level": "warn_50" if est_cost > 50000 else "ok"},
+                       "est_cost_cny": round(est_cost, 2),
+                       "minutes_per_yuan": round(total_min / est_cost, 4) if est_cost else 0},
+        "budget": {"cap_cny": cap_cny, "committed_cny": round(est_cost, 2), "level": b_level,
+                   "warn_pct": warn_pct, "hard_stop": bool(pol.get("hard_stop", True))},
+        "budget_policy": pol,
+        "mixed_estimate": mixed_est,
+        "routing_tiers": list(sup_route.SHOT_ROUTING_TIERS),
+        "profiles": _all_profiles(),
         "process": [
             {"name": "任务成功率", "value": 99.2}, {"name": "重试率", "value": 3.1},
             {"name": "缓存命中率", "value": real_usage["cache_hit_rate"] if real_usage["calls"] else 34.0},
@@ -5152,15 +5475,15 @@ def get_episode_progress(project_id: int, episode_no: int):
             "trigger": sb_trigger,
         })
     if kf_missing:
-        pending_todos.append({"step": "keyframes", "severity": "pending", "text": "待生成关键帧图片（%d 镜）：%s" % (len(kf_missing), _fmt_nos(kf_missing)), "stage": "M4 分镜", "action": "去补关键帧"})
+        pending_todos.append({"step": "keyframes", "severity": "pending", "text": "待生成关键帧图片（%d 镜）：%s" % (len(kf_missing), _fmt_nos(kf_missing)), "stage": "M4 分镜", "action": "一键自动制作本集", "trigger": "auto_produce"})
     if vid_running:
-        pending_todos.append({"step": "video", "severity": "running", "text": "动态视频正在渲染中（%d 镜）：%s" % (len(vid_running), _fmt_nos(vid_running)), "stage": "M5 摄影", "action": "刷新渲染状态"})
+        pending_todos.append({"step": "video", "severity": "running", "text": "动态视频正在渲染中（%d 镜）：%s" % (len(vid_running), _fmt_nos(vid_running)), "stage": "M5 摄影", "action": "刷新渲染状态", "trigger": "refresh_videos"})
     if vid_failed:
-        pending_todos.append({"step": "video", "severity": "failed", "text": "动态视频生成失败需重试（%d 镜）：%s" % (len(vid_failed), _fmt_nos(vid_failed)), "stage": "M5 摄影", "action": "去重试失败镜"})
+        pending_todos.append({"step": "video", "severity": "failed", "text": "动态视频生成失败需重试（%d 镜）：%s" % (len(vid_failed), _fmt_nos(vid_failed)), "stage": "M5 摄影", "action": "一键补齐重试", "trigger": "auto_produce"})
     if vid_missing:
-        pending_todos.append({"step": "video", "severity": "pending", "text": "待生成动态视频（%d 镜）：%s" % (len(vid_missing), _fmt_nos(vid_missing)), "stage": "M5 摄影", "action": "去生成视频"})
+        pending_todos.append({"step": "video", "severity": "pending", "text": "待生成动态视频（%d 镜）：%s" % (len(vid_missing), _fmt_nos(vid_missing)), "stage": "M5 摄影", "action": "一键自动制作本集", "trigger": "auto_produce"})
     if dlg_missing:
-        pending_todos.append({"step": "voice", "severity": "pending", "text": "待生成角色台词配音（%d 镜）：%s" % (len(dlg_missing), _fmt_nos(dlg_missing)), "stage": "M5 摄影", "action": "去补配音"})
+        pending_todos.append({"step": "voice", "severity": "pending", "text": "待生成角色台词配音（%d 镜）：%s" % (len(dlg_missing), _fmt_nos(dlg_missing)), "stage": "M5 摄影", "action": "一键补齐配音与视频", "trigger": "auto_produce"})
     if comp_status == "stale":
         pending_todos.append({"step": "compose", "severity": "warn", "text": "当前完整 MP4 为旧版（%d/%d 镜），与最新 %d/%d 镜不一致，建议重新合成" % (comp_clips, comp_total, vid_done, total_shots), "stage": "M5 摄影", "action": "重新合成 MP4", "trigger": "compose"})
     elif comp_status == "pending" and vid_done > 0:
@@ -5170,12 +5493,15 @@ def get_episode_progress(project_id: int, episode_no: int):
         script_status == "done" and sb_status == "done" and kf_status == "done"
         and vid_status == "done" and voice_status == "done" and comp_status == "done"
     )
+    ap_state = _get_auto_produce_state(project_id, ep)
     if is_complete:
         overall_pct = 100
         next_action = {"label": "审片与下载第 %d 集成片" % ep, "stage": "M5 摄影", "trigger": "scroll_composed"}
+    elif ap_state.get("status") == "running":
+        next_action = {"label": "全自动制作中：%s" % (ap_state.get("message") or "执行中…")[:22], "stage": "M5 摄影", "trigger": "auto_produce_status"}
     elif pending_todos:
         first_td = pending_todos[0]
-        next_action = {"label": first_td["action"], "stage": first_td["stage"], "trigger": first_td.get("trigger") or ""}
+        next_action = {"label": first_td["action"], "stage": first_td["stage"], "trigger": first_td.get("trigger") or "auto_produce"}
     else:
         next_action = {"label": "查看第 %d 集成片台" % ep, "stage": "M5 摄影", "trigger": ""}
 
@@ -5197,7 +5523,203 @@ def get_episode_progress(project_id: int, episode_no: int):
         "pending_todos": pending_todos,
         "pending_count": len(pending_todos),
         "next_action": next_action,
+        "auto_produce": ap_state,
     }
+
+
+_AUTO_PRODUCE_LOCK = threading.Lock()
+_AUTO_PRODUCE_STATE = {}
+
+
+def _get_auto_produce_state(project_id: int, episode_no: int) -> dict:
+    with _AUTO_PRODUCE_LOCK:
+        st = _AUTO_PRODUCE_STATE.get((int(project_id), int(episode_no)))
+        return dict(st) if st else {"status": "idle", "step": "", "message": "", "error": ""}
+
+
+def _set_auto_produce_state(project_id: int, episode_no: int, **kwargs):
+    import time as _t
+    key = (int(project_id), int(episode_no))
+    with _AUTO_PRODUCE_LOCK:
+        cur = dict(_AUTO_PRODUCE_STATE.get(key) or {"status": "idle", "step": "", "message": "", "error": ""})
+        cur.update(kwargs)
+        cur["updated_at"] = round(_t.time(), 1)
+        _AUTO_PRODUCE_STATE[key] = cur
+
+
+def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
+    """后台单集全自动制片引擎：剧本/分镜 → 选角定妆/定景 → 门禁 → 关键帧 → 情感配音 → 音频驱动视频 → 4轨MP4合成。"""
+    import time as _t
+    try:
+        # 1) 剧本与连续分镜
+        _set_auto_produce_state(project_id, episode_no, status="running", step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
+        with Session() as s:
+            sc = s.scalars(select(jobs_db.Script).where(
+                jobs_db.Script.project_id == project_id,
+                jobs_db.Script.episode_id == episode_no,
+            )).first()
+            shot_cnt = int(s.scalar(select(func.count(jobs_db.Shot.id)).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            )) or 0)
+            is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
+        if (sc is None) or (not is_real_sc) or shot_cnt == 0:
+            if episode_no == 1:
+                run_project(project_id, reset_shots=True)
+            else:
+                rewrite_episode_script(project_id, {"episode": episode_no, "rebuild_shots": True})
+
+        # 2) 差异化音色选角 + 角色净版定妆 + 场景定景基准图
+        _set_auto_produce_state(project_id, episode_no, step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
+        auto_cast_project_voices(project_id)
+        with Session() as s:
+            shots_ep = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            ).order_by(jobs_db.Shot.shot_no)).all()
+            used_names = set()
+            for sh in shots_ep:
+                for cn in (sh.characters or []):
+                    used_names.add(cn)
+            chars = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == project_id)).all()
+            missing_char_ids = [
+                (c.id, c.name) for c in chars
+                if (not used_names or c.name in used_names)
+                and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
+            ]
+        for cid, cname in missing_char_ids:
+            _set_auto_produce_state(project_id, episode_no, step="casting", message="正在生成角色「%s」净版定妆照…" % cname)
+            gen_character_portrait(project_id, cid, {"view": "clean"})
+        _set_auto_produce_state(project_id, episode_no, step="locations", message="正在生成核心场景定景基准图…")
+        generate_location_anchors(project_id, {})
+
+        # 3) 连续性 7 项门禁自检
+        qc = get_preflight_qc(project_id, episode=episode_no, strict=False)
+        if not qc.get("ok") and qc.get("blockers"):
+            msg = "；".join(str(b.get("message") or b) for b in qc["blockers"][:2])
+            _set_auto_produce_state(project_id, episode_no, status="failed", step="qc", message="门禁拦截", error=msg[:240])
+            return
+
+        # 4) 批量关键帧（每批 3 镜顺延接力）
+        with Session() as s:
+            todo_kf = [
+                sh.id for sh in s.scalars(select(jobs_db.Shot).where(
+                    jobs_db.Shot.project_id == project_id,
+                    jobs_db.Shot.episode_id == episode_no,
+                ).order_by(jobs_db.Shot.shot_no)).all()
+                if not (sh.status in ("已生成", "已选定") or media_cache.is_media_url(sh.image_key))
+            ]
+        for i in range(0, len(todo_kf), 3):
+            chunk = todo_kf[i:i + 3]
+            _set_auto_produce_state(project_id, episode_no, step="keyframes",
+                                    message="正在生成关键帧 %d/%d…" % (min(len(todo_kf), i + len(chunk)), len(todo_kf)))
+            batch_shots(project_id, {"shot_ids": chunk, "episode": episode_no})
+
+        # 5) Audio-First 情感配音（先出全部台词配音）
+        with Session() as s:
+            todo_tts = [
+                (sh.id, sh.shot_no) for sh in s.scalars(select(jobs_db.Shot).where(
+                    jobs_db.Shot.project_id == project_id,
+                    jobs_db.Shot.episode_id == episode_no,
+                ).order_by(jobs_db.Shot.shot_no)).all()
+                if (sh.dialogue or "").strip()
+                and not media_cache.is_media_url(((sh.continuity or {}).get("voice_url") or ""))
+            ]
+        for idx_t, (sid, sno) in enumerate(todo_tts, 1):
+            _set_auto_produce_state(project_id, episode_no, step="voice",
+                                    message="正在生成情感配音 %d/%d（镜 %d）…" % (idx_t, len(todo_tts), sno))
+            gen_shot_voice(sid, {})
+            _t.sleep(0.35)
+
+        # 6) 音频驱动原生视频（并发限流 4 路 + 自动轮询）
+        with Session() as s:
+            all_ep_shots = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            ).order_by(jobs_db.Shot.shot_no)).all()
+            pending_vid = []
+            running_vid = []
+            for sh in all_ep_shots:
+                cont = sh.continuity or {}
+                vst = cont.get("video_status") or ""
+                vurl = cont.get("video_url") or ""
+                if vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)):
+                    continue
+                if vst == "生成中" and cont.get("video_task_id"):
+                    running_vid.append((sh.id, sh.shot_no))
+                else:
+                    pending_vid.append((sh.id, sh.shot_no))
+
+        total_v = len(all_ep_shots)
+        retries = {}
+        while pending_vid or running_vid:
+            while pending_vid and len(running_vid) < 4:
+                sid, sno = pending_vid.pop(0)
+                try:
+                    res_v = gen_shot_video(sid, {})
+                    if res_v.get("status") == "生成中":
+                        running_vid.append((sid, sno))
+                except Exception:  # noqa: BLE001
+                    if retries.get(sid, 0) < 1:
+                        retries[sid] = retries.get(sid, 0) + 1
+                        pending_vid.append((sid, sno))
+                _t.sleep(0.4)
+            if not running_vid:
+                break
+            _t.sleep(6.0)
+            still = []
+            for sid, sno in running_vid:
+                try:
+                    rq = refresh_shot_video(sid)
+                    st_v = rq.get("status") or ""
+                    if st_v == "生成中":
+                        still.append((sid, sno))
+                    elif st_v == "失败" and retries.get(sid, 0) < 1:
+                        retries[sid] = retries.get(sid, 0) + 1
+                        pending_vid.append((sid, sno))
+                except Exception:  # noqa: BLE001
+                    still.append((sid, sno))
+            running_vid = still
+            done_cnt = max(0, total_v - len(pending_vid) - len(running_vid))
+            _set_auto_produce_state(project_id, episode_no, step="video",
+                                    message="音频驱动视频渲染 %d/%d（%d 镜云端生成中）…" % (done_cnt, total_v, len(running_vid)))
+
+        # 7) 合成完整 4 轨 MP4 成片
+        _set_auto_produce_state(project_id, episode_no, step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片…" % episode_no)
+        comp = compose_episode_video(project_id, episode_no, {
+            "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
+            "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
+        })
+        _set_auto_produce_state(project_id, episode_no, status="done", step="done",
+                                message="第 %d 集已 100%% 完工（%s 秒）" % (episode_no, comp.get("duration_sec", 0)),
+                                composed_url=comp.get("url") or "", error="")
+    except Exception as e:  # noqa: BLE001
+        _set_auto_produce_state(project_id, episode_no, status="failed", error=str(e)[:280],
+                                message="自动制片中断：%s" % str(e)[:80])
+
+
+@app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce")
+def start_episode_auto_produce(project_id: int, episode_no: int):
+    """启动单集后台全自动制片（单飞防重复扣费）：从剧本到完整 MP4 成片一步到位。"""
+    ep = max(1, int(episode_no))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+    cur = _get_auto_produce_state(project_id, ep)
+    if cur.get("status") == "running":
+        return {"started": False, "already_running": True, "state": cur}
+    _set_auto_produce_state(project_id, ep, status="running", step="starting",
+                            message="已启动第 %d 集全自动制片…" % ep, error="")
+    th = threading.Thread(target=_run_episode_auto_produce_worker, args=(project_id, ep), daemon=True)
+    th.start()
+    return {"started": True, "already_running": False, "state": _get_auto_produce_state(project_id, ep)}
+
+
+@app.get("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/status")
+def get_episode_auto_produce_status(project_id: int, episode_no: int):
+    return _get_auto_produce_state(project_id, max(1, int(episode_no)))
 
 
 @app.put("/api/dramas/{project_id}/visual-constitution")

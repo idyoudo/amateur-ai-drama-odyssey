@@ -1461,10 +1461,34 @@ function confirmRunPipeline(id) {
     notes
   );
 }
+let _autoProduceTimer = null;
+function startEpisodeAutoProduce(pid, epNo) {
+  confirmDialog(
+    `启动第 ${epNo} 集一键全自动制片？`,
+    "后台将自动串行完成：AI 剧本/连续分镜 → 角色音色与定妆/定景 → 7 项连续性门禁 → 关键帧接力 → 情感配音 → Wan 3.0 音频驱动原生视频 → 合成完整 4 轨 MP4 成片，全程无需手工逐页点击。",
+    async () => {
+      try {
+        const r = await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce`, { method: "POST" });
+        toast(r.already_running ? "第 " + epNo + " 集全自动制片已在后台运行中" : "已启动第 " + epNo + " 集全自动制片，进度条将实时自动刷新");
+        loadEpisodeProgress(pid, epNo);
+      } catch (e) {
+        toast("启动自动制片失败：" + e.message);
+      }
+    },
+    "立即后台全自动制作",
+    [
+      "<b>防重保护：</b>已生成的定妆照、关键帧、配音和视频会自动跳过，绝不重复扣费。",
+      "<b>实时进度：</b>页面每 4 秒自动刷新完成百分比，关闭页面后台也会继续执行。",
+    ]
+  );
+}
 function runProgressAction(pid, epNo, stage, trigger) {
   if (trigger === "compose") return composeEpisodeMp4();
   if (trigger === "scroll_composed") return jumpToComposedEpisode(epNo);
   if (trigger === "run_pipeline") return confirmRunPipeline(pid);
+  if (trigger === "auto_produce") return startEpisodeAutoProduce(pid, epNo);
+  if (trigger === "auto_produce_status") return loadEpisodeProgress(pid, epNo);
+  if (trigger === "refresh_videos") return refreshAllPendingVideos();
   if (trigger === "ai_rewrite") {
     if (CUR.stage !== "M2 剧本") {
       CUR.stage = "M2 剧本";
@@ -1507,8 +1531,29 @@ async function loadEpisodeProgress(pid, epNo) {
       pending: `<span class="muted">待完成</span>`,
     }[st] || "");
     const na = d.next_action || {};
+    const ap = d.auto_produce || {};
+    const apRunning = ap.status === "running";
+    if (_autoProduceTimer) { clearTimeout(_autoProduceTimer); _autoProduceTimer = null; }
+    if (apRunning && CUR && String(CUR.id) === String(pid) && Number(CUR_EP) === Number(epNo)) {
+      _autoProduceTimer = setTimeout(() => { _apiCache.clear(); loadEpisodeProgress(pid, epNo); }, 4000);
+    }
     const onNext = `runProgressAction(${pid},${epNo},'${esc(na.stage || "M5 摄影")}','${esc(na.trigger || "")}')`;
     const todos = d.pending_todos || [];
+    const apBanner = apRunning
+      ? `<div class="ep-todo-bar ok" style="margin-bottom:8px">
+           <div class="ep-todo-item">
+             <span><b>⚡ 后台全自动制片执行中：</b>${esc(ap.message || "处理中…")}（页面每 4 秒自动同步进度）</span>
+             <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="viewProject(${pid})">↻ 同步画面</button>
+           </div>
+         </div>`
+      : (ap.status === "failed" && ap.error
+        ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+             <div class="ep-todo-item">
+               <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
+               <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo})">继续补齐</button>
+             </div>
+           </div>`
+        : "");
     const todoHtml = d.is_complete
       ? `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">
@@ -1516,7 +1561,7 @@ async function loadEpisodeProgress(pid, epNo) {
             <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 立即审片 / 下载</button>
           </div>
         </div>`
-      : `<div class="ep-todo-bar warn">
+      : `${apBanner}<div class="ep-todo-bar warn">
           <div style="font-weight:600;color:var(--ink);font-size:12px">待完成事项（${todos.length} 项）</div>
           ${todos.map(t => `<div class="ep-todo-item">
             <span>• ${esc(t.text)}</span>
@@ -1530,8 +1575,9 @@ async function loadEpisodeProgress(pid, epNo) {
           <span class="pill ${d.is_complete ? "ok" : (d.overall_pct > 0 ? "acc" : "")}">${d.overall_pct}%${d.is_complete ? " · 已全部完工" : ` · 剩 ${todos.length} 项待办`}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn ghost sm" onclick="loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
-          ${na.label ? `<button class="btn sm" onclick="${onNext}">${esc(na.label)}</button>` : ""}
+          <button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
+          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo})" title="后台自动跑完定妆/定景/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
+          ${na.label && (!apRunning || na.trigger === "scroll_composed") && na.trigger !== "auto_produce" ? `<button class="btn ${d.is_complete ? "sm" : "ghost sm"}" onclick="${onNext}">${esc(na.label)}</button>` : ""}
         </div>
       </div>
       <div class="ep-prog-bar"><i class="${d.is_complete ? "done" : ""}" style="width:${Math.min(100, d.overall_pct || 0)}%"></i></div>
@@ -2847,6 +2893,42 @@ async function renderProviders() {
 }
 
 /* 成本看板（M14.7） */
+function _routingProfileOptions(profiles, selectedId) {
+  const opts = [`<option value="">跟随当前主方案（默认）</option>`];
+  (profiles || []).forEach(p => {
+    const vm = (p.models || {}).video || "";
+    const tag = !p.api_key_set ? " · 未设 Key" : (!vm ? " · 未填视频模型" : (" · " + vm));
+    opts.push(`<option value="${p.id}" ${String(selectedId || "") === String(p.id) ? "selected" : ""}>${esc(p.name)}${esc(tag)}</option>`);
+  });
+  return opts.join("");
+}
+async function saveProjectBudgetPolicy(resetToGlobal) {
+  const body = resetToGlobal ? { reset_to_global: true } : {
+    enabled: !!($("#pb_enabled") && $("#pb_enabled").checked),
+    budget_cap_cny: Number(($("#pb_cap") || {}).value || 5000),
+    warn_pct: Number(($("#pb_warn") || {}).value || 80),
+    hard_stop: !!($("#pb_hard") && $("#pb_hard").checked),
+    tier_profiles: {
+      standard: ($("#pb_tp_standard") || {}).value || null,
+      dialogue_closeup: ($("#pb_tp_dialogue_closeup") || {}).value || null,
+      action: ($("#pb_tp_action") || {}).value || null,
+      multi_character: ($("#pb_tp_multi_character") || {}).value || null,
+    },
+    tier_takes: {
+      standard: Number(($("#pb_tk_standard") || {}).value || 1),
+      dialogue_closeup: Number(($("#pb_tk_dialogue_closeup") || {}).value || 1),
+      action: Number(($("#pb_tk_action") || {}).value || 1),
+      multi_character: Number(($("#pb_tk_multi_character") || {}).value || 1),
+    },
+  };
+  try {
+    await api("/api/dramas/" + CUR.id + "/budget-policy", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    toast(resetToGlobal ? "已恢复继承全局混编与预算策略" : "本项目混编路由与预算护栏已保存");
+    renderCost();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
 async function renderCost() {
   const box = $("#costview"); if (!box) return;
   let d; try { d = await api("/api/dramas/" + CUR.id + "/cost-dashboard"); }
@@ -2855,46 +2937,94 @@ async function renderCost() {
   const ru = d.real_usage || {};
   const byModel = ru.by_model || [];
   const recent = ru.recent || [];
+  const pol = d.budget_policy || {};
+  const est = d.mixed_estimate || {};
+  const tiers = d.routing_tiers || [];
+  const estByTier = {};
+  (est.tiers || []).forEach(t => { estByTier[t.tier] = t; });
+  const profs = d.profiles || [];
+  const lvlCls = est.budget_level === "over" ? "bad" : (est.budget_level === "warn" ? "gold" : "ok");
+  const lvlTxt = est.budget_level === "over" ? "超预算上限" : (est.budget_level === "warn" ? "接近预警线" : "预算健康");
   box.innerHTML = `
-    <h2 style="font-size:var(--fs-table);margin-top:0">百炼真实 Token 与媒体消耗 <span class="hint">${esc(ru.source || "供应商接口实测回传")}</span></h2>
+    <h2 style="font-size:var(--fs-table);margin-top:0">百炼与多供应商真实消耗 <span class="hint">${esc(ru.source || "供应商接口实测回传")}</span></h2>
     <div class="stats" style="margin-bottom:14px">
-      <div class="stat"><div class="k">${fmtTokens(ru.text_total_tokens || ru.total_tokens || 0)}</div><div class="l">文本 LLM Token（入 ${fmtTokens(ru.text_prompt_tokens || 0)} / 出 ${fmtTokens(ru.text_completion_tokens || 0)}；含多模态总计 ${fmtTokens(ru.total_tokens || 0)}）</div></div>
-      <div class="stat"><div class="k">${ru.text_cache_hit_rate != null ? ru.text_cache_hit_rate : (ru.cache_hit_rate || 0)}%</div><div class="l">文本前缀缓存命中率（节省 ${fmtTokens(ru.text_cached_tokens || ru.cached_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${fmtTokens(ru.text_total_tokens || ru.total_tokens || 0)}</div><div class="l">文本 LLM Token（入 ${fmtTokens(ru.text_prompt_tokens || 0)} / 出 ${fmtTokens(ru.text_completion_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${ru.text_cache_hit_rate != null ? ru.text_cache_hit_rate : (ru.cache_hit_rate || 0)}%</div><div class="l">前缀缓存命中（省 ${fmtTokens(ru.text_cached_tokens || ru.cached_tokens || 0)}）</div></div>
       <div class="stat"><div class="k">${ru.image_count || 0} 张 · ${ru.video_seconds || 0}s</div><div class="l">真实生图 / 视频时长</div></div>
       <div class="stat"><div class="k">${ru.calls || 0} 次</div><div class="l">真实调用 · 配音 ${ru.audio_chars || 0} 字 · 耗时 ${((ru.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
     </div>
-    ${byModel.length ? `<div class="card" style="padding:0;margin-bottom:16px"><table>
+    ${byModel.length ? `<div class="card" style="padding:0;margin-bottom:14px"><table>
       <thead><tr><th>模型</th><th>调用次数</th><th>输入/输出 Token</th><th>缓存命中</th><th>图/视频/配音</th></tr></thead><tbody>
       ${byModel.map(m => `<tr><td><b>${esc(m.model)}</b> <span class="pill" style="font-size:11px">${esc(m.kind)}</span></td>
         <td>${m.calls}</td><td>${fmtTokens(m.prompt_tokens)} / ${fmtTokens(m.completion_tokens)}</td>
         <td>${fmtTokens(m.cached_tokens)}</td>
         <td>${m.image_count ? m.image_count + " 张 " : ""}${m.video_seconds ? m.video_seconds + "s " : ""}${m.audio_chars ? m.audio_chars + " 字" : ""}${(!m.image_count && !m.video_seconds && !m.audio_chars) ? "—" : ""}</td></tr>`).join("")}
-      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:14px">本项目尚无真实供应商调用记录（执行剧本精写、定妆照、分镜生图、视频或配音后将自动记账）。</div>`}
-    ${recent.length ? `<details style="margin-bottom:16px"><summary style="cursor:pointer;font-size:var(--fs-sm);font-weight:600">最近真实调用明细（${recent.length} 条）</summary>
-      <div class="card" style="padding:0;margin-top:8px"><table>
-        <thead><tr><th>时间</th><th>动作</th><th>模型</th><th>Token</th><th>耗时</th></tr></thead><tbody>
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">本项目尚无真实供应商调用记录（执行剧本精写、定妆照、分镜生图、视频或配音后将自动记账）。</div>`}
+    ${recent.length ? `<details class="meta-fold"><summary><b>最近真实调用明细</b><span>${recent.length} 条</span><span style="margin-left:auto">展开 ▾</span></summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th>时间</th><th>动作</th><th>模型</th><th>消耗</th><th>耗时</th></tr></thead><tbody>
         ${recent.map(r => `<tr><td class="muted">${fmtTime(r.created_at)}</td><td>${esc(r.action)}</td><td>${esc(r.model)}</td>
           <td>${r.total_tokens || (r.image_count ? r.image_count + "张图" : (r.video_seconds ? r.video_seconds + "s视频" : (r.audio_chars ? r.audio_chars + "字" : "—")))}</td>
           <td>${(r.elapsed_ms / 1000).toFixed(1)}s</td></tr>`).join("")}
         </tbody></table></div></details>` : ""}
-    <h2 style="font-size:var(--fs-table)">预算预估模型（M14 规划口径）</h2>
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">${d.north_star.deliverable_minutes}</div><div class="l">可交付母版分钟</div></div>
-      <div class="stat"><div class="k">¥${d.north_star.est_cost_cny}</div><div class="l">预估总成本</div></div>
-      <div class="stat"><div class="k">${d.north_star.minutes_per_yuan}</div><div class="l">每元产出分钟（北极星）</div></div>
-      <div class="stat"><div class="k">${esc(d.budget.level)}</div><div class="l">预算预警</div></div>
+
+    <h2 style="font-size:var(--fs-table);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span>本项目混编路由与预算控制 <span class="pill ${pol.inherited ? "" : "ok"}" style="margin-left:6px">${pol.inherited ? "继承全局" : "项目独立配置"}</span> <span class="pill ${lvlCls}">${lvlTxt}</span></span>
+      <button class="btn ghost sm" onclick="go('models')">去「模型与预算」录入 Seedance / Kling / Vidu / Veo Key →</button>
+    </h2>
+    <div class="stats" style="margin-bottom:12px">
+      <div class="stat"><div class="k">¥${est.mixed_total_cny != null ? est.mixed_total_cny : d.north_star.est_cost_cny}</div><div class="l">当前策略预估（${est.total_shots || 0} 镜 · ${est.total_seconds || 0}s）</div></div>
+      <div class="stat"><div class="k">¥${est.all_default_cny != null ? est.all_default_cny : "—"}</div><div class="l">纯主方案预估</div></div>
+      <div class="stat"><div class="k">¥${est.all_premium_cny != null ? est.all_premium_cny : "—"}</div><div class="l">全片顶流参考（混编省 ${est.saved_vs_all_premium_pct || 0}%）</div></div>
+      <div class="stat"><div class="k">¥${pol.budget_cap_cny || 5000}</div><div class="l">预算上限（已占 ${est.budget_ratio_pct || 0}% · 预警 ${pol.warn_pct || 80}%）</div></div>
     </div>
-    <h2 style="font-size:var(--fs-table)">过程指标</h2>
-    <div class="card">${d.process.map(x => `<div style="margin-bottom:12px">
-      <div style="display:flex;justify-content:space-between;font-size:var(--fs-sm)"><span>${esc(x.name)}</span><b>${x.value}${x.name.includes("调用") ? "" : "%"}</b></div>
-      ${bar(x.name.includes("重试") || x.name.includes("调用") ? x.value : x.value)}</div>`).join("")}</div>
-    <h2 style="font-size:var(--fs-table)">影视过程指标（与成本并列）</h2>
-    <div class="card">${d.film_process.map(x => `<div style="margin-bottom:12px">
-      <div style="display:flex;justify-content:space-between;font-size:var(--fs-sm)"><span>${esc(x.name)}</span><b>${x.value}%</b></div>
-      ${bar(x.value)}</div>`).join("")}</div>
-    <div class="muted" style="font-size:var(--fs-meta);margin-top:10px">规模：${d.scale.episodes} 集 · ${d.scale.shots} 镜 · ${d.scale.characters} 角色</div>
-    <h2 style="font-size:var(--fs-table)">生成前确认闸 <span class="hint">花额度前逐镜摊开（C6）</span></h2>
-    <div class="card" id="costprev"><button class="btn ghost" onclick="costPreview()">预估本项目生成成本</button></div>`;
+    <div class="card" style="margin-bottom:14px;padding:14px 16px">
+      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);font-weight:600">
+          <input type="checkbox" id="pb_enabled" ${pol.enabled ? "checked" : ""} style="width:auto"> 启用本项目按镜头混编路由</label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+          <span class="muted">预算上限 ¥</span>
+          <input id="pb_cap" type="number" min="0" step="100" value="${pol.budget_cap_cny != null ? pol.budget_cap_cny : 5000}" style="width:110px;padding:5px 8px"></label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+          <span class="muted">预警线 %</span>
+          <input id="pb_warn" type="number" min="10" max="100" value="${pol.warn_pct || 80}" style="width:72px;padding:5px 8px"></label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+          <input type="checkbox" id="pb_hard" ${pol.hard_stop !== false ? "checked" : ""} style="width:auto"> 超预算硬阻断</label>
+      </div>
+      <div class="table-scroll"><table>
+        <thead><tr><th>镜头档位</th><th>本项目分布</th><th>绑定配置方案</th><th>抽卡</th><th>当前模型 / 预估</th></tr></thead><tbody>
+        ${tiers.map(t => {
+          const et = estByTier[t.id] || {};
+          const selPid = (pol.tier_profiles || {})[t.id] || "";
+          const tk = (pol.tier_takes || {})[t.id] || 1;
+          return `<tr>
+            <td><b>${esc(t.label)}</b><div class="muted" style="font-size:var(--fs-micro)">推荐：${esc(t.recommend)}</div></td>
+            <td class="num">${et.shots || 0} 镜 · ${et.seconds || 0}s</td>
+            <td><select id="pb_tp_${t.id}" style="min-width:200px;padding:5px 8px;font-size:var(--fs-sm)">${_routingProfileOptions(profs, selPid)}</select></td>
+            <td><select id="pb_tk_${t.id}" style="width:72px;padding:5px 8px;font-size:var(--fs-sm)">${[1,2,3,4].map(n => `<option value="${n}" ${tk === n ? "selected" : ""}>${n} 次</option>`).join("")}</select></td>
+            <td><span class="pill ${et.routed ? "ok" : ""}" style="font-size:var(--fs-micro)">${esc(et.model || "—")}</span> <b class="num" style="margin-left:6px">¥${et.cost_cny || 0}</b>${et.fallback ? '<div class="muted" style="font-size:11px;color:var(--warn)">未设 Key，自动降级主方案</div>' : ""}</td>
+          </tr>`;
+        }).join("")}
+        </tbody></table></div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+        <button class="btn sm" onclick="saveProjectBudgetPolicy(false)">保存本项目预算与路由</button>
+        ${!pol.inherited ? `<button class="btn ghost sm" onclick="saveProjectBudgetPolicy(true)">恢复继承全局</button>` : ""}
+        <span class="muted" style="font-size:var(--fs-meta)">${esc(est.price_note || "单价为参考估算值，未绑定方案的档位自动走当前生效主方案")}</span>
+      </div>
+    </div>
+
+    <details class="meta-fold">
+      <summary><b>过程指标与生成前确认闸（C6）</b><span>规模：${d.scale.episodes} 集 · ${d.scale.shots} 镜 · ${d.scale.characters} 角色</span><span style="margin-left:auto">展开 ▾</span></summary>
+      <div class="row2" style="margin-bottom:12px">
+        <div class="card" style="padding:14px">${d.process.map(x => `<div style="margin-bottom:8px">
+          <div style="display:flex;justify-content:space-between;font-size:var(--fs-sm)"><span>${esc(x.name)}</span><b>${x.value}${x.name.includes("调用") ? "" : "%"}</b></div>
+          ${bar(x.value)}</div>`).join("")}</div>
+        <div class="card" style="padding:14px">${d.film_process.map(x => `<div style="margin-bottom:8px">
+          <div style="display:flex;justify-content:space-between;font-size:var(--fs-sm)"><span>${esc(x.name)}</span><b>${x.value}%</b></div>
+          ${bar(x.value)}</div>`).join("")}</div>
+      </div>
+      <div id="costprev"><button class="btn ghost sm" onclick="costPreview()">预估本项目生成成本（C6 确认闸）</button></div>
+    </details>`;
 }
 
 /* 母版 QC 逐项（M11.5/M11.6） */
@@ -3693,8 +3823,17 @@ async function runPipeline(id) {
   if (b) b.disabled = true;
   const t0 = Date.now();
   const tick = setInterval(() => { if (b) b.textContent = "运行中… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
-  try { const r = await api("/api/dramas/" + id + "/run", { method: "POST" });
-    toast("流水线完成 " + r.summary.passed + "/" + r.summary.total); viewProject(id);
+  try {
+    const r = await api("/api/dramas/" + id + "/run", { method: "POST" });
+    const lm = r.llm_metrics || {};
+    if (lm.real_llm) {
+      toast(`第 1 集 AI 剧本与连续分镜已就绪（${r.summary.passed}/${r.summary.total}），可点「⚡ 一键自动制作本集」继续出图/配音/视频`);
+    } else if (lm.fallback_reason) {
+      toast("⚠ 大模型调用回退为骨架草稿：" + lm.fallback_reason);
+    } else {
+      toast("流水线完成 " + r.summary.passed + "/" + r.summary.total);
+    }
+    viewProject(id);
   } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.innerHTML = ico("play") + " 运行流水线"; } }
   finally { clearInterval(tick); }
 }
@@ -6188,20 +6327,29 @@ function modelProfileById(id) {
 }
 function profileDerivePreview(baseUrl) {
   const u = String(baseUrl || "").trim().replace(/\/+$/, "");
-  if (!u) return "填写后自动推导调用端点";
+  if (!u) return "填写后自动识别供应商协议并推导调用端点";
   const low = u.toLowerCase();
   if (low.includes("aliyuncs.com")) {
     let root = u;
     for (const suf of ["/compatible-mode/v1", "/api/v1", "/apps/anthropic", "/v1"]) {
       if (low.endsWith(suf)) { root = u.slice(0, -suf.length); break; }
     }
-    return `百炼自动双端点：文本 → ${root}/compatible-mode/v1 ｜ 图像/视频/语音 → ${root}/api/v1`;
+    return `百炼双端点：文本 → ${root}/compatible-mode/v1 ｜ 图像/视频/语音 → ${root}/api/v1`;
+  }
+  if (low.includes("volces.com") || low.includes("volcengine.com")) {
+    return `火山方舟 Ark（Seedance 2.0/2.5 原生异步协议）：视频 → ${u}/contents/generations/tasks（支持多参考图 + 原生音画）`;
+  }
+  if (low.includes("klingai.com")) {
+    return `可灵 Kling 官方协议：视频 → ${u}/videos/image2video（支持 Bearer Token 或 AccessKey:SecretKey 自动签 JWT）`;
+  }
+  if (low.includes("vidu.cn") || low.includes("vidu.com") || low.includes("shengshu")) {
+    return `生数 Vidu Q2 官方协议：视频 → ${u}/reference2video（支持最多 7 张角色参考图，Token 鉴权）`;
   }
   if (low.includes("generativelanguage.googleapis.com")) {
     const root = low.endsWith("/openai") ? u.slice(0, -"/openai".length) : u;
-    return `Gemini 自动双端点：文本/图像 → ${root}/openai ｜ 视频 → ${root}`;
+    return `Google Gemini / Veo 3.1：文本/图像 → ${root}/openai ｜ 视频 → ${root}/models/{model}:predictLongRunning`;
   }
-  return `统一端点：${u}`;
+  return `OpenAI 兼容 / 聚合网关统一端点：${u}`;
 }
 function profileUpdatePreview() {
   const el = $("#pf_url_preview");
@@ -6422,6 +6570,37 @@ function modelProfileRow(p, canEdit) {
     </div>` : ""}
   </div>`;
 }
+function openProfileWithTemplate(tplId) {
+  openProfileModal(null, false);
+  profileApplyTemplate(tplId);
+}
+async function saveGlobalRoutingPolicy() {
+  const body = {
+    enabled: !!($("#rp_enabled") && $("#rp_enabled").checked),
+    budget_cap_cny: Number(($("#rp_cap") || {}).value || 5000),
+    warn_pct: Number(($("#rp_warn") || {}).value || 80),
+    hard_stop: !!($("#rp_hard") && $("#rp_hard").checked),
+    tier_profiles: {
+      standard: ($("#rp_tp_standard") || {}).value || null,
+      dialogue_closeup: ($("#rp_tp_dialogue_closeup") || {}).value || null,
+      action: ($("#rp_tp_action") || {}).value || null,
+      multi_character: ($("#rp_tp_multi_character") || {}).value || null,
+    },
+    tier_takes: {
+      standard: Number(($("#rp_tk_standard") || {}).value || 1),
+      dialogue_closeup: Number(($("#rp_tk_dialogue_closeup") || {}).value || 1),
+      action: Number(($("#rp_tk_action") || {}).value || 1),
+      multi_character: Number(($("#rp_tk_multi_character") || {}).value || 1),
+    },
+  };
+  try {
+    await api("/api/models/routing-policy", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    toast("全局混编路由与预算护栏已保存");
+    await reloadModels();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
 function renderModels() {
   const d = MODELS.data || {};
   const config = d.config || {}, providers = d.providers || {}, profiles = d.profiles || [];
@@ -6494,6 +6673,51 @@ function renderModels() {
       ${canEdit ? "" : "当前角色只读，只有管理员可以修改。"}
     </div>
   </div>`;
+  const rp = d.routing_policy || {};
+  const rTiers = d.routing_tiers || [];
+  const routingSection = `<div class="card" style="margin-bottom:16px">
+    <div class="model-kind-head">
+      <div class="mk-title">${ico("route")}<div><b>按镜头混合编队路由 & 默认预算护栏（好钢用在刀刃上）</b>
+        <span>80% 常规镜头走当前性价比主方案（如百炼 Wan 3.0），关键 20% 镜头（近景飙戏 / 大动作打斗 / 多人同框）按场景路由给顶流商业模型；未绑定的档位自动无痛降级主方案</span></div></div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <span class="pill ${rp.enabled ? "ok" : ""}">${rp.enabled ? "混编路由已启用" : "单主方案模式"}</span>
+        ${canEdit ? `<label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);font-weight:600;cursor:pointer">
+          <input type="checkbox" id="rp_enabled" ${rp.enabled ? "checked" : ""} style="width:auto"> 启用混编</label>` : ""}
+      </div>
+    </div>
+    ${canEdit ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0 12px">
+      <span class="muted" style="font-size:var(--fs-meta)">快捷接入顶流视频模型（已内置原生适配器，填 Key 与 URL 即通）：</span>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ 火山方舟 Seedance 2.0/2.5</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 3.0</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('vidu_official')">＋ 生数 Vidu Q2</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Google Veo 3.1</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('gateway_302')">＋ 302.AI 聚合网关</button>
+    </div>` : ""}
+    <div class="table-scroll"><table>
+      <thead><tr><th>镜头场景档位</th><th>推荐专项模型</th><th>路由目标方案（视频通道）</th><th>抽卡次数</th></tr></thead><tbody>
+      ${rTiers.map(t => {
+        const selPid = (rp.tier_profiles || {})[t.id] || "";
+        const tk = (rp.tier_takes || {})[t.id] || 1;
+        return `<tr>
+          <td><b>${esc(t.label)}</b><div class="muted" style="font-size:var(--fs-micro)">${esc(t.desc)}</div></td>
+          <td class="muted" style="white-space:normal;min-width:160px">${esc(t.recommend)}</td>
+          <td><select id="rp_tp_${t.id}" ${canEdit ? "" : "disabled"} style="min-width:220px;padding:6px 8px;font-size:var(--fs-sm)">${_routingProfileOptions(profiles, selPid)}</select></td>
+          <td><select id="rp_tk_${t.id}" ${canEdit ? "" : "disabled"} style="width:76px;padding:6px 8px;font-size:var(--fs-sm)">${[1,2,3,4].map(n => `<option value="${n}" ${tk === n ? "selected" : ""}>${n} 次</option>`).join("")}</select></td>
+        </tr>`;
+      }).join("")}
+      </tbody></table></div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+        <span class="muted">默认项目预算上限 ¥</span>
+        <input id="rp_cap" type="number" min="0" step="100" ${canEdit ? "" : "disabled"} value="${rp.budget_cap_cny != null ? rp.budget_cap_cny : 5000}" style="width:110px;padding:5px 8px"></label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+        <span class="muted">预警线 %</span>
+        <input id="rp_warn" type="number" min="10" max="100" ${canEdit ? "" : "disabled"} value="${rp.warn_pct || 80}" style="width:72px;padding:5px 8px"></label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm)">
+        <input type="checkbox" id="rp_hard" ${rp.hard_stop !== false ? "checked" : ""} ${canEdit ? "" : "disabled"} style="width:auto"> 超预算硬阻断保护</label>
+      ${canEdit ? `<button class="btn sm" style="margin-left:auto" onclick="saveGlobalRoutingPolicy()">保存混编与预算策略</button>` : ""}
+    </div>
+  </div>`;
   setMain({
     title: "模型与预算",
     left: "<button class=\"btn ghost sm\" onclick=\"go('model-guide')\">设置指南</button>",
@@ -6501,7 +6725,7 @@ function renderModels() {
       ${activeProfile ? `<span class="pill ${activeProfile.billing_mode === "token_plan" ? "gold" : "ok"}">当前方案：${esc(activeProfile.name)}</span>` : ""}
       <span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
       <span class="pill">总计 ${available.length}/6 类</span></div>`,
-    body: `${usageStrip}${profilesSection}
+    body: `${usageStrip}${profilesSection}${routingSection}
     <details style="margin:18px 0" ${profiles.length ? "" : "open"}>
       <summary style="cursor:pointer;font-weight:600;padding:8px 0">高级：按单类独立配置与混搭（核心 ${coreCount}/3 · 进阶 ${optCount}/3 · 由上方方案统一接管时无需展开）</summary>
       <p class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin:6px 0 12px">

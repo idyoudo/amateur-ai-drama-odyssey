@@ -9,22 +9,38 @@
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-# 真实阿里云百炼系统音色池（支持 CosyVoice v2/v3 与 Qwen-Audio TTS，按角色原型自动分配）
+# 真实阿里云百炼系统音色池（支持 CosyVoice v2/v3 与 Qwen-Audio-3.0 TTS，按角色原型自动分配）
 VOICE_ARCHETYPE_POOL = [
-    {"voice_key": "longjielidou", "label": "清亮少年音", "gender": "boy", "tags": ("少年", "男孩", "11岁", "12岁", "13岁", "儿童", "孩子", "学生", "顽皮")},
-    {"voice_key": "longanlingxin", "label": "清澈女声/少女", "gender": "female", "tags": ("少女", "女孩", "女主", "灵动", "清亮", "温柔", "年轻女性")},
-    {"voice_key": "longxiaochun", "label": "干练都市女声", "gender": "female", "tags": ("中年女性", "女强人", "母亲", "阿姨", "锐利", "尖酸", "高冷", "严厉女")},
-    {"voice_key": "longanlufeng", "label": "沉稳爆发男声", "gender": "male", "tags": ("中年男", "暴躁", "严厉", "反派", "老板", "总裁", "父亲", "发福")},
-    {"voice_key": "longlaotie", "label": "粗犷豪爽男声", "gender": "male", "tags": ("巨人", "大汉", "糙汉", "直爽", "豪迈", "胡子", "魁梧", "管理员")},
-    {"voice_key": "longshu", "label": "低沉磁性男声", "gender": "male", "tags": ("神秘", "教授", "导师", "冷峻", "阴沉", "黑衣", "反派头目", "长者")},
-    {"voice_key": "longshuo", "label": "干练青年男声", "gender": "male", "tags": ("青年", "男主", "学长", "警探", "律师", "精英", "干练")},
-    {"voice_key": "longanyang", "label": "全情绪演戏标杆音", "gender": "male", "tags": ("情绪", "主角", "多变", "爆发")},
+    {"voice_key": "longjielidou", "qwen3_voice": "longanlufeng", "persona_hint": "清脆活泼的少年童声", "label": "清亮少年音", "gender": "boy", "tags": ("少年", "男孩", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "儿童", "孩子", "学生", "顽皮", "小天")},
+    {"voice_key": "longanlingxin", "qwen3_voice": "longanlingxin", "persona_hint": "温柔清澈的年轻女声", "label": "清澈女声/少女", "gender": "female", "tags": ("少女", "女孩", "女主", "灵动", "清亮", "温柔", "年轻女性")},
+    {"voice_key": "longxiaochun", "qwen3_voice": "longanlingxin", "persona_hint": "干练锐利的都市成熟女声", "label": "干练都市女声", "gender": "female", "tags": ("中年女性", "女强人", "母亲", "阿姨", "锐利", "尖酸", "高冷", "严厉女")},
+    {"voice_key": "longanlufeng", "qwen3_voice": "longanlufeng", "persona_hint": "热情爽朗的青年男声", "label": "沉稳爆发男声", "gender": "male", "tags": ("青年", "男主", "开朗", "热情", "暴躁", "严厉", "老板", "总裁")},
+    {"voice_key": "longlaotie", "qwen3_voice": "longanzhi", "persona_hint": "豪爽粗犷的中年大叔声音", "label": "粗犷豪爽男声", "gender": "male", "tags": ("大叔", "叔叔", "巨人", "大汉", "糙汉", "直爽", "豪迈", "胡子", "魁梧", "管理员", "张叔", "李叔")},
+    {"voice_key": "longanzhi", "qwen3_voice": "longanzhi", "persona_hint": "低沉睿智的成熟男声", "label": "低沉睿智男声", "gender": "male", "tags": ("神秘", "教授", "导师", "冷峻", "阴沉", "黑衣", "反派头目", "长者", "父亲")},
+    {"voice_key": "longshuo", "qwen3_voice": "longanlufeng", "persona_hint": "干练果断的青年男声", "label": "干练青年男声", "gender": "male", "tags": ("学长", "警探", "律师", "精英", "干练")},
+    {"voice_key": "longanyang", "qwen3_voice": "longanlufeng", "persona_hint": "富有戏剧张力的男声", "label": "全情绪演戏标杆音", "gender": "male", "tags": ("情绪", "主角", "多变", "爆发")},
 ]
+
+# 实测 qwen-audio-3.0-tts-plus 在百炼 Token Plan 上稳定返回 HTTP 200 且支持 Freestyle instruction 的系统音色
+QWEN_AUDIO_3_VERIFIED_VOICES = ("longanlingxin", "longanlufeng", "longanzhi")
+_VOICE_TO_QWEN3 = {v["voice_key"]: v["qwen3_voice"] for v in VOICE_ARCHETYPE_POOL}
+_VOICE_TO_PERSONA = {v["voice_key"]: v["persona_hint"] for v in VOICE_ARCHETYPE_POOL}
+
+
+def resolve_compatible_voice(voice_key: str, model: str = "") -> str:
+    """按目标 TTS 模型将选角音色映射到实测可用的系统音色（防止 qwen-audio-3.0 对旧版音色 400 全部退化为单音色）。"""
+    vk = str(voice_key or "").strip() or "longanlufeng"
+    m = str(model or "").lower()
+    if "qwen-audio-3" in m or "qwen-audio" in m:
+        if vk in QWEN_AUDIO_3_VERIFIED_VOICES:
+            return vk
+        return _VOICE_TO_QWEN3.get(vk, "longanlufeng")
+    return vk
 
 # CosyVoice v2/v3 官方严格情感标签映射（格式必须为 "你说话的情感是<val>。"）
 _EMOTION_RULES = [
     (("暴怒", "愤怒", "怒吼", "咆哮", "狰狞", "厉声", "嘶吼", "崩溃", "发火", "咬牙", "拍桌", "喝斥"), "angry", 1.12, "怒目圆睁、咬牙低吼、情绪极具压迫感"),
-    (("震惊", "惊恐", "骇然", "尖叫", "颤声", "惊呼", "不可置信", "急问"), "surprised", 1.10, "瞳孔骤缩、神情剧震、气息急促"),
+    (("震惊", "惊恐", "骇然", "尖叫", "颤声", "惊呼", "惊喜", "惊叹", "惊讶", "吃惊", "不可置信", "急问"), "surprised", 1.10, "瞳孔骤缩、神情剧震、气息急促"),
     (("恐惧", "害怕", "慌张", "发抖", "畏惧", "紧张", "戒备", "压低"), "fearful", 1.04, "眼神警惕游移、声音紧绷发颤"),
     (("厌恶", "鄙夷", "冷笑", "嘲讽", "嘲弄", "尖酸", "轻蔑", "不屑", "嫌弃"), "disgusted", 0.98, "嘴角冷峭上扬、目光轻蔑锐利"),
     (("悲伤", "哽咽", "痛苦", "绝望", "委屈", "低落", "失落", "哀求", "伤心"), "sad", 0.90, "眼眶微红、神情隐忍克制、语调沉痛"),
@@ -50,7 +66,7 @@ def pick_distinct_voice(char_info: Dict[str, Any], used_voices: Optional[List[st
         "name", "archetype", "appearance", "speech_style", "flaw_contrast", "obsession"
     ))
     # 判断大致性别/年龄倾向
-    is_boy = any(w in probe for w in ("11岁", "12岁", "13岁", "少年", "男孩", "小男孩", "哈利", "罗恩", "达力"))
+    is_boy = any(w in probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "少年", "男孩", "小男孩", "儿童", "孩子", "哈利", "罗恩", "达力"))
     is_female = any(w in probe for w in ("女", "少女", "阿姨", "母亲", "妈妈", "姐妹", "佩妮", "赫敏", "小姐", "女士"))
 
     scored: List[Tuple[int, str]] = []
@@ -83,8 +99,14 @@ def pick_distinct_voice(char_info: Dict[str, Any], used_voices: Optional[List[st
     return scored[0][1] if scored else "longanlufeng"
 
 
-def resolve_vocal_acting(emotion: str = "", dialogue: str = "", vocal_delivery: str = "") -> Dict[str, Any]:
-    """将中文戏剧表演情绪编译为 CosyVoice v2/v3 官方 instruction、语速 rate 与表演提示。"""
+def resolve_vocal_acting(
+    emotion: str = "",
+    dialogue: str = "",
+    vocal_delivery: str = "",
+    char_persona: str = "",
+    voice_key: str = "",
+) -> Dict[str, Any]:
+    """将中文戏剧表演情绪编译为 CosyVoice / Qwen-Audio-3.0 情感演戏 instruction、语速 rate 与表演提示。"""
     probe = " ".join([str(emotion or ""), str(vocal_delivery or ""), str(dialogue or "")])
     emo_code = "neutral"
     rate = 1.02
@@ -112,8 +134,17 @@ def resolve_vocal_acting(emotion: str = "", dialogue: str = "", vocal_delivery: 
             rate = 1.06
             visual_cue = "挑眉质问、目光直刺对手"
 
-    # CosyVoice v2/v3 严格格式：中文固定句式 + 句号结尾
-    instruction = "你正在进行闲聊互动，你说话的情感是%s。" % emo_code if emo_code != "neutral" else ""
+    # 结合角色声线人设 + 情绪标签（兼容 CosyVoice 严格标签与 Qwen-Audio-3.0 Freestyle 指令）
+    persona_hint = str(char_persona or "").strip() or _VOICE_TO_PERSONA.get(str(voice_key or "").strip(), "")
+    if emo_code != "neutral":
+        if persona_hint:
+            instruction = "请用%s演绎台词，你说话的情感是%s。" % (persona_hint[:36], emo_code)
+        else:
+            instruction = "你正在进行闲聊互动，你说话的情感是%s。" % emo_code
+    elif persona_hint:
+        instruction = "请用%s自然口语演绎这段对话，富有生活感与真情实感。" % persona_hint[:36]
+    else:
+        instruction = ""
     return {
         "emotion_code": emo_code,
         "instruction": instruction,
@@ -149,11 +180,18 @@ def compile_performance_video_prompt(
     chars = list(characters or [])
     has_listener = len(chars) >= 2
 
+    spk_label = str(speaker or "").strip() or (chars[0] if chars else "画面中主角")
     perf_parts = []
     if audio_driven:
-        perf_parts.append("音频驱动精准对口型表演：说话角色正开口说出本镜台词，下颌与唇形随语音节奏自然张合")
+        perf_parts.append(
+            "音频驱动精准对口型表演：%s正开口说出中文台词“%s”，口型、下颌与呼吸节奏与参考音频严丝合缝同步"
+            % (spk_label, dl[:48])
+        )
     else:
-        perf_parts.append("说话表演镜头：画面中说话角色情绪饱满地张嘴说出对白，唇部自然开合、眉眼微表情随台词起伏")
+        perf_parts.append(
+            "原生声画同步表演镜头：%s情绪饱满地开口说出中文台词“%s”，唇部自然张合与语句节奏一致"
+            % (spk_label, dl[:48])
+        )
     perf_parts.append(acting["visual_acting_cue"])
     if vd:
         perf_parts.append("语气神态：%s" % vd[:40])
