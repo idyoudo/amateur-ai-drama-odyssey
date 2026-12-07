@@ -2138,12 +2138,22 @@ def run_project(project_id: int, reset_shots: bool = False):
                 if ol.get("extracted_characters"):
                     bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
                     char_names = list(bibles.keys()) or char_names
+                if ol.get("extracted_locations"):
+                    _sync_extracted_locations(p, ol["extracted_locations"])
             else:
                 ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=_ep)
-            viol = m2out.validate_outline(ol)
-            st_meta = {"violations": viol, "beats_covered": 15,
-                       "truby": list(m2out.enums.TRUBY_NODES),
-                       "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}
+            viol = [] if ol.get("form") == "short_drama" else m2out.validate_outline(ol)
+            st_meta = {
+                "violations": viol,
+                "beats_covered": 15 if ol.get("form") != "short_drama" else len(ol.get("scenes") or []),
+                "truby": list(m2out.enums.TRUBY_NODES),
+                "ppi": ol.get("ppi", ol.get("act1_break", 0.22)),
+                "midpoint": ol.get("midpoint", 0.50),
+                "ppii": ol.get("ppii", ol.get("act2_break", 0.80)),
+                "opening_hook": ol.get("opening_hook") or "",
+                "ending_cliffhanger": ol.get("ending_cliffhanger") or "",
+                "retention_score": ol.get("retention_score"),
+            }
             if _ep == 1:
                 st_meta.update(ep1_meta)
             s.query(jobs_db.Script).filter(
@@ -2152,7 +2162,17 @@ def run_project(project_id: int, reset_shots: bool = False):
             s.add(jobs_db.Script(project_id=project_id, episode_id=_ep, form=ol["form"],
                                  scenes=ol["scenes"], structure=st_meta))
             _delete_shots_cascade(s, project_id, episode_id=_ep)
-            for _sh in make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect):
+            if ol.get("form") == "short_drama":
+                from film import director_storyboard as dir_sb
+                vc_run = _project_visual_constitution(p)
+                ep_shots, _ = dir_sb.generate_continuous_storyboard(
+                    ol["scenes"], vc_run, char_names, bibles,
+                    locations=(p.source_meta or {}).get("locations") or [],
+                    text_adapter=None, aspect=aspect,
+                )
+            else:
+                ep_shots = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
+            for _sh in ep_shots:
                 _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
 
         for sh in shots_all:
@@ -2458,7 +2478,7 @@ def update_shot(shot_id: int, body: dict):
 
 def _resolve_public_audio_url(cont):
     """获取可被 Wan 2.5/2.6 音频驱动访问的公网音频 URL（优先公网基址 + 本地持久化音频，其次上游 OSS URL）。"""
-    pub_base = (os.environ.get("AADO_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    pub_base = (os.environ.get("AADO_PUBLIC_BASE_URL") or os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     vurl = str((cont or {}).get("voice_url") or "").strip()
     if pub_base and vurl.startswith("/media/"):
         return pub_base + vurl

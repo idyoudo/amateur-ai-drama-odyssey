@@ -110,6 +110,21 @@ _alias = _j.dumps({"scenes": [{"场次": i + 1, "事件": "雨夜对峙%d" % (i 
 ol_al = _parse_llm_outline(_alias)
 check("中英别名键正常解析", ol_al is not None and ol_al["scenes"][0]["event"] == "雨夜对峙1"
       and ol_al["scenes"][0]["dialogue_sample"] == "别躲了！" and ol_al["scenes"][0]["speaker"] == "哈利·波特")
+# 回归：qwen4-max 在 json_mode 下把整集短剧对象包在单元素数组 [{"scenes":[...]}] 中也能正确解包
+_wrapped_sd = _j.dumps([{
+    "opening_hook": "0-3秒强冲突",
+    "ending_cliffhanger": "水底冷光断章",
+    "characters": [{"name": "林小天", "archetype": "少年"}],
+    "locations": [{"location_id": "LOC_01", "name": "河边柳树下"}],
+    "scenes": [{"number": i + 1, "location_id": "LOC_01", "location": "河边柳树下",
+                "event": "事件%d" % (i + 1), "goal": "钓大鱼", "conflict": "竹竿快断", "result": "金鲤跃水",
+                "characters": ["林小天"],
+                "dialogue_turns": [{"speaker": "林小天", "line": "抓住你了！", "emotion": "惊喜"}]} for i in range(4)],
+}])
+ol_wsd = _parse_llm_outline(_wrapped_sd, episode=1, mode="short_drama")
+check("兼容 qwen4-max 单元素数组包裹的 short_drama JSON",
+      ol_wsd is not None and ol_wsd["form"] == "short_drama" and len(ol_wsd["scenes"]) == 4
+      and ol_wsd["extracted_characters"][0]["name"] == "林小天" and ol_wsd["opening_hook"] == "0-3秒强冲突")
 
 class _FlakyTextAdapter:
     def __init__(self):

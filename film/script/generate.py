@@ -153,9 +153,20 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         if data is None:
             return None
     if isinstance(data, list):
-        scenes_raw = data
-        data = {"scenes": scenes_raw}
+        # 兼容 qwen4-max 在 json_mode 下把整集对象包在单元素数组 [{"opening_hook":..., "scenes":[...]}] 中
+        if len(data) == 1 and isinstance(data[0], dict) and isinstance(data[0].get("scenes"), list):
+            data = data[0]
+            scenes_raw = data.get("scenes")
+        else:
+            scenes_raw = data
+            data = {"scenes": scenes_raw}
     else:
+        if isinstance(data, dict) and not isinstance(data.get("scenes"), list):
+            for _k in ("episode", "script", "data", "result"):
+                sub_d = data.get(_k)
+                if isinstance(sub_d, dict) and isinstance(sub_d.get("scenes"), list):
+                    data = sub_d
+                    break
         scenes_raw = (data or {}).get("scenes")
     if not isinstance(scenes_raw, list) or not scenes_raw:
         return None
