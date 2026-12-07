@@ -1851,7 +1851,8 @@ def _novel_excerpt_for_episode(s, p, episode=1):
 
 
 def _sync_extracted_characters(s, project_id, extracted_chars):
-    """把大模型从原著提取的真实角色圣经同步落库（仅替换无真实定妆图的占位「主角/配角」）。"""
+    """把大模型从原著提取的真实角色圣经同步落库（多音色差异化防撞音，仅替换无真实定妆图的占位「主角/配角」）。"""
+    from film import acting as acting_mod
     from film.casting import character as m3ch
     if not extracted_chars:
         return _project_character_maps(s, project_id)
@@ -1865,14 +1866,17 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
             existing.remove(c)
     s.flush()
     by_name = {c.name: c for c in existing}
+    used_voices = [c.voice_key for c in existing if c.voice_key and c.voice_key != "v1"]
     for ec in extracted_chars:
         name = str(ec.get("name") or "").strip()[:64]
         if not name:
             continue
-        voice = str(ec.get("voice_key") or "longanlingxin").strip()
-        if voice not in ("longanlingxin", "longanlufeng"):
-            voice = "longanlingxin"
         cur = by_name.get(name)
+        if cur and cur.voice_key and cur.voice_key not in ("", "v1"):
+            voice = cur.voice_key
+        else:
+            voice = acting_mod.pick_distinct_voice(ec, used_voices=used_voices)
+            used_voices.append(voice)
         old_vis = ((cur.source_meta or {}).get("bible") or {}).get("visual") or {} if cur else {}
         app_raw = str(ec.get("appearance") or "").strip()
         cos_raw = str(ec.get("costume") or "").strip()
@@ -2441,9 +2445,111 @@ def update_shot(shot_id: int, body: dict):
                 "move": sh.move, "duration": sh.duration, "dialogue": sh.dialogue, "prompt": sh.prompt}
 
 
+def _resolve_public_audio_url(cont):
+    """获取可被 Wan 2.5/2.6 音频驱动访问的公网音频 URL（优先公网基址 + 本地持久化音频，其次上游 OSS URL）。"""
+    pub_base = (os.environ.get("AADO_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    vurl = str((cont or {}).get("voice_url") or "").strip()
+    if pub_base and vurl.startswith("/media/"):
+        return pub_base + vurl
+    src = str((cont or {}).get("source_voice_url") or "").strip()
+    if src.startswith(("http://", "https://")):
+        return src
+    if vurl.startswith(("http://", "https://")):
+        return vurl
+    return ""
+
+
+def _synthesize_shot_voice_in_session(s, sh, body=None):
+    """在当前 DB 会话内为镜头生成带情绪演戏控制的 TTS 配音（CosyVoice v2/v3 instruction + rate）。"""
+    from film import acting as acting_mod
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    text = (body.get("text") or sh.dialogue or "").strip()
+    if not text:
+        return None, False
+    sh.dialogue = text
+    tts_cfg = _project_model_config(sh.project_id).get("tts", {})
+    tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
+    real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
+    voice = (body.get("voice") or "").strip()
+    cont = dict(sh.continuity or {})
+    speaker_name = str(cont.get("speaker") or "").strip()
+    lookup_names = ([speaker_name] if speaker_name else []) + list(sh.characters or [])
+    if not voice and lookup_names:
+        for cand_name in lookup_names:
+            c_row = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == sh.project_id,
+                jobs_db.Character.name == cand_name)).first()
+            if c_row and c_row.voice_key and c_row.voice_key != "v1":
+                voice = c_row.voice_key
+                break
+    acting_spec = acting_mod.resolve_vocal_acting(
+        emotion=str(body.get("emotion") or cont.get("emotion") or ""),
+        dialogue=text,
+        vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
+    )
+    if real_mode:
+        sub = tts_ad.submit({
+            "prompt": text,
+            "voice": voice or "longanyang",
+            "instruction": acting_spec["instruction"],
+            "rate": acting_spec["rate"],
+        })
+        raw_voice_url = sub.get("url") or ""
+        cont["source_voice_url"] = raw_voice_url
+        cont["voice_url"] = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
+        cont["voice_status"] = "已完成"
+        cont["voice_key"] = voice or "longanyang"
+        cont["acting_instruction"] = acting_spec["instruction"]
+        cont["acting_rate"] = acting_spec["rate"]
+        _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
+                      project_id=sh.project_id, episode_id=sh.episode_id,
+                      usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(text),
+                      elapsed_ms=sub.get("elapsed_ms") or 0)
+    else:
+        cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
+        cont["voice_status"] = "已完成"
+        cont["voice_key"] = voice or "longanyang"
+        cont["acting_instruction"] = acting_spec["instruction"]
+        cont["acting_rate"] = acting_spec["rate"]
+    sh.continuity = cont
+    return cont, real_mode
+
+
+@app.post("/api/dramas/{project_id}/characters/auto-cast-voices")
+def auto_cast_project_voices(project_id: int):
+    """一键为项目全员重新分配差异化真实音色（解决 10 角色挤在 2 个音色念书稿的问题，0 模型费用）。"""
+    from film import acting as acting_mod
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        chars = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
+        used = []
+        mapping = []
+        for c in chars:
+            bib = ((c.source_meta or {}).get("bible") or {})
+            vis = bib.get("visual") or {}
+            info = {
+                "name": c.name,
+                "archetype": bib.get("archetype") or "",
+                "appearance": vis.get("appearance") or "",
+                "speech_style": bib.get("speech_style") or "",
+                "voice_key": "",
+            }
+            vk = acting_mod.pick_distinct_voice(info, used_voices=used)
+            used.append(vk)
+            c.voice_key = vk
+            mapping.append({"id": c.id, "name": c.name, "voice_key": vk})
+        s.commit()
+    return {"project_id": project_id, "updated": len(mapping), "cast": mapping}
+
+
 @app.post("/api/shots/{shot_id}/video")
 def gen_shot_video(shot_id: int, body: dict = None):
-    """导演单镜图生视频（Wan 3.0 等）：优先以本镜已选关键帧为首帧参考图，提交异步视频任务。"""
+    """导演单镜音频驱动图生视频（Audio-First）：有台词镜先出情感配音，再传入 Wan 2.6 audio_url 与演戏指令实现口型表演合一。"""
+    from film import acting as acting_mod
     from film.suppliers import adapter as sup_adapter
     body = body or {}
     with Session() as s:
@@ -2454,10 +2560,35 @@ def gen_shot_video(shot_id: int, body: dict = None):
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
         bibles_v, portraits_v = _project_character_maps(s, sh.project_id)
-        prompt = _apply_safety_prompt(
+        cont = dict(sh.continuity or {})
+
+        # Audio-First 铁律：有台词镜若尚未配音，先自动生成情感演戏配音，再传入 audio_url 驱动口型与肢体表演
+        auto_audio_drive = bool(body.get("auto_audio_drive", True))
+        if real_mode and auto_audio_drive and (sh.dialogue or "").strip() and not _resolve_public_audio_url(cont):
+            try:
+                upd_cont, _ = _synthesize_shot_voice_in_session(s, sh, {})
+                if upd_cont:
+                    cont = upd_cont
+            except Exception:  # noqa: BLE001
+                pass
+
+        drive_audio_url = _resolve_public_audio_url(cont) if (auto_audio_drive and (sh.dialogue or "").strip()) else ""
+        base_prompt = _apply_safety_prompt(
             (body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip(),
             characters=sh.characters or [],
             character_bibles=bibles_v,
+        )
+        # 编译演戏级动态视频提示词（注入说话口型、情绪微表情、物理互动动作，彻底告别闭嘴发呆）
+        prompt = acting_mod.compile_performance_video_prompt(
+            base_prompt,
+            dialogue=sh.dialogue or "",
+            speaker=str(cont.get("speaker") or ""),
+            emotion=str(body.get("emotion") or cont.get("emotion") or ""),
+            physical_beat=str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or ""),
+            vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
+            characters=sh.characters or [],
+            size=sh.size or "MCU",
+            audio_driven=bool(drive_audio_url),
         )
         refs = []
         if media_cache.is_media_url(sh.image_key):
@@ -2469,11 +2600,13 @@ def gen_shot_video(shot_id: int, body: dict = None):
                     resolved = media_cache.resolve_for_provider(portraits_v[cn])
                     if resolved not in refs:
                         refs.append(resolved)
-        cont = dict(sh.continuity or {})
         if real_mode:
             dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
+            submit_payload = {"prompt": prompt, "reference_images": refs, "duration": dur}
+            if drive_audio_url:
+                submit_payload["audio_url"] = drive_audio_url
             try:
-                sub = vid_ad.submit({"prompt": prompt, "reference_images": refs, "duration": dur})
+                sub = vid_ad.submit(submit_payload)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
             import time as _time
@@ -2482,6 +2615,8 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_model"] = vid_cfg.get("model") or ""
             cont["video_duration_req"] = dur
             cont["video_submitted_at"] = _time.time()
+            cont["video_prompt"] = prompt
+            cont["audio_driven"] = bool(sub.get("audio_driven"))
             cont["usage_logged"] = False
             cont.pop("video_error", None)
             cont.pop("video_url", None)
@@ -2490,11 +2625,14 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_status"] = "已完成"
             cont["video_url"] = "mock/shot_%d.mp4" % sh.shot_no
             cont["video_model"] = "演示数据"
+            cont["video_prompt"] = prompt
+            cont["audio_driven"] = bool((sh.dialogue or "").strip())
             cont.pop("video_error", None)
         sh.continuity = cont
         s.commit()
     return {"shot_id": shot_id, "status": cont["video_status"],
-            "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"), "real": real_mode}
+            "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"),
+            "audio_driven": bool(cont.get("audio_driven")), "real": real_mode}
 
 
 @app.post("/api/shots/{shot_id}/video/refresh")
@@ -2688,8 +2826,7 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
 
 @app.post("/api/shots/{shot_id}/voice")
 def gen_shot_voice(shot_id: int, body: dict = None):
-    """导演单镜台词配音（Qwen-Audio 3.0 TTS Plus 等），返回音频 URL。"""
-    from film.suppliers import adapter as sup_adapter
+    """导演单镜情感演戏配音（CosyVoice v2/v3 instruction 情绪控制 + 差异化音色），返回音频 URL。"""
     body = body or {}
     with Session() as s:
         sh = s.get(jobs_db.Shot, shot_id)
@@ -2698,41 +2835,14 @@ def gen_shot_voice(shot_id: int, body: dict = None):
         text = (body.get("text") or sh.dialogue or "").strip()
         if not text:
             raise HTTPException(status_code=422, detail="请先填写本镜台词再配音")
-        sh.dialogue = text
-        tts_cfg = _project_model_config(sh.project_id).get("tts", {})
-        tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
-        real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
-        voice = (body.get("voice") or "").strip()
-        cont = dict(sh.continuity or {})
-        speaker_name = str(cont.get("speaker") or "").strip()
-        lookup_names = ([speaker_name] if speaker_name else []) + list(sh.characters or [])
-        if not voice and lookup_names:
-            for cand_name in lookup_names:
-                c_row = s.scalars(select(jobs_db.Character).where(
-                    jobs_db.Character.project_id == sh.project_id,
-                    jobs_db.Character.name == cand_name)).first()
-                if c_row and c_row.voice_key and c_row.voice_key != "v1":
-                    voice = c_row.voice_key
-                    break
-        if real_mode:
-            try:
-                sub = tts_ad.submit({"prompt": text, "voice": voice or "longanlingxin"})
-            except Exception as e:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
-            raw_voice_url = sub.get("url") or ""
-            cont["source_voice_url"] = raw_voice_url
-            cont["voice_url"] = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
-            cont["voice_status"] = "已完成"
-            _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
-                          project_id=sh.project_id, episode_id=sh.episode_id,
-                          usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(text),
-                          elapsed_ms=sub.get("elapsed_ms") or 0)
-        else:
-            cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
-            cont["voice_status"] = "已完成"
-        sh.continuity = cont
+        try:
+            cont, real_mode = _synthesize_shot_voice_in_session(s, sh, body)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
         s.commit()
-    return {"shot_id": shot_id, "status": "已完成", "voice_url": cont.get("voice_url"), "real": real_mode}
+    return {"shot_id": shot_id, "status": "已完成", "voice_url": (cont or {}).get("voice_url"),
+            "voice_key": (cont or {}).get("voice_key"), "acting_instruction": (cont or {}).get("acting_instruction") or "",
+            "real": real_mode}
 
 
 @app.get("/api/shots/{shot_id}/candidates")
@@ -4761,6 +4871,8 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 "grade_preset": cont.get("grade_preset") or "",
                 "is_flashback": bool(cont.get("is_flashback")),
                 "is_cliffhanger": bool(cont.get("is_cliffhanger")),
+                "audio_driven": bool(cont.get("audio_driven")),
+                "use_native_audio": bool(cont.get("use_native_audio")),
             })
         if not clips:
             raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)

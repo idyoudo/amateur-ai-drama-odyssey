@@ -11,7 +11,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from film import enums, safety as safety_mod
+from film import acting as acting_mod, enums, safety as safety_mod
 
 _SIZE_ZH = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}
 _ANGLE_ZH = {"eye_level": "平视", "low": "低机位仰拍", "high": "高机位俯拍", "over_shoulder": "过肩镜头", "dutch": "微倾构图"}
@@ -243,17 +243,19 @@ def _deterministic_scene_shots(
         "is_climax": False,
     })
 
-    # 2. 每轮有来有回的对白正反打镜头（严格保证 speaker ∈ characters）
+    # 2. 每轮有来有回的对白正反打镜头（严格保证 speaker ∈ characters + 绑定说话表演与肢体互动）
     for ti, turn in enumerate(turns[:4]):
         sp = _match_in_pool(turn.get("speaker") or sc_chars[ti % len(sc_chars)], sc_chars or all_chars)
         line = str(turn.get("line") or "").strip()
         emo = str(turn.get("emotion") or "").strip()
+        vdel = str(turn.get("vocal_delivery") or "").strip()
+        pbeat = str(turn.get("physical_beat") or "").strip()
         other = next((c for c in sc_chars if c != sp), "")
         frame_chars = [sp] + ([other] if (other and ti % 2 == 0) else [])
         size = "MCU" if ti % 2 == 0 else "CU"
         angle = "over_shoulder" if (other and ti % 2 == 0) else ("low" if ti == len(turns) - 1 else "eye_level")
         move = "推" if ti % 2 == 0 else "固定"
-        act_base = conflict if ti == 0 and conflict else ("%s直视对手，神情%s，情绪压迫感步步紧逼" % (sp, emo or "紧张"))
+        act_base = pbeat or (conflict if ti == 0 and conflict else ("%s正面直视对手，神情%s，情绪压迫感步步紧逼" % (sp, emo or "紧张")))
         raw_beats.append({
             "size": size,
             "angle": angle,
@@ -261,9 +263,12 @@ def _deterministic_scene_shots(
             "characters": frame_chars,
             "speaker": sp,
             "dialogue": line,
+            "emotion": emo,
+            "vocal_delivery": vdel,
+            "physical_beat": pbeat,
             "prev_state": raw_beats[-1]["end_state"],
             "visual_action": act_base,
-            "end_state": "%s说完台词，现场气氛进一步绷紧" % sp,
+            "end_state": "%s说完台词并完成动作，对手神情震动" % sp,
             "is_establishing": False,
             "is_climax": ti == len(turns) - 1,
         })
@@ -323,6 +328,11 @@ def _deterministic_scene_shots(
             loc_name, loc_anchor, lighting, tod, weather,
             b["characters"], bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
         )
+        video_prompt = acting_mod.compile_performance_video_prompt(
+            prompt, dialogue=b["dialogue"], speaker=b["speaker"],
+            emotion=b.get("emotion") or "", physical_beat=b.get("physical_beat") or b["visual_action"],
+            vocal_delivery=b.get("vocal_delivery") or "", characters=b["characters"], size=size,
+        )
         shots_out.append({
             "shot_no": no,
             "scene_no": sc_no,
@@ -349,6 +359,10 @@ def _deterministic_scene_shots(
                 "is_hook": is_ep_hook,
                 "is_cliffhanger": is_ep_cliff,
                 "speaker": b["speaker"],
+                "emotion": b.get("emotion") or "",
+                "vocal_delivery": b.get("vocal_delivery") or "",
+                "physical_beat": b.get("physical_beat") or "",
+                "video_prompt": video_prompt,
                 "voice_over": False,
                 "prev_state": b["prev_state"],
                 "visual_action": b["visual_action"],
@@ -526,6 +540,15 @@ def _llm_scene_shots(
                 loc_name, loc_anchor, lighting, tod, weather,
                 sh_chars, bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
             )
+            matched_turn = next((t for t in turns if str(t.get("line") or "").strip() == dialogue), {}) if dialogue else {}
+            sh_emo = str(rs.get("emotion") or matched_turn.get("emotion") or "").strip()
+            sh_vdel = str(rs.get("vocal_delivery") or matched_turn.get("vocal_delivery") or "").strip()
+            sh_pbeat = str(rs.get("physical_beat") or matched_turn.get("physical_beat") or "").strip()
+            video_prompt = acting_mod.compile_performance_video_prompt(
+                prompt, dialogue=dialogue, speaker=speaker,
+                emotion=sh_emo, physical_beat=sh_pbeat or visual_action,
+                vocal_delivery=sh_vdel, characters=sh_chars, size=size,
+            )
             shots_out.append({
                 "shot_no": no,
                 "scene_no": sc_no,
@@ -552,6 +575,10 @@ def _llm_scene_shots(
                     "is_hook": is_ep_hook,
                     "is_cliffhanger": is_ep_cliff,
                     "speaker": speaker,
+                    "emotion": sh_emo,
+                    "vocal_delivery": sh_vdel,
+                    "physical_beat": sh_pbeat,
+                    "video_prompt": video_prompt,
                     "voice_over": False,
                     "prev_state": prev_st,
                     "visual_action": visual_action,

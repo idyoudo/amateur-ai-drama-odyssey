@@ -174,6 +174,14 @@ class AsyncVideoProvider:
         url = _join(self.api_url, "/videos/generations")
         body = {"model": self.model, "prompt": payload.get("prompt", ""),
                 "reference_images": payload.get("reference_images", [])}
+        if payload.get("audio_url"):
+            body["audio_url"] = payload["audio_url"]
+        if payload.get("duration"):
+            body["duration"] = int(payload["duration"])
+        if payload.get("aspect_ratio"):
+            body["aspect_ratio"] = payload["aspect_ratio"]
+        if payload.get("generate_audio") is not None:
+            body["generate_audio"] = bool(payload["generate_audio"])
         try:
             r = httpx.post(url, json=body, timeout=self.timeout,
                            headers={"Authorization": "Bearer " + self.api_key})
@@ -341,17 +349,28 @@ class DashScopeVideoProvider:
             inp["img_url"] = refs[0]
             if len(refs) > 1:
                 inp["reference_images"] = refs
+        # Wan 2.5 / 2.6 / 2.7 原生音频驱动（传入公网 audio_url 实现口型 + 表情 + 肢体音画合一）
+        audio_url = str(payload.get("audio_url") or "").strip()
+        if audio_url.startswith(("http://", "https://")):
+            inp["audio_url"] = audio_url
         body = {"model": self.model, "input": inp}
         params = {}
         if payload.get("duration"):
-            params["duration"] = payload["duration"]
+            params["duration"] = int(payload["duration"])
         if payload.get("size"):
             params["size"] = payload["size"]
+        if payload.get("resolution"):
+            params["resolution"] = payload["resolution"]
+        if payload.get("audio") is not None:
+            params["audio"] = bool(payload["audio"])
+        if payload.get("prompt_extend") is not None:
+            params["prompt_extend"] = bool(payload["prompt_extend"])
         if params:
             body["parameters"] = params
-        def _do():
+
+        def _do(req_body):
             try:
-                r = httpx.post(url, json=body, timeout=self.timeout,
+                r = httpx.post(url, json=req_body, timeout=self.timeout,
                                headers={"Authorization": "Bearer " + self.api_key,
                                         "X-DashScope-Async": "enable"})
             except Exception as e:  # noqa: BLE001
@@ -362,8 +381,25 @@ class DashScopeVideoProvider:
                 raise ProviderError("百炼视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
-        out = (_with_retry(_do, retries=2).get("output") or {})
-        return {"task_id": out.get("task_id"), "status": "submitted"}
+        audio_driven_used = bool(inp.get("audio_url"))
+        try:
+            resp_json = _with_retry(lambda: _do(body), retries=2)
+        except ProviderError as e:
+            # 若旧版模型不支持 audio_url 或 audio 参数（400），自动降级为纯图生视频重试一次
+            if audio_driven_used and "400" in str(e):
+                fb_inp = dict(inp)
+                fb_inp.pop("audio_url", None)
+                fb_params = dict(params)
+                fb_params.pop("audio", None)
+                fb_body = {"model": self.model, "input": fb_inp}
+                if fb_params:
+                    fb_body["parameters"] = fb_params
+                resp_json = _with_retry(lambda: _do(fb_body), retries=1)
+                audio_driven_used = False
+            else:
+                raise
+        out = (resp_json.get("output") or {})
+        return {"task_id": out.get("task_id"), "status": "submitted", "audio_driven": audio_driven_used}
 
     def query(self, task_id):
         import httpx
@@ -421,14 +457,20 @@ class DashScopeTTSProvider:
     def submit(self, payload):
         import httpx
         url = _join(self.api_url, "/services/audio/tts/SpeechSynthesizer")
+        params = {
+            "voice": payload.get("voice") or self.voice,
+            "format": payload.get("format") or self.fmt,
+            "sample_rate": int(payload.get("sample_rate") or self.sample_rate),
+        }
+        # CosyVoice v2/v3 情感演戏控制（instruction + 动态语速 rate）
+        if payload.get("instruction"):
+            params["instruction"] = str(payload["instruction"]).strip()
+        if payload.get("rate") is not None:
+            params["rate"] = max(0.75, min(1.35, float(payload["rate"])))
         body = {
             "model": self.model,
             "input": {"text": payload.get("prompt", "")},
-            "parameters": {
-                "voice": payload.get("voice") or self.voice,
-                "format": payload.get("format") or self.fmt,
-                "sample_rate": int(payload.get("sample_rate") or self.sample_rate),
-            },
+            "parameters": params,
         }
         t0 = time.time()
 
@@ -447,10 +489,21 @@ class DashScopeTTSProvider:
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            # 若角色指定音色不被当前模型支持，自动回退默认音色重试一次（避免整镜配音失败）
-            if "400" in str(e) and body["parameters"]["voice"] != self.voice:
+            # 阶梯降级：1) 若模型不支持 instruction/rate 则去掉情感参数重试；2) 若音色不支持则回退默认音色
+            if "400" in str(e) and (params.get("instruction") or params.get("rate") is not None):
+                fb_params = {k: v for k, v in params.items() if k not in ("instruction", "rate")}
+                fb_body = {"model": self.model, "input": body["input"], "parameters": fb_params}
+                try:
+                    data = _with_retry(lambda: _do(fb_body), retries=1)
+                except ProviderError as e2:
+                    if "400" in str(e2) and fb_params.get("voice") != self.voice:
+                        fb2 = dict(fb_body, parameters=dict(fb_params, voice=self.voice))
+                        data = _with_retry(lambda: _do(fb2), retries=1)
+                    else:
+                        raise e2
+            elif "400" in str(e) and params.get("voice") != self.voice:
                 fallback_body = dict(body)
-                fallback_body["parameters"] = dict(body["parameters"], voice=self.voice)
+                fallback_body["parameters"] = dict(params, voice=self.voice)
                 data = _with_retry(lambda: _do(fallback_body), retries=1)
             else:
                 raise

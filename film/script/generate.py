@@ -54,16 +54,20 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
     "     \"goal\": \"角色本场目标\", \"conflict\": \"直接冲突升级\", \"result\": \"场尾动作与情绪转折\",\n"
     "     \"characters\": [\"出场角色1\", \"出场角色2\"],\n"
     "     \"dialogue_turns\": [\n"
-    "       {\"speaker\": \"出场角色1\", \"line\": \"6–22字有锋芒短打台词\", \"emotion\": \"愤怒或紧张或震惊\"},\n"
-    "       {\"speaker\": \"出场角色2\", \"line\": \"6–22字正面反击或接茬台词\", \"emotion\": \"倔强或冷笑\"}\n"
+    "       {\"speaker\": \"出场角色1\", \"line\": \"6–20字口语化交锋短打台词（严禁念书稿/总结腔）\",\n"
+    "        \"emotion\": \"暴怒或冷笑或惊恐或压抑\", \"vocal_delivery\": \"演戏语气如‘拍桌暴吼’或‘压低嗓音咬牙冷笑’\",\n"
+    "        \"physical_beat\": \"说话同时的物理互动动作如‘一把抢过信封拍在桌上逼近半步’\"},\n"
+    "       {\"speaker\": \"出场角色2\", \"line\": \"6–20字正面反击或接茬台词\",\n"
+    "        \"emotion\": \"倔强或嘲讽\", \"vocal_delivery\": \"演戏语气如‘冷冷挑眉反问’\",\n"
+    "        \"physical_beat\": \"说话同时的物理互动动作如‘毫不退让直视对方、手指攥紧门把’\"}\n"
     "     ]}\n"
     "  ]\n"
     "}\n"
     "硬性创作铁律：\n"
     "1) **4–5 个核心大场**（严禁拆成 12–15 个碎片流水账！每场演透 25–50 秒高密度冲突，每 45 秒必有一次反转或爽点）；\n"
     "2) 第 1 场 `beat_role=\"hook_0_3s\"` 黄金3秒直接抛最强冲突/异象（`sfx_cue=\"impact_boom\"`），最后 1 场 `beat_role=\"cliffhanger_freeze\"` 必留强悬念断章（`sfx_cue=\"cliff_sting\"`）；\n"
-    "3) **每场必须含 2–4 轮有来有回的 A/B 角色短打对白 `dialogue_turns`**（每句 6–22 字，有情绪对抗与潜台词，禁止播音腔/大段说教），每轮 `speaker` 严格属于本场 `characters`；\n"
-    "4) 音色分配：女声/少年清亮声用 `longanlingxin`，沉稳/厚重/暴躁男声用 `longanlufeng`；\n"
+    "3) **每场必须含 2–4 轮有来有回的 A/B 角色短打对白 `dialogue_turns`**（每句 6–20 字、极度口语化、每轮必填 `vocal_delivery` 与 `physical_beat` 让台词和画面动作融为一体，严禁照着小说书稿念说明文！），每轮 `speaker` 严格属于本场 `characters`；\n"
+    "4) 音色差异化分配（禁止全剧男女各挤 1 个音色！）：少年 `longjielidou`、少女 `longanlingxin`、都市/严厉女 `longxiaochun`、暴躁中年男 `longanlufeng`、豪爽大汉 `longlaotie`、低沉神秘男 `longshu`、干练青年男 `longshuo`；\n"
     "5) 角色外貌/服装与场景陈设必须写具体可画细节，严禁出现任何模板空词。\n"
     "只输出合法 JSON。"
 )
@@ -227,6 +231,8 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
                         "speaker": str(t.get("speaker") or "").strip(),
                         "line": str(t.get("line") or "").strip(),
                         "emotion": str(t.get("emotion") or "").strip(),
+                        "vocal_delivery": str(t.get("vocal_delivery") or "").strip(),
+                        "physical_beat": str(t.get("physical_beat") or "").strip(),
                     })
         if turns:
             item["dialogue_turns"] = turns

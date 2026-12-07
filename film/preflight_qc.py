@@ -12,7 +12,7 @@
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from film import safety as safety_mod
+from film import acting as acting_mod, safety as safety_mod
 
 # Q1: 严禁进入生图/生视频的模板空壳占位词与脏标记
 PLACEHOLDER_TOKENS = (
@@ -154,7 +154,7 @@ def run_preflight_qc(
 
     blockers: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
-    rule_hits = {k: 0 for k in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6")}
+    rule_hits = {k: 0 for k in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7")}
 
     def _block(rule, code, scope, detail, fix_hint, shot_no=None, shot_id=None, field=""):
         rule_hits[rule] += 1
@@ -387,6 +387,30 @@ def run_preflight_qc(
                        "请用外貌特征描述替换 IP 专名（台词可保留原名）",
                        shot_no=sno, shot_id=sid, field="prompt")
 
+        # Q7: 音画表演合一门禁（阻断书稿朗诵腔对白；预警无说话表演指令的孤立视频）
+        if dialogue:
+            br_reason = acting_mod.detect_book_reading_dialogue(dialogue)
+            if br_reason:
+                _block("Q7", "Q7_BOOK_READING_DIALOGUE", "shot",
+                       "镜 #%d 台词存在书稿朗诵腔风险：%s" % (sno, br_reason),
+                       "将台词改写为 6–20 字角色当面交锋短打，并补全 vocal_delivery 与 physical_beat",
+                       shot_no=sno, shot_id=sid, field="dialogue")
+            if action == "video" and not cont.get("video_prompt") and not cont.get("physical_beat") and not cont.get("audio_driven"):
+                _warn("Q7", "Q7_MISSING_ACTING_CUE", "shot",
+                      "镜 #%d 有台词但尚未编译说话表演视频指令或音频驱动，易出现人物闭嘴发呆" % sno,
+                      "在生视频前启用 Audio-First 音频驱动或重新执行 AI 导演连续分镜", shot_no=sno)
+
+    # Q7 集级音色碰撞预警（>=3 名不同角色撞用同一音色）
+    voice_to_chars: Dict[str, List[str]] = {}
+    for cname, cinfo in char_by_name.items():
+        vk = str((cinfo or {}).get("voice_key") or "").strip()
+        if vk:
+            voice_to_chars.setdefault(vk, []).append(cname)
+    for vk, cnames in voice_to_chars.items():
+        if len(cnames) >= 3:
+            _warn("Q7", "Q7_VOICE_COLLISION", "episode",
+                  "音色 %s 被 %d 名角色共用（%s），易造成观众串台与念书稿感；建议调用一键差异化分配音色" % (vk, len(cnames), "、".join(cnames[:5])))
+
     # Q2 集级跨画风混剪拦截（即使未配 style_lock，只要同集出现 >=2 个互斥桶即硬阻断）
     if len(episode_buckets) >= 2:
         desc = " vs ".join("%s(镜%s)" % (k, ",".join(str(x) for x in bucket_to_shots.get(k, [])[:5]))
@@ -402,6 +426,7 @@ def run_preflight_qc(
         {"rule": "Q4", "name": "场景与时空锚点", "pass": rule_hits["Q4"] == 0, "issues": rule_hits["Q4"]},
         {"rule": "Q5", "name": "时序状态机与防重复", "pass": rule_hits["Q5"] == 0, "issues": rule_hits["Q5"]},
         {"rule": "Q6", "name": "肖像风控前置脱敏", "pass": rule_hits["Q6"] == 0, "issues": rule_hits["Q6"]},
+        {"rule": "Q7", "name": "音画表演合一", "pass": rule_hits["Q7"] == 0, "issues": rule_hits["Q7"]},
     ]
     return {
         "ok": len(blockers) == 0,
