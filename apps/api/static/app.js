@@ -1478,13 +1478,47 @@ async function renderMediaGallery() {
 
   const composedEp = ((CUR && CUR.source_meta && CUR.source_meta.composed_episodes) || {})[String(CUR_EP)] || null;
   const hasComposed = Boolean(composedEp && isMediaUrl(composedEp.url));
+  const compW = Number((composedEp && composedEp.width) || 720);
+  const compH = Number((composedEp && composedEp.height) || 1280);
+  const isVerticalEp = compH >= compW;
+  const epDurSec = Number((composedEp && composedEp.duration_sec) || 0);
+  const rawClipDurSum = withVideo.reduce((acc, s) => acc + Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 5)), 0) || 1;
+  const compChapters = (() => {
+    let acc = 0;
+    return withVideo.map((s, idx) => {
+      const d = Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 5));
+      const start = epDurSec > 0 ? (acc / rawClipDurSum) * epDurSec : acc;
+      acc += d;
+      const end = epDurSec > 0 ? (acc / rawClipDurSum) * epDurSec : acc;
+      return {
+        idx,
+        id: s.id,
+        shot_no: s.shot_no,
+        scene_no: s.scene_no,
+        start,
+        end,
+        dialogue: s.dialogue || "",
+        summary: (s.dialogue || s.prompt || "").slice(0, 64),
+        hasVoice: isMediaUrl((s.continuity || {}).voice_url),
+      };
+    });
+  })();
+  window._COMP_CHAPTERS = compChapters;
+  const fmtMMSS = (sec) => {
+    const s = Math.max(0, Math.floor(sec || 0));
+    return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+  };
+  const compDurLabel = epDurSec >= 60
+    ? `${Math.floor(epDurSec / 60)} 分 ${Math.round(epDurSec % 60)} 秒`
+    : `${Math.round(epDurSec)} 秒`;
+
   const composedSection = hasComposed
-    ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:16px;border-color:var(--ok);background:linear-gradient(180deg, rgba(16,185,129,.05), transparent)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+    ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:18px;border-color:var(--ok);background:linear-gradient(135deg, rgba(16,185,129,.05), rgba(16,185,129,.01) 45%, transparent)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px">
           <div>
-            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集完整合成成片（MP4 · ${composedEp.clips}/${composedEp.total_shots} 镜 · ${Math.round(composedEp.duration_sec || 0)} 秒）</b>
-            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">
-              已合并配音 ${composedEp.voice_clips || 0} 条 · 烧录中文字幕 ${composedEp.subtitle_clips || 0} 句 · ${composedEp.width || 720}×${composedEp.height || 1280} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 合成于 ${esc(composedEp.composed_at || "")}
+            <b style="display:inline-flex;align-items:center;gap:6px;font-size:15px">${ico("film")} 第 ${CUR_EP} 集完整合成成片 <span class="pill ok" style="font-size:11px;font-weight:500">MP4 成片 · ${composedEp.clips}/${composedEp.total_shots} 镜</span></b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:3px">
+              时长 ${compDurLabel} · ${compW}×${compH} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 已混入 ${composedEp.voice_clips || 0} 条配音 &amp; 烧录 ${composedEp.subtitle_clips || 0} 句中文字幕 · 合成于 ${esc(composedEp.composed_at || "")}
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1493,9 +1527,43 @@ async function renderMediaGallery() {
             <button class="btn ghost sm" id="ep_recompose_btn" onclick="composeEpisodeMp4()">↻ 重新合成</button>
           </div>
         </div>
-        <div style="background:#000;border-radius:10px;overflow:hidden;max-width:460px;margin:0 auto;border:1px solid var(--line)">
-          <video id="ep_composed_vid" src="${esc(composedEp.url)}" controls playsinline style="width:100%;max-height:520px;display:block;background:#000"></video>
-        </div>
+        ${isVerticalEp
+          ? `<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:stretch">
+              <div style="flex:0 0 330px;max-width:100%;aspect-ratio:${compW}/${compH};background:#000;border-radius:14px;overflow:hidden;border:1px solid var(--line);box-shadow:0 12px 30px rgba(15,23,42,.14)">
+                <video id="ep_composed_vid" src="${esc(composedEp.url)}" controls playsinline ontimeupdate="epComposedSyncTime()" style="width:100%;height:100%;object-fit:contain;display:block;background:#000"></video>
+              </div>
+              <div style="flex:1 1 380px;min-width:0;display:flex;flex-direction:column;max-height:586px;background:var(--surface,#fff);border:1px solid var(--line);border-radius:12px;overflow:hidden">
+                <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);background:rgba(15,23,42,.015)">
+                  <div><div class="muted" style="font-size:11px">成片时长</div><b style="font-size:14px">${compDurLabel}</b></div>
+                  <div><div class="muted" style="font-size:11px">镜数覆盖</div><b style="font-size:14px">${composedEp.clips}/${composedEp.total_shots} 镜</b></div>
+                  <div><div class="muted" style="font-size:11px">配音 / 字幕</div><b style="font-size:14px">${composedEp.voice_clips || 0} 条 / ${composedEp.subtitle_clips || 0} 句</b></div>
+                  <div><div class="muted" style="font-size:11px">画面规格</div><b style="font-size:14px">${compW}×${compH}</b></div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);font-size:12px">
+                  <b>成片分镜章节（点任意镜头直跳对应画面）</b>
+                  <span class="muted" id="ep_comp_cur_lbl">当前：准备播放</span>
+                </div>
+                <div id="ep_comp_chapters" style="flex:1;overflow-y:auto;padding:6px 8px">
+                  ${compChapters.map(ch => `
+                    <div data-comp-idx="${ch.idx}" onclick="epComposedSeek(${ch.idx})" style="display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent;transition:background .12s">
+                      <span class="pill" style="font-size:11px;font-variant-numeric:tabular-nums;flex-shrink:0">${fmtMMSS(ch.start)}</span>
+                      <div style="min-width:0;flex:1">
+                        <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+                          <b>镜 ${ch.shot_no}</b>
+                          <span class="muted">场 ${ch.scene_no}</span>
+                          ${ch.hasVoice ? `<span class="pill ok" style="font-size:10px;padding:1px 6px">配音</span>` : ""}
+                        </div>
+                        <div class="muted" style="font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ch.summary || "无文字描述")}</div>
+                      </div>
+                      <button class="btn ghost sm" onclick="event.stopPropagation();sbOpen('${ch.id}', ${ch.shot_no})" style="padding:2px 8px;font-size:11px;flex-shrink:0">单镜</button>
+                    </div>`).join("")}
+                </div>
+              </div>
+            </div>`
+          : `<div style="background:#000;border-radius:12px;overflow:hidden;width:100%;aspect-ratio:${compW}/${compH};max-height:560px;border:1px solid var(--line);box-shadow:0 12px 30px rgba(15,23,42,.14)">
+              <video id="ep_composed_vid" src="${esc(composedEp.url)}" controls playsinline ontimeupdate="epComposedSyncTime()" style="width:100%;height:100%;object-fit:contain;display:block;background:#000"></video>
+            </div>`
+        }
       </div>`
     : "";
 
@@ -1721,6 +1789,32 @@ async function jumpToComposedEpisode(epNo) {
   await pickStage("M5 摄影");
   const card = $("ep_composed_card");
   if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function epComposedSeek(idx) {
+  const chs = window._COMP_CHAPTERS || [];
+  const ch = chs[idx];
+  const vid = $("ep_composed_vid");
+  if (!ch || !vid) return;
+  vid.currentTime = Math.max(0, Number(ch.start || 0));
+  vid.play().catch(() => {});
+  epComposedSyncTime();
+}
+function epComposedSyncTime() {
+  const chs = window._COMP_CHAPTERS || [];
+  const vid = $("ep_composed_vid");
+  if (!chs.length || !vid) return;
+  const t = Number(vid.currentTime || 0);
+  let active = 0;
+  for (let i = 0; i < chs.length; i++) {
+    if (t >= chs[i].start - 0.15) active = i;
+  }
+  const lbl = $("ep_comp_cur_lbl");
+  if (lbl && chs[active]) lbl.textContent = `当前：镜 ${chs[active].shot_no}（场 ${chs[active].scene_no}）`;
+  $$("#ep_comp_chapters [data-comp-idx]").forEach(el => {
+    const on = Number(el.getAttribute("data-comp-idx")) === active;
+    el.style.background = on ? "rgba(16,185,129,.10)" : "transparent";
+    el.style.borderColor = on ? "rgba(16,185,129,.35)" : "transparent";
+  });
 }
 async function composeEpisodeMp4() {
   if (!CUR || !CUR.id) return;
