@@ -480,7 +480,7 @@ def home():
 
     # 静态资源按 mtime 加版本号，发版后无需手动清缓存
     html = re.sub(r"/static/([\w.-]+\.(?:css|js))", _ver, html)
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(html, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/models")
