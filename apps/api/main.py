@@ -4818,6 +4818,221 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
     return meta
 
 
+@app.get("/api/dramas/{project_id}/episodes/{episode_no}/progress")
+def get_episode_progress(project_id: int, episode_no: int):
+    """单集实时完成进度与待办清单：逐项统计 剧本/分镜门禁/关键帧/动态视频/台词配音/整集MP4（含旧版过期检测）。"""
+    ep = max(1, int(episode_no))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sc = s.scalars(select(jobs_db.Script).where(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == ep,
+        )).first()
+        shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == ep,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        plan = s.scalars(select(jobs_db.EpisodePlan).where(
+            jobs_db.EpisodePlan.project_id == project_id,
+            jobs_db.EpisodePlan.episode_no == ep,
+        )).first()
+
+    scenes = list((sc.scenes if sc and isinstance(sc.scenes, list) else []) or [])
+    st_meta = (sc.structure if sc and isinstance(sc.structure, dict) else {}) or {}
+    real_llm = bool(st_meta.get("real_llm"))
+    ret_score = (st_meta.get("retention_score") or {}).get("total_score") if isinstance(st_meta.get("retention_score"), dict) else None
+    if ret_score is None and plan and plan.retention_score is not None:
+        ret_score = plan.retention_score
+
+    total_shots = len(shots)
+    kf_done = 0
+    kf_missing = []
+    vid_done = 0
+    vid_running = []
+    vid_failed = []
+    vid_missing = []
+    dlg_total = 0
+    dlg_done = 0
+    dlg_missing = []
+
+    for sh in shots:
+        cont = sh.continuity or {}
+        has_kf = bool(sh.status in ("已生成", "已选定") or media_cache.is_media_url(sh.image_key))
+        if has_kf:
+            kf_done += 1
+        else:
+            kf_missing.append(sh.shot_no)
+
+        v_st = cont.get("video_status") or ""
+        has_vid = bool(v_st == "已完成" and (media_cache.is_media_url(cont.get("video_url")) or media_cache.is_remote_url(cont.get("video_url"))))
+        if has_vid:
+            vid_done += 1
+        elif v_st == "生成中":
+            vid_running.append(sh.shot_no)
+        elif v_st == "失败":
+            vid_failed.append(sh.shot_no)
+        else:
+            vid_missing.append(sh.shot_no)
+
+        if (sh.dialogue or "").strip():
+            dlg_total += 1
+            if media_cache.is_media_url(cont.get("voice_url")) or media_cache.is_remote_url(cont.get("voice_url")):
+                dlg_done += 1
+            else:
+                dlg_missing.append(sh.shot_no)
+
+    # 1. 剧本状态
+    if sc is not None and len(scenes) > 0:
+        script_status = "done" if real_llm else "in_progress"
+        script_pct = 100 if real_llm else 60
+        script_detail = "%d 场 · %s%s" % (
+            len(scenes),
+            "AI 精写完成" if real_llm else "骨架草稿（建议 AI 精写）",
+            (" · 留存分 %.0f" % float(ret_score)) if ret_score is not None else "",
+        )
+    else:
+        script_status = "pending"
+        script_pct = 0
+        script_detail = "尚未生成第 %d 集剧本" % ep
+
+    # 2. 分镜状态
+    if total_shots > 0:
+        sb_status = "done"
+        sb_pct = 100
+        sb_detail = "已拆解 %d 镜" % total_shots
+    else:
+        sb_status = "pending"
+        sb_pct = 0
+        sb_detail = "尚未拆解分镜表"
+
+    # 3. 关键帧生图
+    kf_pct = int(round(kf_done / float(total_shots) * 100)) if total_shots else 0
+    kf_status = "done" if (total_shots > 0 and kf_done == total_shots) else ("in_progress" if kf_done > 0 else "pending")
+    kf_detail = "%d/%d 镜有图%s" % (kf_done, total_shots, ("（缺 %d 镜）" % len(kf_missing)) if kf_missing else "")
+
+    # 4. 动态视频
+    vid_pct = int(round(vid_done / float(total_shots) * 100)) if total_shots else 0
+    if total_shots > 0 and vid_done == total_shots:
+        vid_status = "done"
+    elif vid_failed and not vid_running:
+        vid_status = "failed"
+    elif vid_done > 0 or vid_running:
+        vid_status = "in_progress"
+    else:
+        vid_status = "pending"
+    v_notes = []
+    if vid_running:
+        v_notes.append("%d 镜渲染中" % len(vid_running))
+    if vid_failed:
+        v_notes.append("%d 镜失败" % len(vid_failed))
+    if vid_missing:
+        v_notes.append("%d 镜待生" % len(vid_missing))
+    vid_detail = "%d/%d 镜成片%s" % (vid_done, total_shots, (" · " + " / ".join(v_notes)) if v_notes else "")
+
+    # 5. 台词配音（仅统计有台词的镜头）
+    if total_shots == 0:
+        voice_status, voice_pct, voice_detail = "pending", 0, "暂无台词镜头"
+    elif dlg_total == 0:
+        voice_status, voice_pct, voice_detail = "done", 100, "本集无台词镜（无需配音）"
+    else:
+        voice_pct = int(round(dlg_done / float(dlg_total) * 100))
+        voice_status = "done" if dlg_done == dlg_total else ("in_progress" if dlg_done > 0 else "pending")
+        voice_detail = "%d/%d 句已配音%s" % (dlg_done, dlg_total, ("（待配 %d 镜）" % len(dlg_missing)) if dlg_missing else "")
+
+    # 6. 整集完整 MP4 合成（自动识别旧版过期）
+    comp_map = (p.source_meta or {}).get("composed_episodes") or {}
+    comp = comp_map.get(str(ep)) or {}
+    has_comp = bool(comp and media_cache.is_media_url(comp.get("url")))
+    comp_clips = int(comp.get("clips") or 0)
+    comp_total = int(comp.get("total_shots") or 0)
+    comp_dur = round(float(comp.get("duration_sec") or 0.0), 1)
+    comp_stale = bool(has_comp and total_shots > 0 and (comp_total != total_shots or (vid_done > 0 and comp_clips != vid_done)))
+
+    if has_comp and not comp_stale and (total_shots == 0 or vid_done == total_shots):
+        comp_status = "done"
+        comp_pct = 100
+        comp_detail = "已合成 %d/%d 镜 · %.0fs" % (comp_clips, comp_total or total_shots, comp_dur)
+    elif has_comp and comp_stale:
+        comp_status = "stale"
+        comp_pct = 50
+        comp_detail = "已合成旧版 %d/%d 镜（当前已有 %d/%d 镜视频，需重新合成）" % (comp_clips, comp_total, vid_done, total_shots)
+    elif has_comp:
+        comp_status = "in_progress"
+        comp_pct = 65
+        comp_detail = "已合成 %d/%d 镜 · %.0fs（待补齐剩余视频后重合成）" % (comp_clips, total_shots, comp_dur)
+    else:
+        comp_status = "pending"
+        comp_pct = 0
+        comp_detail = "待合成完整 MP4 成片"
+
+    overall_pct = int(round(
+        script_pct * 0.15 + sb_pct * 0.10 + kf_pct * 0.20 + vid_pct * 0.30 + voice_pct * 0.15 + comp_pct * 0.10
+    ))
+
+    def _fmt_nos(arr, lim=8):
+        if not arr:
+            return ""
+        head = "、".join("镜 %d" % n for n in arr[:lim])
+        return head + (" 等 %d 镜" % len(arr) if len(arr) > lim else "")
+
+    pending_todos = []
+    if script_status == "pending":
+        pending_todos.append({"step": "script", "severity": "pending", "text": "待生成第 %d 集剧本" % ep, "stage": "M2 剧本", "action": "去写剧本"})
+    elif script_status == "in_progress":
+        pending_todos.append({"step": "script", "severity": "warn", "text": "当前第 %d 集仅为规则骨架剧本，建议点击「AI 精写本集」提升戏剧张力" % ep, "stage": "M2 剧本", "action": "去 AI 精写"})
+    if sb_status == "pending":
+        pending_todos.append({"step": "storyboard", "severity": "pending", "text": "待使用 AI 导演拆解第 %d 集连续分镜" % ep, "stage": "M4 分镜", "action": "去排分镜"})
+    if kf_missing:
+        pending_todos.append({"step": "keyframes", "severity": "pending", "text": "待生成关键帧图片（%d 镜）：%s" % (len(kf_missing), _fmt_nos(kf_missing)), "stage": "M4 分镜", "action": "去补关键帧"})
+    if vid_running:
+        pending_todos.append({"step": "video", "severity": "running", "text": "动态视频正在渲染中（%d 镜）：%s" % (len(vid_running), _fmt_nos(vid_running)), "stage": "M5 摄影", "action": "刷新渲染状态"})
+    if vid_failed:
+        pending_todos.append({"step": "video", "severity": "failed", "text": "动态视频生成失败需重试（%d 镜）：%s" % (len(vid_failed), _fmt_nos(vid_failed)), "stage": "M5 摄影", "action": "去重试失败镜"})
+    if vid_missing:
+        pending_todos.append({"step": "video", "severity": "pending", "text": "待生成动态视频（%d 镜）：%s" % (len(vid_missing), _fmt_nos(vid_missing)), "stage": "M5 摄影", "action": "去生成视频"})
+    if dlg_missing:
+        pending_todos.append({"step": "voice", "severity": "pending", "text": "待生成角色台词配音（%d 镜）：%s" % (len(dlg_missing), _fmt_nos(dlg_missing)), "stage": "M5 摄影", "action": "去补配音"})
+    if comp_status == "stale":
+        pending_todos.append({"step": "compose", "severity": "warn", "text": "当前完整 MP4 为旧版（%d/%d 镜），与最新 %d/%d 镜不一致，建议重新合成" % (comp_clips, comp_total, vid_done, total_shots), "stage": "M5 摄影", "action": "重新合成 MP4", "trigger": "compose"})
+    elif comp_status == "pending" and vid_done > 0:
+        pending_todos.append({"step": "compose", "severity": "pending", "text": "已有 %d/%d 镜视频，待合成第 %d 集完整成片 MP4" % (vid_done, total_shots, ep), "stage": "M5 摄影", "action": "立即合成 MP4", "trigger": "compose"})
+
+    is_complete = bool(
+        script_status == "done" and sb_status == "done" and kf_status == "done"
+        and vid_status == "done" and voice_status == "done" and comp_status == "done"
+    )
+    if is_complete:
+        overall_pct = 100
+        next_action = {"label": "审片与下载第 %d 集成片" % ep, "stage": "M5 摄影", "trigger": "scroll_composed"}
+    elif pending_todos:
+        first_td = pending_todos[0]
+        next_action = {"label": first_td["action"], "stage": first_td["stage"], "trigger": first_td.get("trigger") or ""}
+    else:
+        next_action = {"label": "查看第 %d 集成片台" % ep, "stage": "M5 摄影", "trigger": ""}
+
+    steps = [
+        {"key": "script", "label": "1. 剧本", "status": script_status, "done": len(scenes), "total": max(1, len(scenes)), "pct": script_pct, "detail": script_detail, "stage": "M2 剧本"},
+        {"key": "storyboard", "label": "2. 连续分镜", "status": sb_status, "done": total_shots, "total": max(1, total_shots), "pct": sb_pct, "detail": sb_detail, "stage": "M4 分镜"},
+        {"key": "keyframes", "label": "3. 关键帧", "status": kf_status, "done": kf_done, "total": total_shots, "pct": kf_pct, "detail": kf_detail, "missing_shots": kf_missing, "stage": "M4 分镜"},
+        {"key": "video", "label": "4. 动态视频", "status": vid_status, "done": vid_done, "total": total_shots, "pct": vid_pct, "detail": vid_detail, "missing_shots": vid_missing, "running_shots": vid_running, "failed_shots": vid_failed, "stage": "M5 摄影"},
+        {"key": "voice", "label": "5. 台词配音", "status": voice_status, "done": dlg_done, "total": dlg_total, "pct": voice_pct, "detail": voice_detail, "missing_shots": dlg_missing, "stage": "M5 摄影"},
+        {"key": "compose", "label": "6. 整集成片", "status": comp_status, "done": comp_clips if has_comp else 0, "total": total_shots, "pct": comp_pct, "detail": comp_detail, "composed_url": comp.get("url") or "", "composed_at": comp.get("composed_at") or "", "duration_sec": comp_dur, "stale": comp_stale, "stage": "M5 摄影"},
+    ]
+
+    return {
+        "project_id": project_id,
+        "episode": ep,
+        "overall_pct": overall_pct,
+        "is_complete": is_complete,
+        "steps": steps,
+        "pending_todos": pending_todos,
+        "pending_count": len(pending_todos),
+        "next_action": next_action,
+    }
+
+
 @app.put("/api/dramas/{project_id}/visual-constitution")
 def set_visual_constitution(project_id: int, body: dict = None):
     """锁定全剧唯一不可变视觉宪法（Show Bible：画风锁、色调、防撞脸开关），杜绝跨镜画风分裂。"""

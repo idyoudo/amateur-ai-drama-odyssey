@@ -1367,6 +1367,11 @@ async function viewProject(id) {
       </div>
     </div>
 
+    <!-- 本集实时完成进度与待办清单（区分全剧进度，一眼看清本集已完成项与具体缺失镜号） -->
+    <div id="ep_progress_panel" class="ep-prog" style="margin-bottom:14px">
+      <div class="muted" style="font-size:var(--fs-sm)">正在加载第 ${CUR_EP} 集实时完成进度…</div>
+    </div>
+
     <!-- 主业务工作区（首屏直出：视频播放器 / 分镜画廊 / 角色定妆照 / 剧本编辑） -->
     <div id="stagedetail" style="margin-bottom:18px"></div>
 
@@ -1416,9 +1421,10 @@ async function viewProject(id) {
   // 懒加载模型路由（仅展开时请求，减少切换页面冗余请求）
   const mrEl = $("#modelrouting");
   if (mrEl) mrEl.addEventListener("toggle", () => { if (mrEl.open && !mrEl.dataset.loaded) { mrEl.dataset.loaded = "1"; renderModelRouting(id); } });
-  // 填充当前分集下拉选项明细与 500 集 Arc 导航条
+  // 填充当前分集下拉选项明细、500 集 Arc 导航条与本集实时完成进度面板
   loadEpisodeBoard(id);
   loadArcNavigator(id, Math.floor((CUR_EP - 1) / 10) + 1);
+  loadEpisodeProgress(id, CUR_EP);
   // 异步更新导航栏本集徽标与独立单镜视频快捷入口（绝不覆盖完整成片按钮和 Token 统计）
   api("/api/dramas/" + id + "/shots?episode=" + CUR_EP).then(sh => {
     const gen = sh.filter(x => x.status === "已生成" || x.status === "已选定" || isMediaUrl(x.image_key)).length;
@@ -1438,6 +1444,62 @@ async function viewProject(id) {
   window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); viewProject(id); };
   replaceHash(hashFor("project", id, CUR.stage));
 }
+async function loadEpisodeProgress(pid, epNo) {
+  const box = $("#ep_progress_panel");
+  if (!box) return;
+  try {
+    const d = await api(`/api/dramas/${pid}/episodes/${epNo}/progress`);
+    const stCls = st => st === "done" ? "done" : (st === "failed" ? "bad" : (st === "stale" ? "warn" : (st === "in_progress" ? "run" : "")));
+    const stBadge = st => ({
+      done: `<span style="color:var(--ok)">✓</span>`,
+      in_progress: `<span style="color:var(--accent)">进行中</span>`,
+      stale: `<span style="color:var(--warn)">需重合成</span>`,
+      failed: `<span style="color:var(--bad)">失败</span>`,
+      pending: `<span class="muted">待完成</span>`,
+    }[st] || "");
+    const na = d.next_action || {};
+    const onNext = na.trigger === "compose"
+      ? `composeEpisodeMp4()`
+      : (na.trigger === "scroll_composed" ? `jumpToComposedEpisode(${epNo})` : `pickStage('${esc(na.stage || "M5 摄影")}')`);
+    const todos = d.pending_todos || [];
+    const todoHtml = d.is_complete
+      ? `<div class="ep-todo-bar ok">
+          <div class="ep-todo-item">
+            <span><b>✓ 第 ${epNo} 集全部 6 个制作步骤已 100% 完成</b>（剧本 · 连续分镜 · 关键帧 · 动态视频 · 台词配音 · 完整 MP4 成片均已就绪）</span>
+            <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 立即审片 / 下载</button>
+          </div>
+        </div>`
+      : `<div class="ep-todo-bar warn">
+          <div style="font-weight:600;color:var(--ink);font-size:12px">待完成事项（${todos.length} 项）</div>
+          ${todos.map(t => `<div class="ep-todo-item">
+            <span>• ${esc(t.text)}</span>
+            <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="${t.trigger === "compose" ? "composeEpisodeMp4()" : `pickStage('${esc(t.stage || "M5 摄影")}')`}">${esc(t.action || "去处理")}</button>
+          </div>`).join("")}
+        </div>`;
+    box.innerHTML = `
+      <div class="ep-prog-head">
+        <div class="ep-prog-title">
+          <b>第 ${epNo} 集完成进度</b>
+          <span class="pill ${d.is_complete ? "ok" : (d.overall_pct > 0 ? "acc" : "")}">${d.overall_pct}%${d.is_complete ? " · 已全部完工" : ` · 剩 ${todos.length} 项待办`}</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn ghost sm" onclick="loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
+          ${na.label ? `<button class="btn sm" onclick="${onNext}">${esc(na.label)}</button>` : ""}
+        </div>
+      </div>
+      <div class="ep-prog-bar"><i class="${d.is_complete ? "done" : ""}" style="width:${Math.min(100, d.overall_pct || 0)}%"></i></div>
+      <div class="ep-prog-steps">
+        ${(d.steps || []).map(s => `<button type="button" class="ep-step ${stCls(s.status)}" onclick="pickStage('${esc(s.stage || "M5 摄影")}')" title="${esc(s.detail || "")}">
+          <div class="ep-step-top"><span>${esc(s.label)}</span>${stBadge(s.status)}</div>
+          <div class="ep-step-det">${esc(s.detail || "")}</div>
+        </button>`).join("")}
+      </div>
+      ${todoHtml}`;
+  } catch (e) {
+    box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">本集进度加载失败：${esc(e.message)}</div>`;
+  }
+}
+
 async function loadArcNavigator(pid, arcNo) {
   const bar = $("#arc_nav_bar");
   if (!bar) return;
@@ -2165,6 +2227,7 @@ async function composeEpisodeMp4() {
     }
     toast("第 " + CUR_EP + " 集电影级 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
     await renderMediaGallery();
+    loadEpisodeProgress(CUR.id, CUR_EP);
   } catch (e) {
     toast("整集 MP4 合成失败：" + (e.message || e), "bad");
   } finally {
@@ -2208,6 +2271,7 @@ async function refreshAllPendingVideos() {
     await Promise.allSettled(pending.map(s => api("/api/shots/" + s.id + "/video/refresh", { method: "POST" })));
     toast("状态已刷新");
     renderMediaGallery();
+    loadEpisodeProgress(CUR.id, CUR_EP);
   } catch (e) { toast("刷新失败：" + e.message); }
 }
 
@@ -2288,6 +2352,7 @@ async function runDirectorStoryboard() {
         });
         toast("连续分镜完成：共 " + res.shots + " 镜（Q1–Q6 门禁：" + (res.qc && res.qc.ok ? "全绿通过" : (res.qc.blockers.length + " 项待补全")) + "）");
         await renderStoryboard();
+        loadEpisodeProgress(CUR.id, CUR_EP);
       } catch (e) {
         toast("AI 导演分镜失败：" + (e.message || e));
       }
