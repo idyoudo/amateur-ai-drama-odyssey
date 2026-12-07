@@ -4375,10 +4375,9 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-        ep_key = "ep%02d" % int(episode_no)
         shots = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
-            jobs_db.Shot.episode_id == ep_key,
+            jobs_db.Shot.episode_id == int(episode_no),
         ).order_by(jobs_db.Shot.shot_no)).all()
         if not shots:
             raise HTTPException(status_code=422, detail="第 %d 集暂无分镜" % episode_no)
