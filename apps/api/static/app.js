@@ -1119,6 +1119,8 @@ async function viewProject(id) {
   if (CUR_EP > (p.episodes || 1) || CUR_EP < 1) CUR_EP = 1;
   const run = p.last_run;
   CUR.spec = p.delivery_spec || {};
+  CUR.source_meta = p.source_meta || {};
+  CUR.title = p.title || "";
   const stages = (run && run.stages) || [];
   const byName = {}; stages.forEach(s => byName[s.stage] = s);
   const pStages = p.progress_stages || [];
@@ -1196,6 +1198,14 @@ async function viewProject(id) {
           <span>${esc(p.next_step || "")}</span>
         </div>
         <div id="ep_quick_jump" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${(() => {
+            const comp = (sm && sm.composed_episodes) || {};
+            const eps = Object.keys(comp).filter(k => comp[k] && isMediaUrl(comp[k].url)).sort((a, b) => Number(a) - Number(b));
+            if (!eps.length) return "";
+            const targetEp = comp[String(CUR_EP)] ? CUR_EP : Number(eps[0]);
+            const info = comp[String(targetEp)];
+            return `<button class="btn sm" onclick="jumpToComposedEpisode(${targetEp})" style="padding:4px 10px;font-size:12px">▶ 看第 ${targetEp} 集完整成片（${Math.round(info.duration_sec || 0)}s）</button>`;
+          })()}
           <span class="muted" style="font-size:11px">百炼累计 ${fmtTokens(u.total_tokens || 0)} Token · ${u.image_count || 0} 图 · ${u.video_seconds || 0}s 视频</span>
         </div>
       </div>
@@ -1479,6 +1489,7 @@ async function renderMediaGallery() {
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <a class="btn sm" href="${esc(composedEp.url)}" download="drama-${CUR.id}-ep${String(CUR_EP).padStart(2, "0")}.mp4">⬇ 下载第 ${CUR_EP} 集完整 MP4</a>
+            <a class="btn ghost sm" href="${esc(composedEp.url)}" target="_blank">↗ 全屏新窗口播放</a>
             <button class="btn ghost sm" id="ep_recompose_btn" onclick="composeEpisodeMp4()">↻ 重新合成</button>
           </div>
         </div>
@@ -1700,6 +1711,16 @@ function epPlayerPlayAll() {
   if (!EP_PLAYER.shots.length) return;
   EP_PLAYER.autoNext = true;
   epPlayerJump(0, true);
+}
+async function jumpToComposedEpisode(epNo) {
+  if (epNo && Number(epNo) !== Number(CUR_EP)) {
+    CUR_EP = Number(epNo);
+    const sel = $("ep_sel");
+    if (sel) sel.value = String(CUR_EP);
+  }
+  await pickStage("M5 摄影");
+  const card = $("ep_composed_card");
+  if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 async function composeEpisodeMp4() {
   if (!CUR || !CUR.id) return;
