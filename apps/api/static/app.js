@@ -1448,10 +1448,62 @@ async function renderMediaGallery() {
 
   const pgMedia = pgTasks.filter(t => isMediaUrl(t.result_key) && (/视频|配音|音频|video|tts/i.test(t.kind || "") || /\.(mp4|mov|webm|mp3|wav)(\?|$)/i.test(t.result_key || "")));
 
+  EP_PLAYER.shots = withVideo.map(s => {
+    const cont = s.continuity || {};
+    return {
+      id: s.id,
+      shot_no: s.shot_no,
+      scene_no: s.scene_no,
+      size: s.size || "",
+      move: s.move || "",
+      duration: s.duration || 5,
+      characters: s.characters || [],
+      dialogue: s.dialogue || "",
+      video_url: cont.video_url || "",
+      voice_url: isMediaUrl(cont.voice_url) ? cont.voice_url : "",
+    };
+  });
+  if (EP_PLAYER.idx >= EP_PLAYER.shots.length) EP_PLAYER.idx = 0;
+
+  const theaterPlayerSection = withVideo.length
+    ? `<div class="card" id="ep_theater_card" style="margin-bottom:18px;padding:16px;border-color:var(--accent)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+          <div>
+            <b style="font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集短剧连播预览台（${withVideo.length} 段成片 · 按镜序自动连播）</b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">无需服务器端转码，在浏览器内按分镜顺序无缝连播全集已生成视频，叠加同步字幕与可选独立配音轨。</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-meta);cursor:pointer;color:var(--dim)">
+              <input type="checkbox" id="ep_sync_voice" ${EP_PLAYER.syncVoice ? "checked" : ""} onchange="epPlayerToggleVoice(this.checked)" style="width:auto;margin:0">
+              同步播独立配音轨（静音视频原声）
+            </label>
+            <button class="btn sm" id="ep_play_all_btn" onclick="epPlayerPlayAll()">▶ 连播第 ${CUR_EP} 集预览成片</button>
+          </div>
+        </div>
+        <div style="position:relative;background:#000;border-radius:10px;overflow:hidden;max-width:460px;margin:0 auto 12px;border:1px solid var(--line)">
+          <video id="ep_player_vid" src="${esc(EP_PLAYER.shots[EP_PLAYER.idx].video_url)}" controls playsinline onended="epPlayerOnEnded()" style="width:100%;max-height:460px;display:block;background:#000"></video>
+          <audio id="ep_player_aud" style="display:none"></audio>
+          <div id="ep_player_badge" style="position:absolute;top:10px;left:10px;background:rgba(0,0,0,.68);color:#fff;padding:4px 10px;border-radius:999px;font-size:12px;pointer-events:none"></div>
+          <div id="ep_player_sub" style="position:absolute;left:12px;right:12px;bottom:46px;text-align:center;pointer-events:none;display:none">
+            <span id="ep_player_sub_txt" style="display:inline-block;background:rgba(0,0,0,.74);color:#fff;padding:6px 14px;border-radius:8px;font-size:15px;font-weight:600;line-height:1.4;max-width:92%;box-shadow:0 2px 10px rgba(0,0,0,.45)"></span>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:center;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+          <button class="btn ghost sm" onclick="epPlayerStep(-1)">◀ 上一镜</button>
+          <button class="btn sm" onclick="epPlayerPlayPause()" id="ep_pp_btn">▶ 播放 / 暂停</button>
+          <button class="btn ghost sm" onclick="epPlayerStep(1)">下一镜 ▶</button>
+          <span class="muted" id="ep_player_pos" style="font-size:var(--fs-meta);margin-left:6px"></span>
+        </div>
+        <div id="ep_player_pills" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center">
+          ${EP_PLAYER.shots.map((s, i) => `<button class="btn ${i === EP_PLAYER.idx ? "" : "ghost"} sm" data-epidx="${i}" onclick="epPlayerJump(${i}, true)" style="padding:3px 9px;font-size:11px">镜 ${s.shot_no}${s.dialogue ? " · 词" : ""}</button>`).join("")}
+        </div>
+      </div>`
+    : "";
+
   const videoReadySection = withVideo.length
-    ? `<div style="margin-bottom:18px">
+    ? `${theaterPlayerSection}<div style="margin-bottom:18px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-          <h3 style="margin:0;font-size:var(--fs-table)">本集已生成视频（${withVideo.length} 段 · 点击直接播放）</h3>
+          <h3 style="margin:0;font-size:var(--fs-table)">本集已生成视频（${withVideo.length} 段 · 单镜独立播放与下载）</h3>
           <span class="muted" style="font-size:var(--fs-meta)">另有 ${withVoice.length} 条台词配音可在下方镜头表试听</span>
         </div>
         <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">
@@ -1563,6 +1615,86 @@ async function renderMediaGallery() {
     </div>
     ${shotListSection}
     ${pgSection}`;
+  if (EP_PLAYER.shots.length) epPlayerSyncUI(false);
+}
+const EP_PLAYER = { shots: [], idx: 0, syncVoice: false, autoNext: true };
+function epPlayerSyncUI(autoplay) {
+  const s = EP_PLAYER.shots[EP_PLAYER.idx];
+  const vid = $("#ep_player_vid"), aud = $("#ep_player_aud");
+  if (!s || !vid) return;
+  const badge = $("#ep_player_badge"), sub = $("#ep_player_sub"), subTxt = $("#ep_player_sub_txt"), pos = $("#ep_player_pos");
+  if (badge) {
+    const ch = (s.characters || []).join("、");
+    badge.textContent = `镜 ${s.shot_no} · 场 ${s.scene_no}${ch ? " · " + ch : ""}${s.size ? " · " + s.size : ""}`;
+  }
+  if (sub && subTxt) {
+    if (s.dialogue) {
+      subTxt.textContent = s.dialogue;
+      sub.style.display = "block";
+    } else {
+      sub.style.display = "none";
+    }
+  }
+  if (pos) pos.textContent = `第 ${EP_PLAYER.idx + 1} / ${EP_PLAYER.shots.length} 段（镜 ${s.shot_no}）`;
+  $$("#ep_player_pills button").forEach((b, i) => {
+    b.className = "btn " + (i === EP_PLAYER.idx ? "" : "ghost") + " sm";
+  });
+  if (vid.getAttribute("src") !== s.video_url) {
+    vid.setAttribute("src", s.video_url);
+    vid.load();
+  }
+  vid.muted = Boolean(EP_PLAYER.syncVoice && s.voice_url);
+  if (aud) {
+    aud.pause();
+    if (EP_PLAYER.syncVoice && s.voice_url) {
+      aud.setAttribute("src", s.voice_url);
+      aud.currentTime = 0;
+    } else {
+      aud.removeAttribute("src");
+    }
+  }
+  if (autoplay) {
+    vid.play().catch(() => {});
+    if (aud && EP_PLAYER.syncVoice && s.voice_url) aud.play().catch(() => {});
+  }
+}
+function epPlayerJump(i, autoplay) {
+  if (!EP_PLAYER.shots.length) return;
+  EP_PLAYER.idx = Math.max(0, Math.min(EP_PLAYER.shots.length - 1, i));
+  epPlayerSyncUI(autoplay);
+}
+function epPlayerPlayAll() {
+  if (!EP_PLAYER.shots.length) return;
+  EP_PLAYER.autoNext = true;
+  epPlayerJump(0, true);
+}
+function epPlayerStep(delta) {
+  if (!EP_PLAYER.shots.length) return;
+  const nxt = (EP_PLAYER.idx + delta + EP_PLAYER.shots.length) % EP_PLAYER.shots.length;
+  epPlayerJump(nxt, true);
+}
+function epPlayerPlayPause() {
+  const vid = $("#ep_player_vid"), aud = $("#ep_player_aud");
+  if (!vid) return;
+  if (vid.paused) {
+    vid.play().catch(() => {});
+    if (aud && EP_PLAYER.syncVoice && aud.getAttribute("src")) aud.play().catch(() => {});
+  } else {
+    vid.pause();
+    if (aud) aud.pause();
+  }
+}
+function epPlayerToggleVoice(on) {
+  EP_PLAYER.syncVoice = Boolean(on);
+  const vid = $("#ep_player_vid");
+  epPlayerSyncUI(vid && !vid.paused);
+}
+function epPlayerOnEnded() {
+  const aud = $("#ep_player_aud");
+  if (aud) aud.pause();
+  if (EP_PLAYER.autoNext && EP_PLAYER.idx + 1 < EP_PLAYER.shots.length) {
+    epPlayerJump(EP_PLAYER.idx + 1, true);
+  }
 }
 async function refreshAllPendingVideos() {
   try {

@@ -102,6 +102,29 @@ _arr = _j.dumps([{"number": i + 1, "event": "场%d" % (i + 1), "goal": "g", "con
 ol_a = _parse_llm_outline(_arr)
 check("兼容顶层数组 JSON 并兜底提取角色", ol_a is not None and outline.validate_outline(ol_a) == []
       and {c["name"] for c in ol_a["extracted_characters"]} == {"哈利·波特", "海格"})
+# 严防截断残片（<6 场）或空键名占位符假通过，并兼容中英别名键
+check("截断残片(1场)拒收返回 None", _parse_llm_outline(_j.dumps({"scenes": [{"number": 1, "event": "残片"}]})) is None)
+check("空事件占位符(12场缺event)拒收返回 None", _parse_llm_outline(_j.dumps({"scenes": [{"number": i + 1} for i in range(12)]})) is None)
+_alias = _j.dumps({"scenes": [{"场次": i + 1, "事件": "雨夜对峙%d" % (i + 1), "目标": "追查", "冲突": "封锁",
+                               "结果": "突破", "台词": "别躲了！", "说话人": "哈利·波特"} for i in range(12)]})
+ol_al = _parse_llm_outline(_alias)
+check("中英别名键正常解析", ol_al is not None and ol_al["scenes"][0]["event"] == "雨夜对峙1"
+      and ol_al["scenes"][0]["dialogue_sample"] == "别躲了！" and ol_al["scenes"][0]["speaker"] == "哈利·波特")
+
+class _FlakyTextAdapter:
+    def __init__(self):
+        self.calls = 0
+    def submit(self, payload):
+        self.calls += 1
+        if self.calls == 1:
+            return {"task_id": "llm-1", "text": _j.dumps({"scenes": [{"number": 1, "event": "残片"}]})}
+        return {"task_id": "llm-2", "text": _combo, "usage": {"prompt_tokens": 100, "completion_tokens": 500}}
+    def query(self, tid):
+        return {"task_id": tid, "status": "done", "result": {"object_key": "llm/ok"}}
+
+_flaky = _FlakyTextAdapter()
+_ol_r, _cp_r = script_gen.generate_outline("一句话", _flaky, episode=4)
+check("真实 LLM 截断自动重试 1 次成功", _flaky.calls == 2 and _cp_r["real_llm"] is True and len(_ol_r["scenes"]) == 12)
 
 # ---------------- 汇总 ----------------
 total = _total[0]

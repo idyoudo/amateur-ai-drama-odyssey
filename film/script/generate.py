@@ -110,29 +110,48 @@ def _parse_llm_outline(text, episode=1):
         return None
     scenes = []
     seen_char_names = []
+    substantive = 0
     for i, sc in enumerate(scenes_raw[:25], 1):
         if not isinstance(sc, dict):
             continue
+        ev_raw = (sc.get("event") or sc.get("action") or sc.get("visual")
+                  or sc.get("事件") or sc.get("画面") or sc.get("描述") or "")
+        ev_txt = str(ev_raw).strip()
+        if ev_txt and not ev_txt.startswith("余波与悬念延伸"):
+            substantive += 1
+        goal_txt = str(sc.get("goal") or sc.get("objective") or sc.get("目标") or "").strip()
+        conf_txt = str(sc.get("conflict") or sc.get("obstacle") or sc.get("冲突") or "").strip()
+        res_txt = str(sc.get("result") or sc.get("outcome") or sc.get("转折") or sc.get("结果") or "").strip()
+        num_val = sc.get("number") or sc.get("scene_no") or sc.get("场次") or i
+        try:
+            num_val = int(num_val)
+        except Exception:
+            num_val = i
         item = outline.make_scene(
-            sc.get("number", i), "SLUG", sc.get("event", "") or "事件 %d" % i,
-            sc.get("goal", "") or "目标", sc.get("conflict", "") or "冲突",
-            sc.get("result", "") or "结果", sc.get("beats") or ["Opening Image"])
-        if sc.get("dialogue_sample"):
-            item["dialogue_sample"] = str(sc["dialogue_sample"]).strip()
-        if sc.get("speaker"):
-            item["speaker"] = str(sc["speaker"]).strip()
+            num_val, "SLUG", ev_txt or ("事件 %d" % i),
+            goal_txt or "目标", conf_txt or "冲突",
+            res_txt or "结果", sc.get("beats") or sc.get("节拍") or ["Opening Image"])
+        dlg_raw = (sc.get("dialogue_sample") or sc.get("dialogue")
+                   or sc.get("line") or sc.get("台词") or "")
+        if str(dlg_raw).strip():
+            item["dialogue_sample"] = str(dlg_raw).strip()
+        spk_raw = sc.get("speaker") or sc.get("说话人") or ""
+        if str(spk_raw).strip():
+            item["speaker"] = str(spk_raw).strip()
         if sc.get("hook"):
             item["hook"] = str(sc["hook"]).strip()
-        if isinstance(sc.get("characters"), list) and sc["characters"]:
-            sc_chars = [str(c).strip() for c in sc["characters"] if str(c).strip()][:3]
+        chars_raw_sc = sc.get("characters") or sc.get("角色")
+        if isinstance(chars_raw_sc, list) and chars_raw_sc:
+            sc_chars = [str(c).strip() for c in chars_raw_sc if str(c).strip()][:3]
             item["characters"] = sc_chars
             for cn in sc_chars:
                 if cn not in seen_char_names and cn not in ("主角", "配角"):
                     seen_char_names.append(cn)
         scenes.append(item)
-    if not scenes:
+    # 严防模型提前截断（如仅返回 1 场残片）或键名完全不匹配导致的假通过：至少 6 场真实实质场次
+    if len(scenes) < 6 or substantive < 6:
         return None
-    # 若 LLM 只给了少于 12 场（如 8-11 场），保留真实内容并补齐尾声节奏场以满足 half_hour 12 场下限
+    # 若 LLM 只给了 6-11 场，保留真实内容并补齐尾声节奏场以满足 half_hour 12 场下限
     while len(scenes) < 12:
         k = len(scenes) + 1
         last = scenes[-1]
@@ -141,7 +160,7 @@ def _parse_llm_outline(text, episode=1):
             last["goal"], last["conflict"], last["result"], [enums.BEATS_15[(k - 1) % 15]]))
     _normalize_beats(scenes)
     ol = outline.make_outline("half_hour", scenes, 0.24, 0.50, 0.80, list(enums.TRUBY_NODES))
-    chars_raw = (data or {}).get("characters")
+    chars_raw = (data or {}).get("characters") or (data or {}).get("角色")
     if isinstance(chars_raw, list) and chars_raw:
         ol["extracted_characters"] = [c for c in chars_raw if isinstance(c, dict) and c.get("name")][:6]
     elif seen_char_names:
@@ -150,11 +169,26 @@ def _parse_llm_outline(text, episode=1):
     return ol
 
 
+def _extract_llm_text(sub, result):
+    raw_resp = None
+    if isinstance(sub, dict) and (sub.get("text") or sub.get("data")):
+        raw_resp = sub.get("text") or sub.get("data")
+    elif isinstance(result, dict):
+        raw_resp = result.get("text") or result.get("data")
+    text = raw_resp
+    if isinstance(text, dict):
+        ch = text.get("choices")
+        if isinstance(ch, list) and ch:
+            text = (ch[0].get("message") or {}).get("content")
+    return text
+
+
 def generate_outline(logline, adapter, episode=1, mode="half_hour",
                      genre="", formula="", characters=None, memory_context=""):
     """调 LLM（或 Mock）生成 Step Outline，结构校验后返回 (outline, checkpoint)。
 
-    真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与 token 用量）；解析失败或 Mock：回退确定性 outline。
+    真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与 token 用量）；
+    若首次输出被提前截断或键名异常（<6 场实质内容），自动带格式提醒重试 1 次；仍失败或 Mock 则回退确定性 outline。
     结构不合规抛 ValueError（上游 worker 转 content_reject 失败，不自动重试）。
     """
     sys_prompt, user_prompt = build_script_messages(
@@ -167,17 +201,26 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
         "json_mode": True,
     })
     result = adapter.query(sub["task_id"])
-    raw_resp = None
-    if isinstance(sub, dict) and (sub.get("text") or sub.get("data")):
-        raw_resp = sub.get("text") or sub.get("data")
-    elif isinstance(result, dict):
-        raw_resp = result.get("text") or result.get("data")
-    text = raw_resp
-    if isinstance(text, dict):
-        ch = text.get("choices")
-        if isinstance(ch, list) and ch:
-            text = (ch[0].get("message") or {}).get("content")
+    text = _extract_llm_text(sub, result)
     parsed = _parse_llm_outline(text, episode)
+    # 真实大模型偶发提前截断或改写 JSON 键名导致解析为 None 时，自动显式提醒重试 1 次
+    if parsed is None and text and not str(sub.get("task_id", "")).startswith("mock:"):
+        retry_prompt = (
+            user_prompt
+            + "\n【格式强约束】上次输出不完整或键名缺失，请完整输出 12-15 场合法 JSON，每场严格使用英文键名 "
+            "number/event/goal/conflict/result/beats/characters/speaker/dialogue_sample，禁止提前截断。"
+        )
+        sub2 = adapter.submit({
+            "system_prompt": sys_prompt,
+            "prompt": retry_prompt,
+            "enable_thinking": False,
+            "json_mode": True,
+        })
+        result2 = adapter.query(sub2["task_id"])
+        text2 = _extract_llm_text(sub2, result2)
+        parsed2 = _parse_llm_outline(text2, episode)
+        if parsed2 is not None:
+            sub, result, parsed = sub2, result2, parsed2
     real_llm = parsed is not None
     ol = parsed or _mock_outline(episode)
     violations = outline.validate_outline(ol)

@@ -1834,12 +1834,14 @@ def gen_shot_video(shot_id: int, body: dict = None):
         refs = []
         if media_cache.is_media_url(sh.image_key):
             refs.append(media_cache.resolve_for_provider(sh.image_key))
-        _, portraits = _project_character_maps(s, sh.project_id)
-        for cn in (sh.characters or []):
-            if portraits.get(cn):
-                resolved = media_cache.resolve_for_provider(portraits[cn])
-                if resolved not in refs:
-                    refs.append(resolved)
+        # 已有本镜真实关键帧时，I2V 仅以关键帧为首帧（不附带多格角色三视图，防止文字格子污染画面及放大 FaceDetectionSuspect）
+        if (not refs) or bool(body.get("include_portrait_refs")):
+            _, portraits = _project_character_maps(s, sh.project_id)
+            for cn in (sh.characters or []):
+                if portraits.get(cn):
+                    resolved = media_cache.resolve_for_provider(portraits[cn])
+                    if resolved not in refs:
+                        refs.append(resolved)
         cont = dict(sh.continuity or {})
         if real_mode:
             dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
