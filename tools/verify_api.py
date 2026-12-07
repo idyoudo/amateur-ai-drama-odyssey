@@ -553,6 +553,33 @@ chars = r.json()
 check("角色列表非空", r.status_code == 200 and len(chars) >= 1)
 check("角色含锚点", len(chars[0]["anchors"]) >= 3)
 check("角色含音色", bool(chars[0]["voice_key"]))
+check("角色含圣经", isinstance(chars[0].get("bible"), dict) and "visual" in chars[0]["bible"])
+_cid0 = chars[0]["id"]
+r = client.put("/api/dramas/%d/characters/%d" % (pid, _cid0), headers=H,
+               json={"archetype": "冷峻调查员", "signature_prop": "旧黄铜打火机", "voice_key": "longanlufeng"})
+check("编辑角色圣经 200", r.status_code == 200 and r.json()["bible"]["persona"]["archetype"] == "冷峻调查员"
+      and r.json()["voice_key"] == "longanlufeng")
+r = client.post("/api/dramas/%d/characters/%d/portrait" % (pid, _cid0), headers=H, json={"view": "sheet"})
+check("生成角色定妆照 200", r.status_code == 200 and bool(r.json().get("portrait_url")))
+
+# 导演单镜工作台：编辑 / 单镜图生视频 / 刷新 / 单镜配音 / 分集 AI 精写 / 剪辑素材包导出
+_sh0 = client.get("/api/dramas/%d/shots?episode=1" % pid, headers=H).json()[0]
+r = client.put("/api/shots/%d" % _sh0["id"], headers=H,
+               json={"size": "CU", "angle": "low", "move": "推", "duration": 4,
+                     "prompt": "雨夜特写推镜", "dialogue": "真相就藏在旧磁带里。"})
+check("编辑单镜参数 200", r.status_code == 200 and r.json()["size"] == "CU" and "旧磁带" in r.json()["dialogue"])
+check("单镜非法景别 422", client.put("/api/shots/%d" % _sh0["id"], headers=H, json={"size": "BAD"}).status_code == 422)
+r = client.post("/api/shots/%d/video" % _sh0["id"], headers=H, json={"prompt": "推镜"})
+check("单镜图生视频 200", r.status_code == 200 and bool(r.json().get("task_id")))
+r = client.post("/api/shots/%d/video/refresh" % _sh0["id"], headers=H)
+check("单镜视频刷新 200", r.status_code == 200 and "status" in r.json())
+r = client.post("/api/shots/%d/voice" % _sh0["id"], headers=H, json={"text": "真相就藏在旧磁带里。"})
+check("单镜配音 200", r.status_code == 200 and bool(r.json().get("voice_url")))
+r = client.post("/api/dramas/%d/script/rewrite" % pid, headers=H, json={"episode": 1, "sync_shots": True})
+check("按需精写分集剧本 200", r.status_code == 200 and r.json()["scenes"] >= 15 and r.json()["shots"] > 0)
+r = client.get("/api/dramas/%d/production-kit.zip?episode=1" % pid, headers=H)
+check("导出剪辑素材包 ZIP 200", r.status_code == 200
+      and r.headers["content-type"].startswith("application/zip") and len(r.content) > 500)
 
 # 连续性表
 r = client.get("/api/dramas/%d/continuity" % pid, headers=H)

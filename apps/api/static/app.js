@@ -1197,12 +1197,13 @@ async function renderStoryboard() {
   }
   box.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
-      <div class="muted">第 ${CUR_EP} 集 · 共 <b>${shots.length}</b> 镜 · 已生成 ${shots.filter(x => x.status === "已生成").length}</div>
+      <div class="muted">第 ${CUR_EP} 集 · 共 <b>${shots.length}</b> 镜 · 有图 ${shots.filter(x => x.status === "已生成" || x.status === "已选定").length} · 有视频 ${shots.filter(x => (x.continuity || {}).video_status === "已完成").length}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn ghost sm" onclick="sbSelect('all')">全选</button>
         <button class="btn ghost sm" onclick="sbSelect('none')">取消</button>
         <button class="btn ghost sm" onclick="sbSelect('pending')">选未生成</button>
         <button class="btn sm" onclick="sbBatch()">${ico("sparkle")} 批量生成所选</button>
+        <button class="btn ghost sm" onclick="downloadProductionKit()">${ico("download")} 导出剪辑素材包</button>
       </div>
     </div>
     <div class="cards" id="sbshots" style="grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">
@@ -1211,14 +1212,37 @@ async function renderStoryboard() {
 }
 function sbCard(s) {
   const sel = SBSEL.has(String(s.id));
+  const isUrl = /^https?:\/\//i.test(s.image_key || "");
+  const cont = s.continuity || {};
+  const vSt = cont.video_status || "";
+  const hasVoice = !!cont.voice_url;
   return `<div class="asset sbcard" data-id="${s.id}" data-no="${s.shot_no}" style="cursor:pointer;${sel ? "border-color:var(--accent)" : ""}">
-    <div class="thumb">${ico(s.status === "已生成" ? "frame" : "film")}
+    <div class="thumb">${isUrl ? `<img src="${esc(s.image_key)}" alt="镜 ${s.shot_no}" style="width:100%;height:100%;object-fit:cover">` : ico(s.status === "已生成" || s.status === "已选定" ? "frame" : "film")}
       <span class="tag">镜 ${s.shot_no}</span>
       <input type="checkbox" ${sel ? "checked" : ""} style="position:absolute;top:8px;right:8px;width:auto" onclick="event.stopPropagation();sbToggle('${s.id}')"></div>
     <div class="body"><h4 style="font-size:var(--fs-table)">场 ${s.scene_no} · ${esc(s.move)}</h4>
       <div class="meta"><span>${esc(s.size)}</span><span>${esc(s.angle)}</span><span>${s.duration}s</span>
         ${(s.characters || []).map(c => `<span>${esc(c)}</span>`).join("")}</div>
-      <div style="margin-top:8px"><span class="pill ${s.status === "已生成" ? "ok" : ""}" style="font-size:var(--fs-micro)">${esc(s.status)}</span></div></div></div>`;
+      <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap">
+        <span class="pill ${s.status === "已生成" || s.status === "已选定" ? "ok" : ""}" style="font-size:var(--fs-micro)">${esc(s.status)}</span>
+        ${vSt === "已完成" ? `<span class="pill ok" style="font-size:var(--fs-micro)">有视频</span>` : (vSt === "生成中" ? `<span class="pill gold" style="font-size:var(--fs-micro)">视频中</span>` : "")}
+        ${hasVoice ? `<span class="pill ok" style="font-size:var(--fs-micro)">有配音</span>` : ""}
+      </div></div></div>`;
+}
+async function downloadProductionKit() {
+  try {
+    const r = await fetch(`/api/dramas/${CUR.id}/production-kit.zip?episode=${CUR_EP}`, {
+      headers: { Authorization: "Bearer " + token() },
+    });
+    if (!r.ok) throw new Error("导出失败 " + r.status);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `aado-ep${String(CUR_EP).padStart(2, "0")}-kit.zip`;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    toast("已导出第 " + CUR_EP + " 集剪辑素材包");
+  } catch (e) { toast("" + e.message); }
 }
 function sbToggle(id) {
   id = String(id); if (SBSEL.has(id)) SBSEL.delete(id); else SBSEL.add(id);
@@ -1244,27 +1268,41 @@ async function genShots() {
   } catch (e) { toast("" + e.message); }
 }
 
-/* 镜头详情弹窗：字段 + 抽卡候选（参考 LumenX R2V 批量抽卡） */
+/* 镜头详情弹窗：导演单镜工作台（编辑参数 + 关键帧抽卡 + 图生视频 + 台词配音） */
 async function sbOpen(shotId, shotNo) {
   const shots = await api("/api/dramas/" + CUR.id + "/shots?episode=" + CUR_EP);
   const sh = shots.find(x => String(x.id) === String(shotId));
   if (!sh) return;
   const cands = await api("/api/shots/" + shotId + "/candidates");
+  const cont = sh.continuity || {};
+  const vUrl = cont.video_url || "";
+  const vIsUrl = /^https?:\/\//i.test(vUrl);
+  const vSt = cont.video_status || "未生成";
+  const aUrl = cont.voice_url || "";
+  const aIsUrl = /^https?:\/\//i.test(aUrl);
   const modal = document.createElement("div");
   modal.className = "modal"; modal.id = "sbmodal";
-  modal.innerHTML = `<div class="box">
-    <div class="mhead"><h2>镜 ${sh.shot_no} · 场 ${sh.scene_no} · ${esc(sh.move)}</h2>
+  modal.innerHTML = `<div class="box" style="max-width:780px">
+    <div class="mhead"><h2>导演单镜台 · 镜 ${sh.shot_no} · 场 ${sh.scene_no}</h2>
       <button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
     <div class="mbody">
-      <div class="kv" style="margin-bottom:16px">
-        <div class="k">景别 / 角度</div><div>${esc(sh.size)} / ${esc(sh.angle)}</div>
-        <div class="k">时长</div><div>${sh.duration}s</div>
-        <div class="k">角色</div><div>${(sh.characters || []).map(esc).join("、") || "空镜"}</div>
-        <div class="k">提示词</div><div>${esc(sh.prompt)}</div>
+      <div class="prov-form-grid" style="margin-bottom:10px">
+        <label class="fld"><small>景别</small><select id="sh_size">${["WS","LS","MLS","MS","MCU","CU","ECU"].map(o => `<option${o===sh.size?" selected":""}>${o}</option>`).join("")}</select></label>
+        <label class="fld"><small>角度</small><select id="sh_angle">${["eye_level","low","high","over_shoulder","dutch"].map(o => `<option${o===sh.angle?" selected":""}>${o}</option>`).join("")}</select></label>
+        <label class="fld"><small>运镜</small><select id="sh_move">${["固定","推","拉","摇","移","跟","升降","环绕"].map(o => `<option${o===sh.move?" selected":""}>${o}</option>`).join("")}</select></label>
+        <label class="fld"><small>时长（秒）</small><input id="sh_dur" type="number" min="1" max="30" value="${sh.duration || 3}"></label>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <b style="font-size:var(--fs-table)">候选（抽卡）</b>
-        <button class="btn sm" onclick="genCands('${shotId}')">${ico("sparkle")} 生成 4 个候选</button></div>
+      <div class="stack" style="margin-bottom:14px">
+        <label class="fld"><small>画面提示词（角色：${(sh.characters || []).map(esc).join("、") || "空镜"}）</small>
+          <textarea id="sh_prompt" rows="3">${esc(sh.prompt || "")}</textarea></label>
+        <label class="fld"><small>本镜台词（用于配音与 SRT 字幕导出）</small>
+          <input id="sh_dial" value="${esc(sh.dialogue || "")}" placeholder="填写本镜角色台词或旁白"></label>
+        <div><button class="btn ghost sm" onclick="saveShotEdit('${shotId}')">保存镜头参数</button></div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 10px">
+        <b style="font-size:var(--fs-table)">① 关键帧候选（抽卡，自动带角色定妆图参考）</b>
+        <button class="btn sm" id="btn_cands" onclick="genCands('${shotId}')">${ico("sparkle")} 生成关键帧候选</button></div>
       <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">
         ${cands.length ? cands.map(c => {
           const isUrl = /^https?:\/\//i.test(c.image_key || "");
@@ -1272,15 +1310,81 @@ async function sbOpen(shotId, shotNo) {
           <div class="thumb">${isUrl ? `<img src="${esc(c.image_key)}" alt="候选 ${c.idx}" style="width:100%;height:100%;object-fit:cover">` : ico("frame")}${c.selected ? '<span class="pick">已选</span>' : ""}<span class="score">${c.score}</span></div>
           ${isUrl ? `<div style="padding:4px 6px;font-size:11px"><a href="${esc(c.image_key)}" target="_blank" onclick="event.stopPropagation()">查看原图</a></div>` : ""}</div>`;
         }).join("")
-          : `<div class="muted" style="padding:20px">尚无候选，点击「生成 4 个候选」抽卡。</div>`}
+          : `<div class="muted" style="padding:14px">尚无关键帧，先点击「生成关键帧候选」出图选定。</div>`}
       </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;flex-wrap:wrap;gap:8px">
+        <b style="font-size:var(--fs-table)">② 图生视频（Wan 3.0 · 原生音频） <span class="pill ${vSt==="已完成"?"ok":(vSt==="生成中"?"gold":"")}">${esc(vSt)}</span></b>
+        <div style="display:flex;gap:8px">
+          ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${shotId}')">刷新视频状态</button>` : ""}
+          <button class="btn sm" id="btn_svid" onclick="genShotVideo('${shotId}')">${ico("film")} 用当前关键帧生视频</button>
+        </div>
+      </div>
+      ${vIsUrl ? `<div style="margin-bottom:12px"><video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:320px;border-radius:8px;background:#000"></video>
+        <div style="margin-top:6px"><a class="btn ghost sm" href="${esc(vUrl)}" target="_blank">下载本镜视频 MP4</a></div></div>`
+        : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">${vSt === "生成中" ? "视频正在云端渲染（约 1–2 分钟），稍后点「刷新视频状态」。" : "选好关键帧后，点击「用当前关键帧生视频」即可直出动态视频。"}</div>`}
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 10px;flex-wrap:wrap;gap:8px">
+        <b style="font-size:var(--fs-table)">③ 台词配音（Qwen 3.0 TTS Plus）</b>
+        <button class="btn ghost sm" id="btn_svoice" onclick="genShotVoice('${shotId}')">${ico("wave")} 生成本镜配音</button>
+      </div>
+      ${aIsUrl ? `<div><audio src="${esc(aUrl)}" controls style="width:100%"></audio>
+        <div style="margin-top:6px"><a class="btn ghost sm" href="${esc(aUrl)}" target="_blank">下载配音 MP3</a></div></div>`
+        : `<div class="muted" style="font-size:var(--fs-sm)">先在上方填写台词并保存，再点「生成本镜配音」。</div>`}
     </div></div>`;
   document.body.appendChild(modal);
 }
 function closeModal() { $$(".modal").forEach(m => m.remove()); }
+async function saveShotEdit(shotId) {
+  try {
+    await api("/api/shots/" + shotId, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        size: ($("#sh_size") || {}).value, angle: ($("#sh_angle") || {}).value,
+        move: ($("#sh_move") || {}).value, duration: Number(($("#sh_dur") || {}).value || 3),
+        prompt: ($("#sh_prompt") || {}).value || "", dialogue: ($("#sh_dial") || {}).value || "",
+      }),
+    });
+    toast("镜头参数已保存");
+    renderStoryboard();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
 async function genCands(shotId) {
-  try { await api("/api/shots/" + shotId + "/candidates", { method: "POST" }); closeModal(); await sbOpen(shotId); }
-  catch (e) { toast("" + e.message); }
+  const b = $("#btn_cands"); if (b) { b.disabled = true; b.textContent = "生图中…"; }
+  try { await api("/api/shots/" + shotId + "/candidates", { method: "POST" }); closeModal(); renderStoryboard(); await sbOpen(shotId); }
+  catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成关键帧候选"; } }
+}
+async function genShotVideo(shotId) {
+  const b = $("#btn_svid"); if (b) { b.disabled = true; b.textContent = "提交中…"; }
+  try {
+    const prompt = ($("#sh_prompt") || {}).value || "";
+    const r = await api("/api/shots/" + shotId + "/video", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+    });
+    toast(r.status === "生成中" ? "已提交 Wan 3.0 视频任务，约 1–2 分钟后刷新查看" : "视频已生成");
+    closeModal(); renderStoryboard(); await sbOpen(shotId);
+  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "用当前关键帧生视频"; } }
+}
+async function refreshShotVideo(shotId) {
+  try {
+    const r = await api("/api/shots/" + shotId + "/video/refresh", { method: "POST" });
+    toast("视频状态：" + r.status);
+    closeModal(); renderStoryboard(); await sbOpen(shotId);
+  } catch (e) { toast("查询失败：" + e.message); }
+}
+async function genShotVoice(shotId) {
+  const text = (($("#sh_dial") || {}).value || "").trim();
+  if (!text) return toast("请先在上方填写本镜台词");
+  const b = $("#btn_svoice"); if (b) { b.disabled = true; b.textContent = "配音中…"; }
+  try {
+    await api("/api/shots/" + shotId + "/voice", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    toast("配音已生成");
+    closeModal(); renderStoryboard(); await sbOpen(shotId);
+  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成本镜配音"; } }
 }
 /* 供应商三段式追踪（M17.5-F02） */
 async function costPreview() {
@@ -1382,18 +1486,89 @@ async function renderCast() {
   const box = $("#castview"); if (!box) return;
   const chars = await api("/api/dramas/" + CUR.id + "/characters");
   if (!chars.length) { box.innerHTML = `<div class="muted">尚无角色，先运行流水线。</div>`; return; }
-  box.innerHTML = `<div class="muted" style="margin-bottom:12px">角色定妆 = 后续所有画面的唯一视觉事实来源；锚点是与一致性检测（M6）共享的基准。</div>
-    ${chars.map(c => `<h2>${ico("face")} ${esc(c.name)} <span class="hint">音色 ${esc(c.voice_key)} · ${c.anchors.length} 张锚点 · ${esc(c.status)}</span></h2>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px;margin-bottom:18px">
-        ${c.anchors.map(a => `<div class="asset"><div class="thumb" style="aspect-ratio:3/4">${ico("face")}<span class="tag">${esc(VIEWNAME[a] || a)}</span></div>
-          <div class="body"><div class="muted" style="font-size:var(--fs-meta)">锚点 · ${esc(a)}</div></div></div>`).join("")}
-      </div>`).join("")}
+  box.innerHTML = `<div class="muted" style="margin-bottom:12px">角色圣经 + 真实定妆照 = 跨镜头不换脸的唯一视觉锚点；锁定后分镜生图会自动挂载参考图。</div>
+    ${chars.map(c => {
+      const bib = c.bible || {}, per = bib.persona || {}, vis = bib.visual || {};
+      const hasImg = /^https?:\/\//i.test(c.portrait_url || "");
+      return `<div class="card" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div><b style="font-size:var(--fs-h2)">${ico("face")} ${esc(c.name)}</b>
+            <span class="pill ${hasImg ? "ok" : ""}" style="margin-left:8px">${hasImg ? "已锁定真实定妆照" : esc(c.status)}</span>
+            <span class="muted" style="font-size:var(--fs-sm);margin-left:8px">音色：${esc(c.voice_key || "longanlingxin")}</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn ghost sm" onclick="editCharBible(${c.id})">编辑角色圣经</button>
+            <button class="btn sm" id="cport_${c.id}" onclick="genCharPortrait(${c.id})">${ico("sparkle")} 生成真实定妆照</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:180px 1fr;gap:16px;align-items:start">
+          <div class="asset"><div class="thumb" style="aspect-ratio:3/4">${hasImg ? `<img src="${esc(c.portrait_url)}" alt="${esc(c.name)}" style="width:100%;height:100%;object-fit:cover">` : ico("face")}<span class="tag">${hasImg ? "定妆基准图" : "待生成"}</span></div>
+            ${hasImg ? `<div class="body" style="padding:8px"><a class="btn ghost sm" href="${esc(c.portrait_url)}" target="_blank">查看高清原图</a></div>` : ""}</div>
+          <div class="kv" style="grid-template-columns:100px 1fr;font-size:var(--fs-sm)">
+            <div class="k">人设标签</div><div>${esc(per.archetype || "—")}</div>
+            <div class="k">反差与执念</div><div>${esc(per.flaw_contrast || "—")} · 执念：${esc(per.obsession || "—")}</div>
+            <div class="k">说话风格</div><div>${esc(per.speech_style || "—")}</div>
+            <div class="k">外貌锁定词</div><div>${esc(vis.appearance || "—")}</div>
+            <div class="k">服装与道具</div><div>${esc(vis.costume || "—")} · 道具：${esc(vis.signature_prop || "—")}</div>
+            <div class="k">画风基调</div><div>${esc(vis.art_style || "—")}</div>
+          </div>
+        </div>
+      </div>`;
+    }).join("")}
     <div class="card"><b style="font-size:var(--fs-table)">定妆门禁</b>
       <div class="kv" style="grid-template-columns:120px 1fr;font-size:var(--fs-sm);margin-top:8px">
         <div class="k">署名</div><div>showrunner（唯一署名审批人）</div>
         <div class="k">理由码</div><div>pass_with_condition</div>
         <div class="k">二元清单</div><div>三视图齐备 · 五官一致 · 无真人相似风险 · 嵌入已入库</div>
       </div></div>`;
+}
+async function genCharPortrait(charId) {
+  const b = $("#cport_" + charId); if (b) { b.disabled = true; b.textContent = "定妆生成中…"; }
+  try {
+    await api(`/api/dramas/${CUR.id}/characters/${charId}/portrait`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: "sheet" }),
+    });
+    toast("已生成并锁定角色定妆照（后续分镜将自动参考此图）");
+    renderCast();
+  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成真实定妆照"; } }
+}
+async function editCharBible(charId) {
+  const chars = await api("/api/dramas/" + CUR.id + "/characters");
+  const c = chars.find(x => x.id === charId); if (!c) return;
+  const bib = c.bible || {}, per = bib.persona || {}, vis = bib.visual || {};
+  const modal = document.createElement("div");
+  modal.className = "modal";
+  modal.innerHTML = `<div class="box" style="max-width:660px">
+    <div class="mhead"><h2>编辑角色圣经 · ${esc(c.name)}</h2><button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
+    <div class="mbody"><div class="stack">
+      <div class="prov-form-grid">
+        <label class="fld"><small>角色名</small><input id="cb_name" value="${esc(c.name)}"></label>
+        <label class="fld"><small>绑定音色（百炼推荐 longanlingxin / longanlufeng）</small><input id="cb_voice" value="${esc(c.voice_key || "longanlingxin")}"></label>
+      </div>
+      <label class="fld"><small>人设标签</small><input id="cb_arch" value="${esc(per.archetype || "")}"></label>
+      <label class="fld"><small>核心反差/缺陷</small><input id="cb_flaw" value="${esc(per.flaw_contrast || "")}"></label>
+      <label class="fld"><small>核心执念</small><input id="cb_obs" value="${esc(per.obsession || "")}"></label>
+      <label class="fld"><small>说话风格/口癖</small><input id="cb_sp" value="${esc(per.speech_style || "")}"></label>
+      <label class="fld"><small>外貌锁定词（生图置顶）</small><textarea id="cb_app" rows="2">${esc(vis.appearance || "")}</textarea></label>
+      <label class="fld"><small>固定主色调服装</small><input id="cb_cos" value="${esc(vis.costume || "")}"></label>
+      <label class="fld"><small>标志性记忆道具</small><input id="cb_prop" value="${esc(vis.signature_prop || "")}"></label>
+      <label class="fld"><small>全局画风约束</small><input id="cb_style" value="${esc(vis.art_style || "")}"></label>
+      <div><button class="btn" onclick="saveCharBible(${charId})">保存角色圣经</button></div>
+    </div></div></div>`;
+  document.body.appendChild(modal);
+}
+async function saveCharBible(charId) {
+  const v = id => ($("#" + id) || {}).value || "";
+  try {
+    await api(`/api/dramas/${CUR.id}/characters/${charId}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: v("cb_name"), voice_key: v("cb_voice"), archetype: v("cb_arch"),
+        flaw_contrast: v("cb_flaw"), obsession: v("cb_obs"), speech_style: v("cb_sp"),
+        appearance: v("cb_app"), costume: v("cb_cos"), signature_prop: v("cb_prop"), art_style: v("cb_style"),
+      }),
+    });
+    toast("角色圣经已更新"); closeModal(); renderCast();
+  } catch (e) { toast("保存失败：" + e.message); }
 }
 
 /* 剧本编辑器（M2：场次编辑 + 结构健康度） */
@@ -1419,9 +1594,11 @@ async function renderScript() {
       </div>
       ${viol.length ? `<div style="color:var(--bad);margin-top:8px;font-size:var(--fs-sm)">${viol.map(esc).join("；")}</div>` : ""}
     </div>
-    <div style="display:flex;gap:8px;margin:14px 0 10px">
+    <div style="display:flex;gap:8px;margin:14px 0 10px;align-items:center;flex-wrap:wrap">
       <span class="pill gold">分镜表</span>
-      <span class="pill" style="cursor:pointer" onclick="showScreenplay()">剧本原文</span></div>
+      <span class="pill" style="cursor:pointer" onclick="showScreenplay()">剧本原文</span>
+      <button class="btn sm" id="btn_rewrite_ep" style="margin-left:auto" onclick="aiRewriteEpisode()">${ico("sparkle")} AI 精写第 ${CUR_EP} 集剧本</button>
+    </div>
     <div class="muted" style="margin-bottom:8px">场次（点击编辑目标/冲突/结果，M2.5 rewrite）</div>
     <div id="screenplay" class="hide"></div>
     <div id="memview"></div>
@@ -1440,6 +1617,17 @@ async function showScreenplay() {
     box.classList.remove("hide");
     box.innerHTML = `<pre style="white-space:pre-wrap;font-family:'Courier New',monospace;font-size:var(--fs-sm);line-height:1.7;color:var(--fg);background:#0a0e15;border:1px solid var(--line);border-radius:10px;padding:16px;max-height:400px;overflow:auto">${esc(d.text)}</pre>`;
   } catch (e) { toast("" + e.message); }
+}
+async function aiRewriteEpisode() {
+  const b = $("#btn_rewrite_ep"); if (b) { b.disabled = true; b.textContent = "AI 精写中…"; }
+  try {
+    const r = await api(`/api/dramas/${CUR.id}/script/rewrite`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ episode: CUR_EP, sync_shots: true }),
+    });
+    toast(`第 ${CUR_EP} 集剧本已精写（${r.scenes} 场 · 同步派生 ${r.shots} 镜）`);
+    renderScript();
+  } catch (e) { toast("精写失败：" + e.message); if (b) { b.disabled = false; b.textContent = "AI 精写第 " + CUR_EP + " 集剧本"; } }
 }
 async function renderMemory() {
   const box = $("#memview"); if (!box) return;
@@ -3588,8 +3776,30 @@ async function downloadSheet() {
   } catch (e) { toast("" + e.message); }
 }
 
-/* ---------- 生成台 Playground（参考 LumenX Playground，已接百炼等真实模型） ---------- */
+/* ---------- 生成台 Playground（参考 LumenX Playground，已接百炼等真实模型 + 自动轮询） ---------- */
 let PG_KIND = "图像生成";
+let PG_DRAFT_PROMPT = "";
+let PG_DRAFT_REF = "";
+let PG_POLL_TIMER = null;
+const PG_PRESETS = [
+  ["雨夜悬疑男主", "图像生成", "[角色身份锁定：林渊]，28岁冷峻东亚男性，左眉尾浅疤，深炭灰长风衣，雨夜霓虹旧剧院门口，电影级写实光影，9:16竖屏剧照，自然皮肤纹理"],
+  ["缓慢推镜图生视频", "图生视频", "电影级实拍质感，缓慢推进镜头（Slow Push-in）。雨丝斜落，人物微微抬眼看向镜头，衣角随夜风轻摆，眼神从克制转为锐利。环境音效：密集雨滴声与远处低沉雷声，画面稳定无闪烁。"],
+  ["古风打脸开场", "文生视频", "9:16竖屏国漫电影质感，低机位推镜。雕梁画栋的家族议事堂，黑衣少年握紧裂纹玉佩直视高座长老，袖口风动，灵气微光炸裂。原生环境声：衣袂猎猎、茶盏碎裂声，高对比冷暖光影。"],
+  ["高张力台词配音", "配音", "你以为毁掉那盘磁带，就能抹掉三年前旧剧院的真相吗？游戏，才刚刚开始。"],
+];
+function pgClearPoll() { if (PG_POLL_TIMER) { clearTimeout(PG_POLL_TIMER); PG_POLL_TIMER = null; } }
+function pgApplyPreset(idx) {
+  const p = PG_PRESETS[idx]; if (!p) return;
+  PG_KIND = p[1]; PG_DRAFT_PROMPT = p[2];
+  viewPlayground();
+}
+function pgSendToI2V(imgUrl) {
+  PG_KIND = "图生视频";
+  PG_DRAFT_REF = imgUrl;
+  PG_DRAFT_PROMPT = PG_PRESETS[1][2];
+  toast("已自动填入参考图链接与电影运镜提示词，直接点「生成」即可出视频");
+  viewPlayground();
+}
 function pgRenderMedia(t) {
   const rk = String(t.result_key || "");
   const isUrl = /^https?:\/\//i.test(rk);
@@ -3607,19 +3817,25 @@ function pgRenderMedia(t) {
   return icon;
 }
 async function viewPlayground() {
+  pgClearPoll();
   const d = await api("/api/playground/kinds");
   const tasks = await api("/api/playground/tasks");
   const needRef = (PG_KIND === "图生视频" || PG_KIND === "参考生视频");
+  const running = tasks.filter(t => t.status === "生成中");
   setMain({
     title: "生成台",
-    top: `<div class="right"><span class="pill">${tasks.length} 次生成</span></div>`,
+    top: `<div class="right">${running.length ? `<span class="pill gold">${running.length} 个云端渲染中（自动刷新）</span>` : ""}<span class="pill">${tasks.length} 次生成</span></div>`,
     body: `
     <div class="card">
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
         ${d.kinds.map(k => `<span class="pill ${k === PG_KIND ? "gold" : ""}" style="cursor:pointer" onclick="PG_KIND='${k}';viewPlayground()">${k}</span>`).join("")}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+        <span class="muted" style="font-size:var(--fs-micro)">爆款模板一键填入：</span>
+        ${PG_PRESETS.map((p, i) => `<button class="btn ghost sm" onclick="pgApplyPreset(${i})">${esc(p[0])}</button>`).join("")}
+      </div>
       <div class="stack">
-        <textarea id="pg_prompt" rows="3" placeholder="输入提示词（已配置真实模型时直接出真图/真视频/真配音；未配置时走演示数据）"></textarea>
-        ${needRef ? `<input id="pg_ref" placeholder="参考图 URL（可选：粘贴上方生成的图片链接，用于图生视频/参考生视频）">` : ""}
+        <textarea id="pg_prompt" rows="3" placeholder="输入提示词（已配置真实模型时直接出真图/真视频/真配音；未配置时走演示数据）">${esc(PG_DRAFT_PROMPT)}</textarea>
+        ${needRef ? `<input id="pg_ref" value="${esc(PG_DRAFT_REF)}" placeholder="参考图 URL（可选：点下方图片的「一键送去图生视频」可自动填入）">` : ""}
         <div><button class="btn" id="pg_btn" onclick="pgGenerate()">生成「${PG_KIND}」</button></div>
       </div>
     </div>
@@ -3633,18 +3849,29 @@ async function viewPlayground() {
         <span class="tag">${esc(t.kind)}</span></div>
         <div class="body"><div class="desc">${esc(t.prompt)}</div>
           <div class="meta"><span>${esc(t.model)}</span><span class="pill ${badgeCls}" style="font-size:var(--fs-micro)">${esc(t.status)}</span></div>
-          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;font-size:var(--fs-micro)">
-            ${isRunning ? `<button class="btn ghost sm" onclick="pgRefresh(${t.id})">刷新状态</button>` : ""}
+          <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;font-size:var(--fs-micro)">
+            ${isRunning ? `<button class="btn ghost sm" onclick="pgRefresh(${t.id})">立即刷新</button>` : ""}
+            ${isUrl && t.kind === "图像生成" ? `<button class="btn ghost sm" onclick="pgSendToI2V('${esc(rk)}')">一键送去图生视频</button>` : ""}
             ${isUrl ? `<a class="btn ghost sm" href="${esc(rk)}" target="_blank">打开/下载</a>` : ""}
           </div></div></div>`;
     }).join("")}</div>`
-      : `<div class="card empty">${ico("lab")}<div>还没有生成记录</div><div class="muted" style="font-size:var(--fs-sm);margin-top:4px">选一个模式，输入提示词即可生成</div></div>`}`,
+      : `<div class="card empty">${ico("lab")}<div>还没有生成记录</div><div class="muted" style="font-size:var(--fs-sm);margin-top:4px">选一个模式或点上方爆款模板，输入提示词即可生成</div></div>`}`,
   }, true);
+  if (running.length) {
+    PG_POLL_TIMER = setTimeout(async () => {
+      if ((location.hash || "").indexOf("playground") === -1) return;
+      for (const rt of running) {
+        try { await api("/api/playground/tasks/" + rt.id + "/refresh", { method: "POST" }); } catch (e) {}
+      }
+      if ((location.hash || "").indexOf("playground") !== -1) viewPlayground();
+    }, 10000);
+  }
 }
 async function pgGenerate() {
   const prompt = ($("#pg_prompt") || {}).value || "";
   const ref = (($("#pg_ref") || {}).value || "").trim();
   if (!prompt.trim()) return toast("请输入提示词");
+  PG_DRAFT_PROMPT = prompt; PG_DRAFT_REF = ref;
   const btn = $("#pg_btn");
   if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
   try {
@@ -3653,7 +3880,8 @@ async function pgGenerate() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ kind: PG_KIND, prompt, reference_image: ref }),
     });
-    toast(r.status === "生成中" ? "已提交异步生成任务，稍后点「刷新状态」获取成品" : "已生成");
+    PG_DRAFT_PROMPT = "";
+    toast(r.status === "生成中" ? "已提交异步生成任务，系统将每 10 秒自动刷新进度" : "已生成");
     viewPlayground();
   } catch (e) {
     toast("" + e.message);

@@ -39,3 +39,4 @@
 | 2026-10-11 | Agent | 建立模块开发总入口；登记初始工单（强规则三落地） |
 | 2026-10-16 | Agent | 分镜工作台：`film/storyboard.py` 从场次派生镜头表（1–3 镜/场，契约校验）+ `Shot` 模型 + API（生成/列表/批量生成）；前端镜头卡网格 + 批量选择面板 |
 | 2026-12-07 | Agent | 完成 M4-T02：升级 `film/storyboard.py` 为叙事驱动景别/运镜编排，自动挂载 `@角色` 参考槽位、场次具体冲突文本与 `lipsync_needed` 标记 |
+| 2026-12-07 | Agent | 落地导演单镜工作台：`PUT /api/shots/{id}`、`POST .../video` & `/video/refresh`、`POST .../voice`、`GET .../production-kit.zip`；前端分镜卡真图缩略图、弹窗直出视频/配音、生成台自动轮询与一键图生视频 |

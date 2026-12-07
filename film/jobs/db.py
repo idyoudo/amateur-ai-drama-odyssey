@@ -88,10 +88,10 @@ class Shot(Base):
     move: Mapped[str] = mapped_column(String(8), nullable=True)
     duration: Mapped[int] = mapped_column(Integer, nullable=True)
     characters: Mapped[dict] = mapped_column(JSON, default=list)
-    dialogue: Mapped[str] = mapped_column(String(512), nullable=True)
-    prompt: Mapped[str] = mapped_column(String(512), nullable=True)
+    dialogue: Mapped[str] = mapped_column(Text, nullable=True)
+    prompt: Mapped[str] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="待生成")
-    image_key: Mapped[str] = mapped_column(String(256), nullable=True)
+    image_key: Mapped[str] = mapped_column(Text, nullable=True)
     continuity: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
@@ -104,7 +104,7 @@ class Candidate(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     shot_id: Mapped[int] = mapped_column(Integer, nullable=False)
     idx: Mapped[int] = mapped_column(Integer, nullable=False)
-    image_key: Mapped[str] = mapped_column(String(256), nullable=True)
+    image_key: Mapped[str] = mapped_column(Text, nullable=True)
     score: Mapped[int] = mapped_column(Integer, nullable=True)
     selected: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
@@ -129,10 +129,10 @@ class PlaygroundTask(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     kind: Mapped[str] = mapped_column(String(24), nullable=False)
-    prompt: Mapped[str] = mapped_column(String(1024), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
     model: Mapped[str] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="已完成")
-    result_key: Mapped[str] = mapped_column(String(256), nullable=True)
+    result_key: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
 

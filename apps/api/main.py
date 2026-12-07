@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -67,6 +68,21 @@ try:
         for _name, _typ in _HIT_ADD.items():
             if _name not in _hit_cols:
                 _c.execute(_text2("ALTER TABLE hit_cases ADD COLUMN %s %s" % (_name, _typ)))
+    if not DATABASE_URL.startswith("sqlite"):
+        _WIDEN_TEXT = [
+            "ALTER TABLE shots ALTER COLUMN image_key TYPE TEXT",
+            "ALTER TABLE shots ALTER COLUMN prompt TYPE TEXT",
+            "ALTER TABLE shots ALTER COLUMN dialogue TYPE TEXT",
+            "ALTER TABLE candidates ALTER COLUMN image_key TYPE TEXT",
+            "ALTER TABLE playground_tasks ALTER COLUMN result_key TYPE TEXT",
+            "ALTER TABLE playground_tasks ALTER COLUMN prompt TYPE TEXT",
+        ]
+        for _wsql in _WIDEN_TEXT:
+            try:
+                with engine.begin() as _wc:
+                    _wc.execute(_text2(_wsql))
+            except Exception:  # noqa: BLE001
+                pass
 except Exception:  # noqa: BLE001
     pass
 Session = sessionmaker(bind=engine, expire_on_commit=False)
@@ -90,6 +106,7 @@ def _seed_model_providers_from_legacy():
 _seed_model_providers_from_legacy()
 
 app = FastAPI(title="AADO API", version="0.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -990,9 +1007,39 @@ def update_project(project_id: int, body: UpdateProject):
     return {"id": project_id, "title": p.title, "platform": p.platform}
 
 
+def _novel_excerpt_for_episode(s, p, episode=1):
+    """若项目源自小说导入，按集号抽取原著对应段落作为编剧上下文（上限 800 字）。"""
+    nid = (p.source_meta or {}).get("novel_id")
+    if not nid:
+        return ""
+    nov = s.get(jobs_db.Novel, int(nid))
+    if nov is None or not nov.content:
+        return ""
+    txt = nov.content
+    total_eps = max(1, int(p.episodes or 1))
+    chunk = max(800, len(txt) // total_eps)
+    start = min(max(0, (episode - 1) * chunk), max(0, len(txt) - 800))
+    return " ".join(txt[start:start + 900].split())[:800]
+
+
+def _project_character_maps(s, project_id):
+    """返回项目角色的 (bibles_by_name, portrait_urls_by_name)。"""
+    rows = s.scalars(select(jobs_db.Character).where(
+        jobs_db.Character.project_id == project_id)).all()
+    bibles, portraits = {}, {}
+    for c in rows:
+        meta = c.source_meta or {}
+        if isinstance(meta.get("bible"), dict):
+            bibles[c.name] = meta["bible"]
+        if meta.get("portrait_url"):
+            portraits[c.name] = meta["portrait_url"]
+    return bibles, portraits
+
+
 @app.post("/api/dramas/{project_id}/run")
 def run_project(project_id: int):
     from film import pipeline
+    from film.casting import character as m3ch
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
@@ -1000,9 +1047,11 @@ def run_project(project_id: int):
         if p.status == "archived":
             raise HTTPException(status_code=409, detail="项目已归档，恢复后才能运行")
         proj_cfg = _project_model_config(project_id)
+        # 结构与 19 模块契约自检（默认不触发占位串付费媒体调用，避免误扣额度）
         result = pipeline.run_pipeline(p.title, p.logline, p.platform, p.rating, p.genre,
                                        model_config=proj_cfg,
-                                       episodes=p.episodes or 6, minutes=p.minutes or 30)
+                                       episodes=p.episodes or 6, minutes=p.minutes or 30,
+                                       call_paid_media=False)
         if (p.status or "draft") == "draft":
             p.status = "in_progress"
         s.add(jobs_db.Run(project_id=project_id, result=result))
@@ -1016,40 +1065,129 @@ def run_project(project_id: int):
         from film.script import generate as m2gen, outline as m2out
         from film.storyboard import make_shotlist
         from film.suppliers import adapter as sup_adapter
-        text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {}))
+        real_text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {}))
+        mock_text_ad = sup_adapter.MockProvider("text")
+        is_short = (p.episode_seconds or 1800) <= 300
+        script_mode = "short_drama" if is_short else "half_hour"
+        formula_name = (hits_mod.formula_for_genre(p.genre or "") or {}).get("name", "")
+        aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
+
+        # 保留已有角色圣经与真实定妆照（不因重跑流水线丢失已花钱生成的定妆图）
+        existing_chars = {
+            c.name: c for c in s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == project_id)).all()
+        }
+        char_names = list(existing_chars.keys()) or ["主角", "配角"]
+        bibles = {}
+        for cn in char_names:
+            ex = existing_chars.get(cn)
+            if ex is None:
+                bib = m3ch.build_character_bible(cn)
+                c_row = jobs_db.Character(
+                    project_id=project_id, name=cn, voice_key="longanlingxin",
+                    anchors=["front", "side", "full_body"], status="待定妆",
+                    source_meta={"bible": bib})
+                s.add(c_row)
+                bibles[cn] = bib
+            else:
+                meta = dict(ex.source_meta or {})
+                if not isinstance(meta.get("bible"), dict):
+                    meta["bible"] = m3ch.build_character_bible(cn)
+                    ex.source_meta = meta
+                bibles[cn] = meta["bible"]
+
         s.query(jobs_db.Script).filter(jobs_db.Script.project_id == project_id).delete()
         shots_all = []
-        for _ep in range(1, (p.episodes or 6) + 1):
-            ol, _ = m2gen.generate_outline(p.logline, text_ad, episode=_ep)
+        total_eps = p.episodes or 6
+        for _ep in range(1, total_eps + 1):
+            # 性能与成本保护：先导集 Ep1 走真实大模型（含小说正文+爆款配方），其余集秒出结构骨架；
+            # 后续任何集数可在剧本页点「AI 精写本集」按需调用 qwen4-max
+            if _ep == 1:
+                excerpt = _novel_excerpt_for_episode(s, p, 1)
+                try:
+                    ol, _ = m2gen.generate_outline(
+                        p.logline, real_text_ad, episode=1, mode=script_mode,
+                        genre=p.genre or "", formula=formula_name,
+                        characters=char_names, memory_context=excerpt)
+                except Exception:  # noqa: BLE001
+                    ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=1)
+            else:
+                ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=_ep)
             viol = m2out.validate_outline(ol)
             s.add(jobs_db.Script(project_id=project_id, episode_id=_ep, form=ol["form"],
                                  scenes=ol["scenes"],
                                  structure={"violations": viol, "beats_covered": 15,
                                             "truby": list(m2out.enums.TRUBY_NODES),
                                             "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}))
-            for _sh in make_shotlist(ol, ["主角", "配角"]):
+            for _sh in make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect):
                 _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
-        shots = shots_all
-        # 首集 outline 供下游流水线步骤复用
-        ol, _ = m2gen.generate_outline(p.logline, text_ad, episode=1)
-        # 落角色资产（M3）
-        from film.casting import generate as m3gen
-        char_names = sorted({c for sh in shots for c in sh["characters"]}) or ["主角"]
-        s.query(jobs_db.Character).filter(jobs_db.Character.project_id == project_id).delete()
-        cfg_models = proj_cfg
-        img_ad = sup_adapter.make_adapter("image", cfg_models.get("image", {}))
-        for cn in char_names:
-            ch, _ = m3gen.generate_casting(cn, img_ad)
-            s.add(jobs_db.Character(project_id=project_id, name=cn, voice_key=ch["voice_key"],
-                                    anchors=[a["view"] for a in ch["anchors"]], status="已定妆"))
+
         s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == project_id).delete()
-        for sh in shots:
+        for sh in shots_all:
             s.add(jobs_db.Shot(project_id=project_id, episode_id=sh.get("episode_id", 1),
                   **{k: sh[k] for k in
                   ("shot_no","scene_no","size","angle","move","duration","characters","dialogue","prompt","status")},
                   continuity=sh.get("continuity", {})))
         s.commit()
     return result
+
+
+@app.post("/api/dramas/{project_id}/script/rewrite")
+def rewrite_episode_script(project_id: int, body: dict = None):
+    """按需用真实大模型（如 Qwen4-Max）精写指定分集剧本，结合小说章节与爆款配方，并可选同步更新本集分镜。"""
+    from film.script import generate as m2gen, outline as m2out
+    from film.storyboard import make_shotlist
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    ep = max(1, int(body.get("episode") or 1))
+    sync_shots = bool(body.get("sync_shots", True))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        proj_cfg = _project_model_config(project_id)
+        text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {}))
+        real_mode = not isinstance(text_ad, sup_adapter.MockProvider)
+        is_short = (p.episode_seconds or 1800) <= 300
+        script_mode = "short_drama" if is_short else "half_hour"
+        formula_name = (hits_mod.formula_for_genre(p.genre or "") or {}).get("name", "")
+        bibles, _ = _project_character_maps(s, project_id)
+        char_names = list(bibles.keys()) or ["主角", "配角"]
+        excerpt = _novel_excerpt_for_episode(s, p, ep)
+        extra_note = (body.get("instruction") or "").strip()
+        mem = (excerpt + ("\n导演补充要求：" + extra_note if extra_note else "")).strip()
+        try:
+            ol, _ = m2gen.generate_outline(
+                p.logline, text_ad, episode=ep, mode=script_mode,
+                genre=p.genre or "", formula=formula_name,
+                characters=char_names, memory_context=mem)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail="AI 精写剧本失败：%s" % e)
+        viol = m2out.validate_outline(ol)
+        s.query(jobs_db.Script).filter(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == ep).delete()
+        s.add(jobs_db.Script(project_id=project_id, episode_id=ep, form=ol["form"],
+                             scenes=ol["scenes"],
+                             structure={"violations": viol, "beats_covered": 15,
+                                        "truby": list(m2out.enums.TRUBY_NODES),
+                                        "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}))
+        shot_count = 0
+        if sync_shots:
+            aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
+            s.query(jobs_db.Shot).filter(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == ep).delete()
+            new_shots = make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect)
+            for sh in new_shots:
+                s.add(jobs_db.Shot(project_id=project_id, episode_id=ep,
+                      **{k: sh[k] for k in
+                      ("shot_no","scene_no","size","angle","move","duration","characters","dialogue","prompt","status")},
+                      continuity=sh.get("continuity", {})))
+            shot_count = len(new_shots)
+        s.commit()
+    return {"episode": ep, "scenes": len(ol["scenes"]), "shots": shot_count,
+            "real": real_mode, "violations": viol}
 
 
 @app.post("/api/dramas/{project_id}/shots/generate")
@@ -1114,18 +1252,21 @@ def list_shots(project_id: int, episode: int = None):
 
 @app.post("/api/dramas/{project_id}/shots/batch")
 def batch_shots(project_id: int, body: dict):
-    """批量生成所选镜头关键帧（已配图像模型时调真实供应商，否则走离线 Mock）。"""
+    """批量生成所选镜头关键帧（已配图像模型时自动挂载角色定妆参考图调真实供应商，否则走离线 Mock）。"""
     from film.suppliers import adapter as sup_adapter
     ids = body.get("shot_ids") or []
     img_cfg = _project_model_config(project_id).get("image", {})
     img_ad = sup_adapter.make_adapter("image", img_cfg)
     real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
     with Session() as s:
+        _, portraits = _project_character_maps(s, project_id)
         rows = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.id.in_(ids))).all()
         for r in rows:
             if real_mode:
+                refs = [portraits[cn] for cn in (r.characters or []) if portraits.get(cn)]
                 try:
-                    sub = img_ad.submit({"prompt": r.prompt or ("镜头 %d" % r.shot_no), "n": 1})
+                    sub = img_ad.submit({"prompt": r.prompt or ("镜头 %d" % r.shot_no),
+                                         "reference_images": refs, "n": 1})
                     url = sub.get("url")
                     r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
                     r.status = "已生成"
@@ -1136,6 +1277,141 @@ def batch_shots(project_id: int, body: dict):
                 r.image_key = "mock/shot_%d.png" % r.shot_no
         s.commit()
     return {"generated": len(rows), "real": real_mode}
+
+
+@app.put("/api/shots/{shot_id}")
+def update_shot(shot_id: int, body: dict):
+    """导演单镜编辑：修改提示词、台词、景别、角度、运镜、时长并校验契约。"""
+    from film.storyboard import validate_shot
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        for k in ("prompt", "dialogue", "size", "angle", "move"):
+            if k in body and body[k] is not None:
+                setattr(sh, k, str(body[k]).strip())
+        if "duration" in body and body["duration"] is not None:
+            try:
+                sh.duration = int(body["duration"])
+            except Exception:
+                raise HTTPException(status_code=422, detail="时长必须为正整数")
+        v = validate_shot({"size": sh.size, "angle": sh.angle, "move": sh.move, "duration": sh.duration})
+        if v:
+            raise HTTPException(status_code=422, detail="；".join(v))
+        s.commit()
+        return {"id": sh.id, "shot_no": sh.shot_no, "size": sh.size, "angle": sh.angle,
+                "move": sh.move, "duration": sh.duration, "dialogue": sh.dialogue, "prompt": sh.prompt}
+
+
+@app.post("/api/shots/{shot_id}/video")
+def gen_shot_video(shot_id: int, body: dict = None):
+    """导演单镜图生视频（Wan 3.0 等）：优先以本镜已选关键帧为首帧参考图，提交异步视频任务。"""
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        vid_cfg = _project_model_config(sh.project_id).get("video", {})
+        vid_ad = sup_adapter.make_adapter("video", vid_cfg)
+        real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
+        prompt = (body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip()
+        refs = []
+        if sh.image_key and str(sh.image_key).startswith(("http://", "https://")):
+            refs.append(sh.image_key)
+        _, portraits = _project_character_maps(s, sh.project_id)
+        for cn in (sh.characters or []):
+            if portraits.get(cn) and portraits[cn] not in refs:
+                refs.append(portraits[cn])
+        cont = dict(sh.continuity or {})
+        if real_mode:
+            try:
+                sub = vid_ad.submit({"prompt": prompt, "reference_images": refs})
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
+            cont["video_task_id"] = sub.get("task_id")
+            cont["video_status"] = "生成中"
+            cont["video_model"] = vid_cfg.get("model") or ""
+        else:
+            cont["video_task_id"] = "mock:shot_%d" % sh.shot_no
+            cont["video_status"] = "已完成"
+            cont["video_url"] = "mock/shot_%d.mp4" % sh.shot_no
+            cont["video_model"] = "演示数据"
+        sh.continuity = cont
+        s.commit()
+    return {"shot_id": shot_id, "status": cont["video_status"],
+            "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"), "real": real_mode}
+
+
+@app.post("/api/shots/{shot_id}/video/refresh")
+def refresh_shot_video(shot_id: int):
+    """轮询单镜异步视频任务状态；完成后将真实 MP4 URL 写入 continuity.video_url。"""
+    from film.suppliers import adapter as sup_adapter
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        cont = dict(sh.continuity or {})
+        tid = cont.get("video_task_id")
+        if not tid or str(tid).startswith("mock:"):
+            return {"shot_id": shot_id, "status": cont.get("video_status") or "未生成",
+                    "video_url": cont.get("video_url")}
+        vid_ad = sup_adapter.make_adapter("video", _project_model_config(sh.project_id).get("video", {}))
+        if isinstance(vid_ad, sup_adapter.MockProvider):
+            return {"shot_id": shot_id, "status": cont.get("video_status") or "已完成",
+                    "video_url": cont.get("video_url")}
+        try:
+            q = vid_ad.query(tid)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail="查询单镜视频状态失败：%s" % e)
+        if q.get("status") == "done":
+            cont["video_status"] = "已完成"
+            if q.get("url"):
+                cont["video_url"] = q["url"]
+        elif q.get("status") == "failed":
+            cont["video_status"] = "失败"
+        sh.continuity = cont
+        s.commit()
+    return {"shot_id": shot_id, "status": cont.get("video_status"), "video_url": cont.get("video_url")}
+
+
+@app.post("/api/shots/{shot_id}/voice")
+def gen_shot_voice(shot_id: int, body: dict = None):
+    """导演单镜台词配音（Qwen-Audio 3.0 TTS Plus 等），返回音频 URL。"""
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        text = (body.get("text") or sh.dialogue or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="请先填写本镜台词再配音")
+        sh.dialogue = text
+        tts_cfg = _project_model_config(sh.project_id).get("tts", {})
+        tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
+        real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
+        voice = (body.get("voice") or "").strip()
+        if not voice and sh.characters:
+            c_row = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == sh.project_id,
+                jobs_db.Character.name == sh.characters[0])).first()
+            if c_row and c_row.voice_key and c_row.voice_key != "v1":
+                voice = c_row.voice_key
+        cont = dict(sh.continuity or {})
+        if real_mode:
+            try:
+                sub = tts_ad.submit({"prompt": text, "voice": voice or "longanlingxin"})
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
+            cont["voice_url"] = sub.get("url") or ""
+            cont["voice_status"] = "已完成"
+        else:
+            cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
+            cont["voice_status"] = "已完成"
+        sh.continuity = cont
+        s.commit()
+    return {"shot_id": shot_id, "status": "已完成", "voice_url": cont.get("voice_url"), "real": real_mode}
 
 
 @app.get("/api/shots/{shot_id}/candidates")
@@ -1149,7 +1425,7 @@ def list_candidates(shot_id: int):
 
 @app.post("/api/shots/{shot_id}/candidates")
 def gen_candidates(shot_id: int):
-    """为镜头生成候选（抽卡）：已配图像模型时调真实生图，否则 Mock 4 候选。"""
+    """为镜头生成候选（抽卡）：已配图像模型时自动带角色定妆参考图调真实生图，否则 Mock 4 候选。"""
     import random
     from film.suppliers import adapter as sup_adapter
     with Session() as s:
@@ -1159,12 +1435,15 @@ def gen_candidates(shot_id: int):
         img_cfg = _project_model_config(sh.project_id).get("image", {})
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        _, portraits = _project_character_maps(s, sh.project_id)
         s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id == shot_id).delete()
         rnd = random.Random(shot_id)
         urls = []
         if real_mode:
+            refs = [portraits[cn] for cn in (sh.characters or []) if portraits.get(cn)]
             try:
-                sub = img_ad.submit({"prompt": sh.prompt or ("镜头 %d" % sh.shot_no), "n": 2})
+                sub = img_ad.submit({"prompt": sh.prompt or ("镜头 %d" % sh.shot_no),
+                                     "reference_images": refs, "n": 2})
                 urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="镜头抽卡生图失败：%s" % e)
@@ -2842,11 +3121,170 @@ def continuity_sheet(project_id: int):
 
 @app.get("/api/dramas/{project_id}/characters")
 def list_characters(project_id: int):
+    from film.casting import character as m3ch
     with Session() as s:
         rows = s.scalars(select(jobs_db.Character).where(
             jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
-    return [{"id": r.id, "name": r.name, "voice_key": r.voice_key,
-             "anchors": r.anchors or [], "status": r.status} for r in rows]
+    out = []
+    for r in rows:
+        meta = r.source_meta or {}
+        bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(r.name)
+        out.append({
+            "id": r.id, "name": r.name, "voice_key": r.voice_key,
+            "anchors": r.anchors or [], "status": r.status,
+            "portrait_url": meta.get("portrait_url") or "",
+            "bible": bib,
+        })
+    return out
+
+
+@app.put("/api/dramas/{project_id}/characters/{char_id}")
+def update_character(project_id: int, char_id: int, body: dict):
+    """编辑角色圣经（人设反差/视觉锁定/服装/道具）与绑定音色。"""
+    from film.casting import character as m3ch
+    with Session() as s:
+        c = s.get(jobs_db.Character, char_id)
+        if c is None or c.project_id != project_id:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        if body.get("name"):
+            c.name = str(body["name"]).strip()[:64]
+        if "voice_key" in body and body["voice_key"]:
+            c.voice_key = str(body["voice_key"]).strip()[:64]
+        meta = dict(c.source_meta or {})
+        bib = dict(meta.get("bible") or m3ch.build_character_bible(c.name))
+        bib["name"] = c.name
+        per = dict(bib.get("persona") or {})
+        vis = dict(bib.get("visual") or {})
+        for k in ("archetype", "flaw_contrast", "obsession", "speech_style"):
+            if k in body and body[k] is not None:
+                per[k] = str(body[k]).strip()
+        for k in ("appearance", "costume", "signature_prop", "art_style"):
+            if k in body and body[k] is not None:
+                vis[k] = str(body[k]).strip()
+        bib["persona"] = per
+        bib["visual"] = vis
+        meta["bible"] = bib
+        c.source_meta = meta
+        s.commit()
+    return {"id": c.id, "name": c.name, "voice_key": c.voice_key,
+            "portrait_url": meta.get("portrait_url") or "", "bible": bib}
+
+
+@app.post("/api/dramas/{project_id}/characters/{char_id}/portrait")
+def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
+    """基于角色圣经调真实图像模型（如 Wan 2.7 Image Pro）生成三视图/定妆照并锁定。"""
+    from film.casting import character as m3ch
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    view = str(body.get("view") or "sheet")
+    with Session() as s:
+        c = s.get(jobs_db.Character, char_id)
+        if c is None or c.project_id != project_id:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        meta = dict(c.source_meta or {})
+        bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(c.name)
+        prompt = (body.get("prompt") or m3ch.compile_anchor_prompt(bib, view=view)).strip()
+        img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
+        real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        if real_mode:
+            try:
+                sub = img_ad.submit({"prompt": prompt, "n": 1})
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
+            url = sub.get("url") or ""
+        else:
+            url = "mock/portrait_%d_%s.png" % (c.id, view)
+        meta["bible"] = bib
+        meta["portrait_url"] = url
+        meta["anchor_prompt"] = prompt
+        c.source_meta = meta
+        c.status = "已定妆"
+        s.commit()
+    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "status": "已定妆", "real": real_mode}
+
+
+@app.get("/api/dramas/{project_id}/production-kit.zip")
+def export_production_kit(project_id: int, episode: int = 1):
+    """一键导出剪映/剪辑素材包 ZIP：剧本 MD + 分镜 CSV + 角色圣经 JSON + SRT 字幕 + 媒体链接表 + 剪映导入指南。"""
+    import csv
+    import io
+    import zipfile
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sc = s.scalars(select(jobs_db.Script).where(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == episode).order_by(jobs_db.Script.id.desc())).first()
+        shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode).order_by(jobs_db.Shot.shot_no)).all()
+        chars = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        # 1. 剧本 Markdown
+        md_lines = ["# 《%s》 第 %d 集制作剧本\n" % (p.title, episode),
+                    "- 平台：%s | 题材：%s | 分级：%s\n" % (p.platform or "", p.genre or "", p.rating or ""),
+                    "- 故事核：%s\n\n" % (p.logline or "")]
+        for scene in (sc.scenes if sc else []) or []:
+            md_lines.append("## 场 %s（%s）\n- 事件：%s\n- 目标：%s\n- 冲突：%s\n- 结果：%s\n\n" % (
+                scene.get("number"), ", ".join(scene.get("beats") or []),
+                scene.get("event", ""), scene.get("goal", ""), scene.get("conflict", ""), scene.get("result", "")))
+        zf.writestr("01-script-ep%02d.md" % episode, "".join(md_lines).encode("utf-8"))
+
+        # 2. 分镜与真实素材链接表 CSV（UTF-8 BOM 方便 Excel/Numbers 直接打开）
+        csv_io = io.StringIO()
+        w = csv.writer(csv_io)
+        w.writerow(["镜号", "场号", "景别", "角度", "运镜", "时长(s)", "角色", "台词", "画面提示词",
+                    "状态", "关键帧URL", "视频URL", "配音URL"])
+        srt_lines = []
+        t_cur = 0.0
+        for idx, sh in enumerate(shots, 1):
+            cont = sh.continuity or {}
+            w.writerow([
+                sh.shot_no, sh.scene_no, sh.size, sh.angle, sh.move, sh.duration,
+                "、".join(sh.characters or []), sh.dialogue or "", sh.prompt or "",
+                sh.status, sh.image_key or "", cont.get("video_url") or "", cont.get("voice_url") or "",
+            ])
+            dur = float(sh.duration or 3)
+            line_txt = (sh.dialogue or "").strip()
+            if line_txt:
+                def _ts(sec):
+                    h = int(sec // 3600); m = int((sec % 3600) // 60); sc_ = int(sec % 60); ms = int((sec - int(sec)) * 1000)
+                    return "%02d:%02d:%02d,%03d" % (h, m, sc_, ms)
+                srt_lines.append("%d\n%s --> %s\n%s\n\n" % (len(srt_lines) + 1, _ts(t_cur), _ts(t_cur + dur), line_txt))
+            t_cur += dur
+        zf.writestr("02-storyboard-ep%02d.csv" % episode, ("\ufeff" + csv_io.getvalue()).encode("utf-8"))
+
+        # 3. SRT 字幕
+        zf.writestr("03-subtitles-ep%02d.srt" % episode, "".join(srt_lines).encode("utf-8"))
+
+        # 4. 角色圣经 JSON
+        char_dump = [{
+            "name": c.name, "voice_key": c.voice_key, "status": c.status,
+            "portrait_url": (c.source_meta or {}).get("portrait_url") or "",
+            "bible": (c.source_meta or {}).get("bible") or {},
+        } for c in chars]
+        zf.writestr("04-characters.json", json.dumps(char_dump, ensure_ascii=False, indent=2).encode("utf-8"))
+
+        # 5. 剪映/达芬奇导入说明
+        readme = (
+            "AADO 剪辑素材包 · 《%s》 第 %d 集\n"
+            "====================================\n"
+            "1. 01-script-ep%02d.md：本集剧本结构与场次冲突表。\n"
+            "2. 02-storyboard-ep%02d.csv：逐镜景别、运镜、提示词与已生成的关键帧/视频/配音下载链接。\n"
+            "   注意：阿里云百炼 OSS 签名链接有效期约 24 小时，建议导出后立即批量下载到本地工程文件夹。\n"
+            "3. 03-subtitles-ep%02d.srt：可直接拖入剪映「字幕 → 导入字幕」自动对齐时间轴。\n"
+            "4. 04-characters.json：角色圣经与定妆参考图链接，用于跨集保持一致性。\n"
+            "5. 剪辑建议：掐掉 AI 视频头尾 0.3–0.5s 僵直帧，垫入剪映商用免版权 BGM 与动作音效，上传平台勾选 AI 辅助生成标识。\n"
+        ) % (p.title, episode, episode, episode, episode)
+        zf.writestr("README-剪映导入指南.txt", readme.encode("utf-8"))
+
+    fname = "aado-ep%02d-kit.zip" % episode
+    return Response(content=buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
 
 
 @app.get("/api/dramas/{project_id}/gates")

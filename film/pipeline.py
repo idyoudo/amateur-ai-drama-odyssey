@@ -20,9 +20,18 @@ def _stage(name, violations, artifact=None):
 
 
 def run_pipeline(title, logline, platform, rating, genre, model_config=None,
-                 episodes=6, minutes=30):
+                 episodes=6, minutes=30, call_paid_media=False):
+    """端到端 19 阶段契约与结构自检。
+
+    默认 call_paid_media=False：防止占位字符串（如「镜头提示词」「台词」）在结构自检阶段误扣真实生图/生视频/配音额度；
+    真实媒体生成由角色定妆、分镜出图、图生视频、台词配音与生成台按需显式触发。
+    """
     cfg = model_config or sup_config.load_from_env()
-    adapters = {k: sup_adapter.make_adapter(k, cfg.get(k, {})) for k in sup_config.MODEL_KINDS}
+    adapters = {
+        k: (sup_adapter.make_adapter(k, cfg.get(k, {})) if call_paid_media else sup_adapter.MockProvider(k))
+        for k in sup_config.MODEL_KINDS
+    }
+    configured_kinds = sup_config.available_kinds(cfg)
     stages = []
 
     p = m1.make_project(title, logline, platform, rating, genre, episodes, minutes)
@@ -118,9 +127,12 @@ def run_pipeline(title, logline, platform, rating, genre, model_config=None,
                          {"rbac": "showrunner 可 generate"}))
 
     # M17 供应商（能力矩阵/路由/许可）
-    stages.append(_stage("M17 供应商", [], {"provider": "演示数据（无凭据）",
-                         "kinds": "text/video/image/tts/music/lipsync",
-                         "route": "关键镜优先，氛围镜经济档"}))
+    stages.append(_stage("M17 供应商", [], {
+        "provider": ("已接入 %d 类真实模型（%s）" % (len(configured_kinds), "/".join(configured_kinds)))
+                    if configured_kinds else "演示数据（无凭据）",
+        "kinds": "text/image/video（核心）+ tts/music/lipsync（可选）",
+        "route": "关键镜优先，氛围镜经济档",
+    }))
 
     # M19 VFX
     from film.vfx import shotlist as m19s
