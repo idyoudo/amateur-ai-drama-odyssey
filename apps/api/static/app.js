@@ -1466,18 +1466,40 @@ async function renderMediaGallery() {
   });
   if (EP_PLAYER.idx >= EP_PLAYER.shots.length) EP_PLAYER.idx = 0;
 
+  const composedEp = ((CUR && CUR.source_meta && CUR.source_meta.composed_episodes) || {})[String(CUR_EP)] || null;
+  const composedSection = composedEp && isMediaUrl(composedEp.url)
+    ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:16px;border-color:var(--ok);background:linear-gradient(180deg, rgba(16,185,129,.05), transparent)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+          <div>
+            <b style="font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集完整合成成片（MP4 · ${composedEp.clips}/${composedEp.total_shots} 镜 · ${Math.round(composedEp.duration_sec || 0)} 秒）</b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">
+              已合并配音 ${composedEp.voice_clips || 0} 条 · 烧录中文字幕 ${composedEp.subtitle_clips || 0} 句 · ${composedEp.width || 720}×${composedEp.height || 1280} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 合成于 ${esc(composedEp.composed_at || "")}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <a class="btn sm" href="${esc(composedEp.url)}" download="drama-${CUR.id}-ep${String(CUR_EP).padStart(2, "0")}.mp4">⬇ 下载第 ${CUR_EP} 集完整 MP4</a>
+            <button class="btn ghost sm" id="ep_recompose_btn" onclick="composeEpisodeMp4()">↻ 重新合成</button>
+          </div>
+        </div>
+        <div style="background:#000;border-radius:10px;overflow:hidden;max-width:460px;margin:0 auto;border:1px solid var(--line)">
+          <video id="ep_composed_vid" src="${esc(composedEp.url)}" controls playsinline style="width:100%;max-height:520px;display:block;background:#000"></video>
+        </div>
+      </div>`
+    : "";
+
   const theaterPlayerSection = withVideo.length
-    ? `<div class="card" id="ep_theater_card" style="margin-bottom:18px;padding:16px;border-color:var(--accent)">
+    ? `${composedSection}<div class="card" id="ep_theater_card" style="margin-bottom:18px;padding:16px;border-color:var(--accent)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
           <div>
             <b style="font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集短剧连播预览台（${withVideo.length} 段成片 · 按镜序自动连播）</b>
-            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">无需服务器端转码，在浏览器内按分镜顺序无缝连播全集已生成视频，叠加同步字幕与可选独立配音轨。</div>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">浏览器按镜序即时连播预览，也可点右侧按钮由服务端 ffmpeg 合成带配音与中文字幕的单一成片 MP4。</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <label style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-meta);cursor:pointer;color:var(--dim)">
               <input type="checkbox" id="ep_sync_voice" ${EP_PLAYER.syncVoice ? "checked" : ""} onchange="epPlayerToggleVoice(this.checked)" style="width:auto;margin:0">
               同步播独立配音轨（静音视频原声）
             </label>
+            <button class="btn ghost sm" id="ep_compose_btn" onclick="composeEpisodeMp4()">🎬 合成第 ${CUR_EP} 集完整 MP4</button>
             <button class="btn sm" id="ep_play_all_btn" onclick="epPlayerPlayAll()">▶ 连播第 ${CUR_EP} 集预览成片</button>
           </div>
         </div>
@@ -1671,6 +1693,31 @@ function epPlayerPlayAll() {
   if (!EP_PLAYER.shots.length) return;
   EP_PLAYER.autoNext = true;
   epPlayerJump(0, true);
+}
+async function composeEpisodeMp4() {
+  if (!CUR || !CUR.id) return;
+  const btn = $("ep_compose_btn") || $("ep_recompose_btn");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "正在合成整集 MP4…"; }
+  try {
+    toast("正在将第 " + CUR_EP + " 集分镜视频、配音与字幕合成为单一 MP4（约 20–60 秒）…", "info");
+    const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/compose", {
+      method: "POST",
+      timeout: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ burn_subtitles: true, mix_voice: true }),
+    });
+    if (CUR) {
+      CUR.source_meta = CUR.source_meta || {};
+      CUR.source_meta.composed_episodes = CUR.source_meta.composed_episodes || {};
+      CUR.source_meta.composed_episodes[String(CUR_EP)] = res;
+    }
+    toast("第 " + CUR_EP + " 集完整 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
+    await renderMediaGallery();
+  } catch (e) {
+    toast("整集 MP4 合成失败：" + (e.message || e), "bad");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 function epPlayerStep(delta) {
   if (!EP_PLAYER.shots.length) return;

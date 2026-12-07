@@ -114,6 +114,28 @@ def scrub_ip_names(text, characters=None, character_bibles=None):
     return out
 
 
+def _extract_ai_text(sub):
+    """兼容 OpenAICompatText（text 为原始 JSON dict）与普通字符串返回，提取纯文本内容。"""
+    if not isinstance(sub, dict):
+        return str(sub or "").strip()
+    raw = sub.get("text")
+    if isinstance(raw, dict):
+        choices = raw.get("choices")
+        if isinstance(choices, list) and choices:
+            msg = (choices[0] or {}).get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, str):
+                return content.strip()
+            if isinstance(content, list):
+                parts = [str(x.get("text") or "") for x in content if isinstance(x, dict)]
+                return "".join(parts).strip()
+        out = raw.get("output")
+        if isinstance(out, dict) and isinstance(out.get("text"), str):
+            return out["text"].strip()
+        return ""
+    return str(raw or "").strip()
+
+
 def de_celebrity_prompt(prompt, characters=None, character_bibles=None,
                         style_key="guoman_3d", custom_hint="", text_adapter=None):
     """生成防撞脸安全视觉提示词。
@@ -144,8 +166,8 @@ def de_celebrity_prompt(prompt, characters=None, character_bibles=None,
     try:
         sub = text_adapter.submit({"system_prompt": sys_p, "prompt": usr_p,
                                    "enable_thinking": False, "max_tokens": 220})
-        txt = str((sub or {}).get("text") or "").strip().strip('"“”')
-        if len(txt) >= 18:
+        txt = _extract_ai_text(sub).strip('"“”')
+        if len(txt) >= 18 and not txt.startswith("{"):
             # 二次脱敏兜底，确保 AI 输出中绝不回流 IP 专名
             txt = scrub_ip_names(txt, characters=characters, character_bibles=character_bibles)
             if "非真人" not in txt and "原创" not in txt:

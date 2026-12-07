@@ -25,7 +25,7 @@ _EXT_BY_CT = {
     "audio/ogg": ".ogg",
 }
 
-_SAFE_KINDS = ("image", "video", "audio", "portrait", "media")
+_SAFE_KINDS = ("image", "video", "audio", "portrait", "episode", "media")
 
 
 def media_dir():
@@ -92,6 +92,42 @@ def persist_remote_media(url, kind="image", default_ext=".png", timeout=90):
             except OSError:
                 pass
             return s
+    return "/media/%s/%s/%s" % (k, digest[:2], fname)
+
+
+def persist_local_media(src_path, kind="episode", default_ext=".mp4"):
+    """将本地生成文件按内容 sha256 原子归档到 MEDIA_DIR，返回 `/media/{kind}/{sha[:2]}/{sha}{ext}`。"""
+    if not src_path or not os.path.isfile(src_path):
+        return ""
+    k = kind if kind in _SAFE_KINDS else "media"
+    _, ext = os.path.splitext(src_path)
+    ext = (ext or default_ext).lower()
+    h = hashlib.sha256()
+    with open(src_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    root = media_dir()
+    sub = os.path.join(root, k, digest[:2])
+    os.makedirs(sub, exist_ok=True)
+    fname = "%s%s" % (digest, ext)
+    dst = os.path.join(sub, fname)
+    if not os.path.exists(dst):
+        import shutil
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=sub)
+        os.close(fd)
+        try:
+            shutil.copyfile(src_path, tmp)
+            os.replace(tmp, dst)
+        except Exception:  # noqa: BLE001
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     return "/media/%s/%s/%s" % (k, digest[:2], fname)
 
 

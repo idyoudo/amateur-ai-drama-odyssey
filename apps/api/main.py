@@ -4361,6 +4361,93 @@ def export_production_kit(project_id: int, episode: int = 1):
                     headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
 
 
+@app.post("/api/dramas/{project_id}/episodes/{episode_no}/compose")
+def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
+    """M9 单集短剧整集成片 MP4 合成：按镜序拼接分镜 MP4 + 混入独立配音 + 烧录中文字幕并持久化。"""
+    from film.timeline import compose as m9comp
+    body = body or {}
+    burn_subtitles = bool(body.get("burn_subtitles", True))
+    mix_voice = bool(body.get("mix_voice", True))
+    if not m9comp.ffmpeg_available():
+        raise HTTPException(status_code=501, detail="当前运行环境未安装 ffmpeg，无法服务端合成整集 MP4（可使用前端连播预览台或导出剪映剪辑包）。")
+
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        ep_key = "ep%02d" % int(episode_no)
+        shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == ep_key,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        if not shots:
+            raise HTTPException(status_code=422, detail="第 %d 集暂无分镜" % episode_no)
+
+        clips = []
+        missing_shots = []
+        for sh in shots:
+            cont = sh.continuity or {}
+            vurl = cont.get("video_url") or ""
+            vpath = media_cache.local_media_path(vurl) if media_cache.is_media_url(vurl) else None
+            if not vpath and media_cache.is_remote_url(vurl):
+                cached = media_cache.persist_remote_media(vurl, kind="video", default_ext=".mp4")
+                vpath = media_cache.local_media_path(cached)
+            if not vpath:
+                missing_shots.append(sh.shot_no)
+                continue
+            aurl = cont.get("voice_url") or ""
+            apath = media_cache.local_media_path(aurl) if media_cache.is_media_url(aurl) else None
+            if not apath and media_cache.is_remote_url(aurl):
+                cached_a = media_cache.persist_remote_media(aurl, kind="audio", default_ext=".mp3")
+                apath = media_cache.local_media_path(cached_a)
+            clips.append({
+                "shot_no": sh.shot_no,
+                "video_path": vpath,
+                "voice_path": apath,
+                "dialogue": sh.dialogue or "",
+            })
+        if not clips:
+            raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)
+
+        import tempfile as _tf, datetime as _dt
+        with _tf.TemporaryDirectory(prefix="aado_ep_out_") as out_dir:
+            tmp_mp4 = os.path.join(out_dir, "drama%d_ep%02d.mp4" % (project_id, episode_no))
+            try:
+                res = m9comp.compose_episode_mp4(
+                    clips, tmp_mp4,
+                    burn_subtitles=burn_subtitles,
+                    mix_voice=mix_voice,
+                )
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
+            ep_url = media_cache.persist_local_media(tmp_mp4, kind="episode", default_ext=".mp4")
+
+        sm = dict(p.source_meta or {})
+        composed = dict(sm.get("composed_episodes") or {})
+        meta = {
+            "episode": int(episode_no),
+            "url": ep_url,
+            "clips": res["clips"],
+            "total_shots": len(shots),
+            "missing_shots": missing_shots,
+            "voice_clips": res["voice_clips"],
+            "subtitle_clips": res["subtitle_clips"],
+            "width": res["width"],
+            "height": res["height"],
+            "fps": res["fps"],
+            "duration_sec": res["duration_sec"],
+            "size_bytes": res["size_bytes"],
+            "burn_subtitles": burn_subtitles,
+            "mix_voice": mix_voice,
+            "composed_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        composed[str(int(episode_no))] = meta
+        sm["composed_episodes"] = composed
+        p.source_meta = sm
+        s.commit()
+    return meta
+
+
 @app.get("/api/dramas/{project_id}/gates")
 def list_gates(project_id: int):
     """五门禁状态（M16.2-F03：署名审批人 + 理由码 + 二元化清单）。"""
