@@ -857,6 +857,28 @@ check("分析结果入库", r.status_code == 200 and d2["assessed"] is True
 r = client.delete("/api/hits/%d" % d2["id"], headers=H)
 check("删除分析案例", r.status_code == 200)
 
+# ---------------- 短篇小说推荐 / Markdown 标题清理 / 集数修改 / 未启动触发器回归 ----------------
+r_short = client.post("/api/formats/recommend", headers=H,
+                      json={"platform_key": "hongguo", "source_type": "novel",
+                            "words_wan": 0.1, "chapters": 1, "char_count": 1178, "genre": "治愈"})
+ds = r_short.json()
+check("短篇小说推荐不强凑60集", r_short.status_code == 200
+      and ds["episodes"] == 1 and ds["seasons"] == 1 and ds["episode_seconds"] == 60)
+_md_novel = "**《柳树下的大鱼》**\n\n" + ("七月的午后，蝉鸣把村口的小河烤得懒洋洋的。八岁的林小天去钓鱼。" * 40)
+r_md = client.post("/api/novels/import", headers=H,
+                   json={"filename": "柳树下的大鱼.txt",
+                         "content_b64": base64.b64encode(_md_novel.encode("utf-8")).decode()})
+check("小说标题清理Markdown符号", r_md.status_code == 200 and r_md.json()["title"] == "柳树下的大鱼")
+r_prog0 = client.get("/api/dramas/%d/episodes/1/progress" % _empty_pid, headers=H)
+dp0 = r_prog0.json()
+check("未运行项目progress带run_pipeline触发器", r_prog0.status_code == 200
+      and (dp0.get("next_action") or {}).get("trigger") == "run_pipeline")
+r_upd_ok = client.put("/api/dramas/%d" % _empty_pid, headers=H, json={"episodes": 1, "minutes": 2})
+check("编辑项目可改分集数", r_upd_ok.status_code == 200
+      and r_upd_ok.json().get("episodes") == 1 and r_upd_ok.json().get("episode_seconds") == 120)
+r_upd_bad = client.put("/api/dramas/%d" % _empty_pid, headers=H, json={"episodes": 0})
+check("编辑项目非法集数422", r_upd_bad.status_code == 422)
+
 total = _total[0]
 passed = total - len(_failed)
 print(json.dumps({"module": "apps-api-smoke", "total": total, "pass": passed, "fail": len(_failed)}, ensure_ascii=False))

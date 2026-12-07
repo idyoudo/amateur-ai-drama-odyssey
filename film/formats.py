@@ -62,8 +62,8 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
-def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=0, genre=""):
-    """返回一季的建议分集数、单集秒数与理由；内容超季长时给出季数。"""
+def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=0, genre="", char_count=0):
+    """返回一季的建议分集数、单集秒数与理由；短篇原著按真实体量推荐，不强行凑长季。"""
     key = platform if platform in PLATFORMS else "hongguo"
     p = PLATFORMS[key]
     per = p["episode_seconds"]
@@ -71,11 +71,33 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
     raw = p["default_episodes"]
     reasons = []
 
+    total_chars = int(char_count) if (char_count and int(char_count) > 0) else int(round((words_wan or 0) * 10000))
+    if not total_chars and chapters:
+        total_chars = int(chapters * 2500)
+
+    is_short_novel = False
     if source_type == "novel":
-        if chapters and chapters > 0:
+        has_chars = bool((char_count and int(char_count) > 0) or (words_wan and float(words_wan) > 0))
+        has_chapters = bool(chapters and int(chapters) > 0)
+        # 短篇/中短篇判定：原著明确不足 3 万字，或无字数但仅 1–10 章
+        if (has_chars and total_chars < 30000) or (not has_chars and has_chapters and int(chapters) <= 10):
+            is_short_novel = True
+            by_chars = max(1, int(round(total_chars / 1000.0))) if has_chars else 0
+            by_ch = max(1, int(round(int(chapters) / p["chapters_per_ep"]))) if has_chapters else 0
+            if by_chars and by_ch:
+                raw = min(lo, max(1, min(by_chars, max(by_ch, 1)) if total_chars < 3000 else max(by_chars, by_ch)))
+            else:
+                raw = max(1, by_chars or by_ch)
+            if has_chars:
+                reasons.append("原著约 %d 字（%d 章），属短篇体量，推荐先做 %d 集短片（避免硬凑 %d 集长季导致每集字数过稀）" % (
+                    total_chars, int(chapters or 1), raw, lo))
+            else:
+                reasons.append("原著仅 %d 章，属短篇体量，推荐先做 %d 集短片（避免硬凑 %d 集长季）" % (
+                    int(chapters), raw, lo))
+        elif has_chapters:
             raw = int(round(chapters / p["chapters_per_ep"]))
             reasons.append("按 %d 章、每集约 %.1f 章估算" % (chapters, p["chapters_per_ep"]))
-        elif words_wan and words_wan > 0:
+        elif has_chars:
             raw = int(round(words_wan / p["words_per_ep"]))
             reasons.append("按 %.1f 万字、每集约 %.1f 万字估算" % (words_wan, p["words_per_ep"]))
         else:
@@ -83,29 +105,34 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
     else:
         reasons.append("原创项目按平台默认季长")
 
-    episodes = _clamp(raw, lo, hi)
-    seasons = max(1, int(math.ceil(raw / float(hi)))) if raw > hi else 1
-    if seasons > 1:
-        episodes = _clamp(int(round(raw / float(seasons))), lo, hi)
-    if raw < lo:
-        reasons.append("内容偏短，建议补充支线或做成 %d 集短季" % lo)
-    elif seasons > 1:
-        reasons.append("全书约 %d 集，建议分 %d 季，每季约 %d 集" % (raw, seasons, episodes))
+    if is_short_novel:
+        episodes = _clamp(raw, 1, hi)
+        seasons = 1
+    else:
+        episodes = _clamp(raw, lo, hi)
+        seasons = max(1, int(math.ceil(raw / float(hi)))) if raw > hi else 1
+        if seasons > 1:
+            episodes = _clamp(int(round(raw / float(seasons))), lo, hi)
+        if raw < lo:
+            reasons.append("内容偏短，建议补充支线或做成 %d 集短季" % lo)
+        elif seasons > 1:
+            reasons.append("全书约 %d 集，建议分 %d 季，每季约 %d 集" % (raw, seasons, episodes))
 
     season_minutes = round(episodes * per / 60.0, 1)
     if genre:
         reasons.append("%s题材：首集前 3 秒给冲突，每集结尾留反转" % genre)
     reasons.append(p["note"])
 
-    # 工业化长篇分季估算器（附加字段，不破坏原 recommend 契约）
-    total_chars = int(round((words_wan or 0) * 10000))
-    if not total_chars and chapters:
-        total_chars = int(chapters * 2500)
+    # 工业化分季估算器（附加字段，覆盖 1/3 短篇到 500 集长篇，不破坏原 recommend 契约）
     tiers = []
-    for t_eps in (20, 60, 100, 300, 500):
+    tier_list = (1, 3, 20, 60, 100, 300, 500) if is_short_novel else (20, 60, 100, 300, 500)
+    for t_eps in tier_list:
         chars_per_ep = int(total_chars / t_eps) if total_chars else 0
-        # 2–4 分钟短剧黄金原著配比约 280–650 字/集
-        fit = "推荐" if (220 <= chars_per_ep <= 800) else ("偏密" if chars_per_ep > 800 else ("偏稀" if chars_per_ep > 0 else "标准"))
+        # 短篇单集适配 400–2500 字/集；商业长季短剧黄金原著配比约 220–800 字/集
+        if t_eps <= 3 and total_chars > 0:
+            fit = "推荐" if (300 <= chars_per_ep <= 2500) else ("偏密" if chars_per_ep > 2500 else "偏稀")
+        else:
+            fit = "推荐" if (220 <= chars_per_ep <= 800) else ("偏密" if chars_per_ep > 800 else ("偏稀" if chars_per_ep > 0 else "标准"))
         tiers.append({
             "episodes": t_eps,
             "arcs": max(1, (t_eps + 9) // 10),

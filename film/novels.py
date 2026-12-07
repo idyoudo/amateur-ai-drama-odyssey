@@ -69,7 +69,8 @@ def parse_novel(text, filename=""):
         if CHAPTER_RE.match(ln):
             break
         if 1 <= len(ln) <= 40:
-            title = ln.strip("《》 \t")
+            cleaned = re.sub(r"^[#*\s_~]+|[#*\s_~]+$", "", ln).strip("《》「」【】 \t")
+            title = re.sub(r"^[#*\s_~]+|[#*\s_~]+$", "", cleaned).strip()
             break
     title = title or _filename_title(filename)
 

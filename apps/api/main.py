@@ -1190,12 +1190,14 @@ def recommend_format(body: dict):
     try:
         words = float(body.get("words_wan") or 0)
         chapters = int(body.get("chapters") or 0)
+        char_count = int(body.get("char_count") or 0)
     except (TypeError, ValueError):
         raise HTTPException(status_code=422, detail="字数/章节数格式不正确")
     return fmt.recommend(platform=str(body.get("platform_key") or "hongguo"),
                          source_type=str(body.get("source_type") or "original"),
                          words_wan=words, chapters=chapters,
-                         genre=str(body.get("genre") or ""))
+                         genre=str(body.get("genre") or ""),
+                         char_count=char_count)
 
 
 @app.post("/api/dramas")
@@ -1813,16 +1815,25 @@ def update_project(project_id: int, body: UpdateProject):
             raise HTTPException(status_code=404, detail="项目不存在")
         if p.status == "archived":
             raise HTTPException(status_code=409, detail="项目已归档，恢复后才能编辑")
+        if body.episodes is not None:
+            if not (1 <= int(body.episodes) <= 600):
+                raise HTTPException(status_code=422, detail="集数需在 1–600")
+            p.episodes = int(body.episodes)
+        if body.minutes is not None:
+            m = int(body.minutes)
+            if m not in (1, 2, 3, 4, 5, 8, 10, 15, 22, 30, 45):
+                raise HTTPException(status_code=422, detail="单集时长档非法：%r" % m)
+            p.minutes = m
+            p.episode_seconds = m * 60
         for f in ("title", "logline", "platform", "rating", "genre", "style"):
             if getattr(body, f, None):
                 setattr(p, f, getattr(body, f))
-        if body.episodes:
-            p.episodes = body.episodes
-        if body.minutes:
-            p.minutes = body.minutes
-            p.episode_seconds = body.minutes * 60
         s.commit()
-    return {"id": project_id, "title": p.title, "platform": p.platform}
+        out = {
+            "id": project_id, "title": p.title, "platform": p.platform,
+            "episodes": p.episodes, "minutes": p.minutes, "episode_seconds": p.episode_seconds,
+        }
+    return out
 
 
 def _novel_excerpt_for_episode(s, p, episode=1):
@@ -4950,6 +4961,8 @@ def get_episode_progress(project_id: int, episode_no: int):
             jobs_db.EpisodePlan.project_id == project_id,
             jobs_db.EpisodePlan.episode_no == ep,
         )).first()
+        any_script_id = s.scalar(select(jobs_db.Script.id).where(
+            jobs_db.Script.project_id == project_id).limit(1))
 
     scenes = list((sc.scenes if sc and isinstance(sc.scenes, list) else []) or [])
     st_meta = (sc.structure if sc and isinstance(sc.structure, dict) else {}) or {}
@@ -5091,11 +5104,33 @@ def get_episode_progress(project_id: int, episode_no: int):
 
     pending_todos = []
     if script_status == "pending":
-        pending_todos.append({"step": "script", "severity": "pending", "text": "待生成第 %d 集剧本" % ep, "stage": "M2 剧本", "action": "去写剧本"})
+        if any_script_id is None or ep == 1:
+            pending_todos.append({
+                "step": "script", "severity": "pending",
+                "text": "尚未启动制作：待生成第 %d 集剧本、角色圣经与分镜表" % ep,
+                "stage": "M2 剧本", "action": "立即开始制作（生成剧本）", "trigger": "run_pipeline",
+            })
+        else:
+            pending_todos.append({
+                "step": "script", "severity": "pending",
+                "text": "待生成第 %d 集剧本" % ep,
+                "stage": "M2 剧本", "action": "AI 精写第 %d 集" % ep, "trigger": "ai_rewrite",
+            })
     elif script_status == "in_progress":
-        pending_todos.append({"step": "script", "severity": "warn", "text": "当前第 %d 集仅为规则骨架剧本，建议点击「AI 精写本集」提升戏剧张力" % ep, "stage": "M2 剧本", "action": "去 AI 精写"})
+        pending_todos.append({
+            "step": "script", "severity": "warn",
+            "text": "当前第 %d 集仅为规则骨架剧本，建议点击「AI 精写本集」提升戏剧张力" % ep,
+            "stage": "M2 剧本", "action": "AI 精写本集", "trigger": "ai_rewrite",
+        })
     if sb_status == "pending":
-        pending_todos.append({"step": "storyboard", "severity": "pending", "text": "待使用 AI 导演拆解第 %d 集连续分镜" % ep, "stage": "M4 分镜", "action": "去排分镜"})
+        sb_trigger = "director_storyboard" if (sc is not None and len(scenes) > 0) else "run_pipeline"
+        pending_todos.append({
+            "step": "storyboard", "severity": "pending",
+            "text": "待使用 AI 导演拆解第 %d 集连续分镜" % ep,
+            "stage": "M4 分镜",
+            "action": "AI 导演拆镜" if sb_trigger == "director_storyboard" else "先运行流水线",
+            "trigger": sb_trigger,
+        })
     if kf_missing:
         pending_todos.append({"step": "keyframes", "severity": "pending", "text": "待生成关键帧图片（%d 镜）：%s" % (len(kf_missing), _fmt_nos(kf_missing)), "stage": "M4 分镜", "action": "去补关键帧"})
     if vid_running:

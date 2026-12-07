@@ -925,11 +925,13 @@ function updateCreateSummary() {
 async function refreshFormatRec() {
   const box = $("#fmtbox"); if (!box) return;
   const seq = ++_recSeq;
+  const srcType = ($("#pf_source_type") || {}).value || "original";
   const body = {
     platform_key: ($("#pf_platform") || {}).value || "hongguo",
-    source_type: ($("#pf_source_type") || {}).value || "original",
+    source_type: srcType,
     words_wan: Number(($("#pf_words") || {}).value || 0),
     chapters: Number(($("#pf_chapters") || {}).value || 0),
+    char_count: (srcType === "novel" && window._NOVEL && window._NOVEL.char_count) ? Number(window._NOVEL.char_count) : 0,
     genre: ($("#pf_genre") || {}).value || "",
   };
   box.innerHTML = `<span class="muted">正在获取分集建议…</span>`;
@@ -948,6 +950,7 @@ async function refreshFormatRec() {
     if (eps) eps.value = d.episodes;
     if (secs) secs.value = d.episode_seconds;
     if (asp) asp.value = d.aspect;
+    $$("#pf_tier_grid .tier-btn").forEach(b => b.classList.toggle("on", Number(b.dataset.tierEp) === Number(d.episodes)));
     updateCreateSummary();
   } catch (e) {
     if (seq === _recSeq) box.innerHTML = `<span style="color:var(--bad)">建议加载失败：${esc(e.message)}</span>`;
@@ -1018,10 +1021,10 @@ function projectCreateBody(platformOpts) {
           </select>
         </div>
         <div class="rec-box" id="fmtbox"><span class="muted">正在获取分集建议…</span></div>
-        <div style="margin:10px 0 4px;font-size:12px;color:var(--dim)">长篇分季快捷档位（点选自动填入集数与建议时长）</div>
+        <div style="margin:10px 0 4px;font-size:12px;color:var(--dim)">分集快捷档位（覆盖短篇单集到长篇 500 集，点选自动填入集数与建议时长）</div>
         <div class="tier-grid" id="pf_tier_grid">
-          ${[[20, 120, "试播迷你季"], [60, 120, "标准竖屏季"], [100, 150, "红果百集季"], [300, 180, "十万字大季"], [500, 180, "二十万字500集"]].map(([ep, sec, lbl]) =>
-            `<button type="button" class="tier-btn" data-tier-ep="${ep}" onclick="pickSeasonTier(${ep},${sec})"><b>${ep} 集</b><small>${lbl} · ${Math.round(sec / 60)}分</small></button>`).join("")}
+          ${[[1, 90, "短篇单集"], [3, 120, "迷你短剧"], [20, 120, "试播迷你季"], [60, 120, "标准竖屏季"], [100, 150, "红果百集季"], [300, 180, "十万字大季"], [500, 180, "二十万字500集"]].map(([ep, sec, lbl]) =>
+            `<button type="button" class="tier-btn" data-tier-ep="${ep}" onclick="pickSeasonTier(${ep},${sec})"><b>${ep} 集</b><small>${lbl} · ${sec < 120 ? sec + "秒" : Math.round(sec / 60) + "分"}</small></button>`).join("")}
         </div>
         <div class="grid3" style="margin-top:10px">
           <label class="fld"><small>分集数（1–600）</small><input name="episodes" id="pf_eps" type="number" min="1" max="600" value="6"></label>
@@ -1273,6 +1276,7 @@ async function viewProject(id) {
   CUR.spec = p.delivery_spec || {};
   CUR.source_meta = p.source_meta || {};
   CUR.title = p.title || "";
+  CUR.project = p;
   const stages = (run && run.stages) || [];
   const byName = {}; stages.forEach(s => byName[s.stage] = s);
   const pStages = p.progress_stages || [];
@@ -1315,11 +1319,12 @@ async function viewProject(id) {
     const on = CUR.stage === stage;
     return `<button class="btn ${on ? "" : "ghost"} sm" style="gap:6px" onclick="pickStage('${stage}')">${label}${badgeId ? `<span id="${badgeId}">${badgeHtml || ""}</span>` : (badgeHtml || "")}</button>`;
   };
+  const isUntouched = !(Number(p.scripts_total || 0) > 0);
   setMain({
     title: esc(p.title),
     top: `<div class="right">
-        <button class="btn sm" id="kitbtn" title="免费打包下载当前第 ${CUR_EP} 集剧本、SRT 字幕、已生成图片/视频/配音清单">${ico("download")} 导出第 ${CUR_EP} 集剪辑包</button>
-        <button class="btn ghost sm" id="runbtn" title="校验 19 项门禁并补齐缺失分集（保护已有真实素材，点击先确认）">${ico("play")} 运行流水线</button>
+        <button class="btn ${isUntouched ? "ghost " : ""}sm" id="kitbtn" title="免费打包下载当前第 ${CUR_EP} 集剧本、SRT 字幕、已生成图片/视频/配音清单">${ico("download")} 导出第 ${CUR_EP} 集剪辑包</button>
+        <button class="btn ${isUntouched ? "" : "ghost "}sm" id="runbtn" title="校验 19 项门禁并补齐缺失分集（保护已有真实素材，点击先确认）">${ico("play")} ${isUntouched ? "开始制作 · 运行流水线" : "运行流水线"}</button>
         <button class="btn ghost sm" id="morebtn" title="项目设置、结构体检、营销素材与一键全流程">${ico("gear")} 设置与工具</button></div>`,
     body: `
     <!-- 紧凑业务导航栏：首屏 80% 面积直接留给视频 / 分镜图 / 角色 / 剧本 -->
@@ -1405,16 +1410,7 @@ async function viewProject(id) {
       </div>
     </details>`,
   }, true);
-  $("#runbtn").onclick = () => confirmDialog(
-    "确认运行流水线？",
-    "此操作会校验全部 19 项影视交付门禁，并补齐缺失分集；已生成真实图片/视频/配音或已 AI 精写的分集将自动受保护不被覆盖。",
-    () => runPipeline(id),
-    "确认运行",
-    [
-      "<b>安全保护：</b>已有真实定妆照、关键帧、视频与配音的分集不会丢失。",
-      "<b>模型消耗：</b>仅当第 1 集尚未初始化时会调用 <code>qwen4-max</code>（约 3k–5k Token）。",
-    ]
-  );
+  $("#runbtn").onclick = () => confirmRunPipeline(id);
   $("#kitbtn").onclick = () => downloadProductionKit();
   $("#morebtn").onclick = () => openProjectTools(p, id);
   renderStageDetail(byName[CUR.stage], CUR.stage);
@@ -1444,6 +1440,59 @@ async function viewProject(id) {
   window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); viewProject(id); };
   replaceHash(hashFor("project", id, CUR.stage));
 }
+function confirmRunPipeline(id) {
+  const p = (CUR && String(CUR.id) === String(id) && CUR.project) || {};
+  const sm = p.source_meta || {};
+  const ch = Number(sm.char_count || 0);
+  const eps = Number(p.episodes || 0);
+  const notes = [
+    "<b>安全保护：</b>已有真实定妆照、关键帧、视频与配音的分集不会丢失。",
+    "<b>模型消耗：</b>仅当第 1 集尚未初始化时会调用 <code>qwen4-max</code>（约 3k–5k Token）。",
+  ];
+  if (ch > 0 && eps > 1 && Math.round(ch / eps) < 200) {
+    const recEp = Math.max(1, Math.round(ch / 1000));
+    notes.unshift(`<b>短篇分集提醒：</b>当前原著约 ${ch} 字但设为 ${eps} 集（每集仅约 ${Math.max(1, Math.round(ch / eps))} 字），建议先点「设置与工具 → 项目基础设置」改为 ${recEp} 集再运行。`);
+  }
+  confirmDialog(
+    "确认运行流水线？",
+    "此操作会校验全部 19 项影视交付门禁，并初始化第 1 集剧本、角色圣经与分镜表；已生成真实图片/视频/配音或已 AI 精写的分集将自动受保护不被覆盖。",
+    () => runPipeline(id),
+    "确认运行",
+    notes
+  );
+}
+function runProgressAction(pid, epNo, stage, trigger) {
+  if (trigger === "compose") return composeEpisodeMp4();
+  if (trigger === "scroll_composed") return jumpToComposedEpisode(epNo);
+  if (trigger === "run_pipeline") return confirmRunPipeline(pid);
+  if (trigger === "ai_rewrite") {
+    if (CUR.stage !== "M2 剧本") {
+      CUR.stage = "M2 剧本";
+      syncHash(hashFor("project", pid, "M2 剧本"));
+      viewProject(pid).then(() => aiRewriteEpisode());
+    } else {
+      aiRewriteEpisode();
+    }
+    return;
+  }
+  if (trigger === "director_storyboard") {
+    if (CUR.stage !== "M4 分镜") {
+      CUR.stage = "M4 分镜";
+      syncHash(hashFor("project", pid, "M4 分镜"));
+      viewProject(pid).then(() => runDirectorStoryboard());
+    } else {
+      runDirectorStoryboard();
+    }
+    return;
+  }
+  const target = stage || "M5 摄影";
+  if (CUR.stage === target) {
+    const sd = $("#stagedetail");
+    if (sd) sd.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  pickStage(target);
+}
 async function loadEpisodeProgress(pid, epNo) {
   const box = $("#ep_progress_panel");
   if (!box) return;
@@ -1458,9 +1507,7 @@ async function loadEpisodeProgress(pid, epNo) {
       pending: `<span class="muted">待完成</span>`,
     }[st] || "");
     const na = d.next_action || {};
-    const onNext = na.trigger === "compose"
-      ? `composeEpisodeMp4()`
-      : (na.trigger === "scroll_composed" ? `jumpToComposedEpisode(${epNo})` : `pickStage('${esc(na.stage || "M5 摄影")}')`);
+    const onNext = `runProgressAction(${pid},${epNo},'${esc(na.stage || "M5 摄影")}','${esc(na.trigger || "")}')`;
     const todos = d.pending_todos || [];
     const todoHtml = d.is_complete
       ? `<div class="ep-todo-bar ok">
@@ -1473,7 +1520,7 @@ async function loadEpisodeProgress(pid, epNo) {
           <div style="font-weight:600;color:var(--ink);font-size:12px">待完成事项（${todos.length} 项）</div>
           ${todos.map(t => `<div class="ep-todo-item">
             <span>• ${esc(t.text)}</span>
-            <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="${t.trigger === "compose" ? "composeEpisodeMp4()" : `pickStage('${esc(t.stage || "M5 摄影")}')`}">${esc(t.action || "去处理")}</button>
+            <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="runProgressAction(${pid},${epNo},'${esc(t.stage || "M5 摄影")}','${esc(t.trigger || "")}')">${esc(t.action || "去处理")}</button>
           </div>`).join("")}
         </div>`;
     box.innerHTML = `
@@ -2066,7 +2113,13 @@ async function renderMediaGallery() {
             </td>
           </tr>`;
         }).join("")}</tbody></table></div></div>`
-    : `<div class="muted" style="margin-bottom:16px">本集尚无分镜表（0 镜）。先点「分镜图」或「运行流水线」生成分镜。</div>`;
+    : `<div class="card" style="margin-bottom:16px;padding:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div class="muted">本集尚无分镜表（0 镜）。先启动制作生成剧本与分镜，或前往「分镜图」使用 AI 导演拆镜。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn sm" onclick="confirmRunPipeline(${CUR.id})">${ico("play")} 运行流水线</button>
+          <button class="btn ghost sm" onclick="pickStage('M4 分镜')">前往分镜图</button>
+        </div>
+      </div>`;
 
   const pgSection = pgMedia.length
     ? `<details class="params" style="margin-top:14px">
@@ -2928,7 +2981,13 @@ async function renderCast() {
         </div>
       </div>`
     : "";
-  if (!chars.length) { box.innerHTML = constitutionCard + locCard + `<div class="muted">尚无角色，先运行剧本生成抽取角色。</div>`; return; }
+  if (!chars.length) {
+    box.innerHTML = constitutionCard + locCard + `<div class="card" style="padding:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div class="muted">尚无角色圣经，运行流水线后将自动从原著抽取角色与音色。</div>
+      <button class="btn sm" onclick="confirmRunPipeline(${CUR.id})">${ico("play")} 立即运行流水线抽取角色</button>
+    </div>`;
+    return;
+  }
   const pendingChars = chars.filter(c => !isMediaUrl(c.portrait_url));
   const lockedCount = chars.length - pendingChars.length;
   box.innerHTML = `
@@ -3141,7 +3200,32 @@ async function saveCharBible(charId) {
 async function renderScript() {
   const box = $("#scriptview"); if (!box) return;
   const d = await api("/api/dramas/" + CUR.id + "/script?episode=" + CUR_EP);
-  if (!d.scenes || !d.scenes.length) { box.innerHTML = `<div class="muted">尚无剧本，先运行流水线。</div>`; return; }
+  if (!d.scenes || !d.scenes.length) {
+    const proj = (CUR && CUR.project) || {};
+    const sm = proj.source_meta || {};
+    const chars = Number(sm.char_count || 0);
+    const eps = Number(proj.episodes || 1);
+    const tooManyEps = chars > 0 && eps > 1 && Math.round(chars / eps) < 200;
+    const recEp = tooManyEps ? Math.max(1, Math.round(chars / 1000)) : eps;
+    box.innerHTML = `<div class="card" style="padding:18px 20px">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap">
+        <div style="max-width:640px">
+          <b style="font-size:var(--fs-h3)">第 ${CUR_EP} 集尚未生成剧本</b>
+          <div class="muted" style="font-size:var(--fs-sm);margin-top:6px;line-height:1.65">立项仅保存了原著与规格配置，不会自动扣费；点击下方按钮即可用当前大模型生成第 ${CUR_EP} 集剧本、提取角色圣经并生成初始分镜表。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn" onclick="confirmRunPipeline(${CUR.id})">${ico("play")} 立即开始制作（运行流水线）</button>
+          ${CUR_EP > 1 || (proj.scripts_total || 0) > 0 ? `<button class="btn ghost" id="btn_rewrite_ep" onclick="aiRewriteEpisode()">${ico("sparkle")} AI 精写第 ${CUR_EP} 集</button>` : ""}
+          <button class="btn ghost" onclick="if(CUR&&CUR.project)editProject(CUR.project)">${ico("gear")} 修改分集数 / 设置</button>
+        </div>
+      </div>
+      ${tooManyEps ? `<div style="margin-top:12px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--warn-soft);border:1px solid var(--warn-line);color:var(--warn);font-size:var(--fs-sm);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <span>⚠ 检测到原著仅约 <b>${chars}</b> 字，当前却设置了 <b>${eps} 集</b>（每集仅约 ${Math.max(1, Math.round(chars / eps))} 字）。建议先改为 <b>${recEp} 集</b> 短片再开始制作。</span>
+        <button class="btn ghost sm" onclick="if(CUR&&CUR.project)editProject(CUR.project)">去改分集数</button>
+      </div>` : ""}
+    </div>`;
+    return;
+  }
   const st = d.structure || {}, viol = st.violations || [];
   const formLabel = d.form === "short_drama" ? "竖屏短剧" : (d.form === "half_hour" ? "标准剧集" : (d.form || "—"));
   box.innerHTML = `
@@ -3539,22 +3623,26 @@ function openProjectTools(p, id) {
 }
 function editProject(p) {
   const curMin = Number(p.minutes || 2);
-  const minOpts = Array.from(new Set([1, 2, 3, 5, 10, 22, 30, 45, curMin])).sort((a, b) => a - b);
+  const curEps = Number(p.episodes || 1);
+  const minOpts = Array.from(new Set([1, 2, 3, 4, 5, 10, 22, 30, 45, curMin])).sort((a, b) => a - b);
   const modal = document.createElement("div"); modal.className = "modal"; modal.id = "pmmodal";
   modal.innerHTML = `<div class="box" style="max-width:580px">
     <div class="mhead"><h2>项目基础设置</h2><button class="btn ghost sm" id="pm_close">关闭</button></div>
-    <div class="mbody"><div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">这里仅保存项目基础信息，<b>不会自动重跑</b>或消耗模型额度；如需让修改生效到剧本，保存后可按需点「AI 精写」。</div>
+    <div class="mbody"><div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">这里仅保存项目基础信息，<b>不会自动重跑</b>或消耗模型额度；如需让修改生效到剧本，保存后可按需点「运行流水线」或「AI 精写」。</div>
     <div class="stack">
       <label class="muted" style="font-size:var(--fs-meta)">片名</label><input id="e_title" value="${esc(p.title)}">
       <label class="muted" style="font-size:var(--fs-meta)">一句话梗概（Logline，建议 ≤120 字，决定剧本主线与门禁校验）</label><input id="e_logline" value="${esc(p.logline)}">
       <div class="row2">
-        <div><label class="muted" style="font-size:var(--fs-meta)">目标发布平台（如 红果短剧 / 抖音 / 优酷）</label><input id="e_platform" value="${esc(p.platform || "")}"></div>
+        <div><label class="muted" style="font-size:var(--fs-meta)">目标发布平台（如 红果漫剧 / 抖音 / YouTube）</label><input id="e_platform" value="${esc(p.platform || "")}"></div>
         <div><label class="muted" style="font-size:var(--fs-meta)">题材类型（影响爆款结构体检配方）</label><input id="e_genre" value="${esc(p.genre || "")}"></div></div>
       <div class="row2">
         <div><label class="muted" style="font-size:var(--fs-meta)">内容分级（决定合规审核口径）</label><select id="e_rating">
           ${["全龄","12+","16+"].map(r => `<option ${r === p.rating ? "selected" : ""}>${r}</option>`).join("")}</select></div>
+        <div><label class="muted" style="font-size:var(--fs-meta)">总分集数（1–600 · 短篇建议 1–3 集）</label><input id="e_episodes" type="number" min="1" max="600" value="${curEps}" data-orig="${curEps}"></div></div>
+      <div class="row2">
         <div><label class="muted" style="font-size:var(--fs-meta)">单集目标时长（微短剧常用 1–3 分钟）</label><select id="e_minutes" data-orig="${curMin}">
-          ${minOpts.map(m => `<option value="${m}" ${m === curMin ? "selected" : ""}>${m} 分钟/集</option>`).join("")}</select></div></div>
+          ${minOpts.map(m => `<option value="${m}" ${m === curMin ? "selected" : ""}>${m} 分钟/集</option>`).join("")}</select></div>
+        <div></div></div>
       <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:6px">
         <button class="btn ghost" id="pm_cancel">取消</button>
         <button class="btn" onclick="saveProject(${p.id})">保存设置</button></div>
@@ -3567,12 +3655,16 @@ function editProject(p) {
 }
 async function saveProject(id) {
   const minEl = $("#e_minutes");
+  const epsEl = $("#e_episodes");
   const newMin = parseInt(minEl.value, 10);
   const origMin = parseInt(minEl.dataset.orig || "0", 10);
+  const newEps = epsEl ? parseInt(epsEl.value, 10) : 0;
+  const origEps = epsEl ? parseInt(epsEl.dataset.orig || "0", 10) : 0;
   const body = { title: $("#e_title").value, logline: $("#e_logline").value,
     platform: $("#e_platform").value, genre: $("#e_genre").value,
     rating: $("#e_rating").value };
   if (newMin && newMin !== origMin) body.minutes = newMin;
+  if (newEps && newEps !== origEps) body.episodes = newEps;
   try { await api("/api/dramas/" + id, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     closeModal(); toast("项目设置已保存"); viewProject(id);
   } catch (e) { toast("" + e.message); }
