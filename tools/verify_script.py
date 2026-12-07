@@ -97,6 +97,11 @@ ol_c = _parse_llm_outline(_combo)
 check("解析角色圣经并自动补齐15拍", ol_c is not None and outline.validate_outline(ol_c) == []
       and ol_c["extracted_characters"][0]["name"] == "哈利·波特"
       and ol_c["scenes"][0]["dialogue_sample"] == "你是谁？")
+_arr = _j.dumps([{"number": i + 1, "event": "场%d" % (i + 1), "goal": "g", "conflict": "c",
+                  "result": "r", "beats": ["Opening Image"], "characters": ["哈利·波特", "海格"]} for i in range(12)])
+ol_a = _parse_llm_outline(_arr)
+check("兼容顶层数组 JSON 并兜底提取角色", ol_a is not None and outline.validate_outline(ol_a) == []
+      and {c["name"] for c in ol_a["extracted_characters"]} == {"哈利·波特", "海格"})
 
 # ---------------- 汇总 ----------------
 total = _total[0]

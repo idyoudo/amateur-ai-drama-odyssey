@@ -63,25 +63,41 @@ def _normalize_beats(scenes):
 
 
 def _parse_llm_outline(text, episode=1):
-    """尝试解析 LLM 返回的 JSON outline 与角色圣经；失败返回 None（回退 Mock）。"""
+    """尝试解析 LLM 返回的 JSON outline 与角色圣经；兼容对象 {"scenes":...} 与顶层数组 [...]；失败返回 None。"""
     import json as _json
     import re as _re
     if not text:
         return None
-    if isinstance(text, dict):
+    if isinstance(text, (dict, list)):
         data = text
     else:
-        m = _re.search(r"\{.*\}", text, _re.S)
-        if not m:
-            return None
+        s_txt = str(text).strip()
+        # 优先剥离 code fence 直接 json.loads（兼容顶层 {...} 和顶层 [...]）
+        fence = _re.search(r"```(?:json)?\s*([\s\S]*?)```", s_txt)
+        cand = fence.group(1).strip() if fence else s_txt
+        data = None
         try:
-            data = _json.loads(m.group(0))
+            data = _json.loads(cand)
         except Exception:
+            for pat in (r"\{[\s\S]*\}", r"\[[\s\S]*\]"):
+                m = _re.search(pat, cand)
+                if m:
+                    try:
+                        data = _json.loads(m.group(0))
+                        break
+                    except Exception:
+                        continue
+        if data is None:
             return None
-    scenes_raw = (data or {}).get("scenes")
+    if isinstance(data, list):
+        scenes_raw = data
+        data = {"scenes": scenes_raw}
+    else:
+        scenes_raw = (data or {}).get("scenes")
     if not isinstance(scenes_raw, list) or not scenes_raw:
         return None
     scenes = []
+    seen_char_names = []
     for i, sc in enumerate(scenes_raw[:25], 1):
         if not isinstance(sc, dict):
             continue
@@ -94,7 +110,11 @@ def _parse_llm_outline(text, episode=1):
         if sc.get("hook"):
             item["hook"] = str(sc["hook"]).strip()
         if isinstance(sc.get("characters"), list) and sc["characters"]:
-            item["characters"] = [str(c).strip() for c in sc["characters"] if str(c).strip()][:3]
+            sc_chars = [str(c).strip() for c in sc["characters"] if str(c).strip()][:3]
+            item["characters"] = sc_chars
+            for cn in sc_chars:
+                if cn not in seen_char_names and cn not in ("主角", "配角"):
+                    seen_char_names.append(cn)
         scenes.append(item)
     if not scenes:
         return None
@@ -110,6 +130,9 @@ def _parse_llm_outline(text, episode=1):
     chars_raw = (data or {}).get("characters")
     if isinstance(chars_raw, list) and chars_raw:
         ol["extracted_characters"] = [c for c in chars_raw if isinstance(c, dict) and c.get("name")][:6]
+    elif seen_char_names:
+        # 兜底：若模型直接返回了顶层 scenes 数组而未附带 characters 节点，自动从出场角色真名合成角色档案
+        ol["extracted_characters"] = [{"name": cn} for cn in seen_char_names[:4]]
     return ol
 
 

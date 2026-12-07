@@ -1387,8 +1387,9 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 refs.append(portraits[cn])
         cont = dict(sh.continuity or {})
         if real_mode:
+            dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
             try:
-                sub = vid_ad.submit({"prompt": prompt, "reference_images": refs})
+                sub = vid_ad.submit({"prompt": prompt, "reference_images": refs, "duration": dur})
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
             cont["video_task_id"] = sub.get("task_id")

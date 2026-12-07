@@ -90,7 +90,7 @@ def parse_novel(text, filename=""):
     preamble = text[:first_chapter.start()] if first_chapter else text[:1200]
     syn_m = SYNOPSIS_RE.search(preamble)
     if syn_m:
-        logline = " ".join(syn_m.group(1).split())[:180]
+        logline = " ".join(syn_m.group(1).split())[:120]
     body = text[first_chapter.end():] if first_chapter else text
     if not logline:
         for para in re.split(r"\n\s*\n", body):
