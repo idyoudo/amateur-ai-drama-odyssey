@@ -2613,43 +2613,52 @@ async function saveCharBible(charId) {
   } catch (e) { toast("保存失败：" + e.message); }
 }
 
-/* 剧本编辑器（M2：场次编辑 + 结构健康度） */
+/* 剧本编辑器（M2：紧凑顶部摘要条 + 首屏直出场次编辑 + 可折叠结构与记忆） */
 async function renderScript() {
   const box = $("#scriptview"); if (!box) return;
   const d = await api("/api/dramas/" + CUR.id + "/script?episode=" + CUR_EP);
   if (!d.scenes || !d.scenes.length) { box.innerHTML = `<div class="muted">尚无剧本，先运行流水线。</div>`; return; }
   const st = d.structure || {}, viol = st.violations || [];
-  const beatWindow = (v) => (v >= 0.22 && v <= 0.25) || (v >= 0.48 && v <= 0.52) || (v >= 0.78 && v <= 0.82);
+  const formLabel = d.form === "short_drama" ? "竖屏短剧" : (d.form === "half_hour" ? "标准剧集" : (d.form || "—"));
   box.innerHTML = `
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">${d.scenes.length}</div><div class="l">第 ${CUR_EP} 集场次</div></div>
-      <div class="stat"><div class="k">${esc(d.form)}</div><div class="l">剧集形态</div></div>
-      <div class="stat"><div class="k">15/15</div><div class="l">Save the Cat 拍</div></div>
-      <div class="stat"><div class="k">${viol.length ? "⚠ " + viol.length : "✓ 0"}</div><div class="l">结构问题</div></div>
+    <div class="meta-strip">
+      <div class="meta-strip-items">
+        <span>第 ${CUR_EP} 集 <b>${d.scenes.length} 场</b></span>
+        <span>形态 <b>${esc(formLabel)}</b></span>
+        <span>节拍 <b>15/15</b></span>
+        <span>结构 <b style="color:${viol.length ? "var(--bad)" : "var(--ok)"}">${viol.length ? "⚠ " + viol.length + " 项问题" : "✓ 0 问题"}</b></span>
+      </div>
+      <div class="meta-strip-actions">
+        <button class="btn ghost sm" onclick="showScreenplay()">剧本原文</button>
+        <button class="btn sm" id="btn_rewrite_ep" onclick="aiRewriteEpisode()">${ico("sparkle")} AI 精写第 ${CUR_EP} 集剧本</button>
+      </div>
     </div>
-    <div class="card" style="margin-bottom:16px"><b style="font-size:var(--fs-table)">结构健康度</b>
-      <div class="kv" style="grid-template-columns:150px 1fr;font-size:var(--fs-sm);margin-top:8px">
-        <div class="k">Plot Point I</div><div>${esc(st.ppi)}（应 0.22–0.25）</div>
-        <div class="k">Midpoint</div><div>${esc(st.midpoint)}（应 0.48–0.52）</div>
-        <div class="k">Plot Point II</div><div>${esc(st.ppii)}（应 0.78–0.82）</div>
+    <details class="meta-fold" ${viol.length ? "open" : ""}>
+      <summary>
+        <b>结构健康度</b>
+        <span>Plot Point I: ${esc(st.ppi != null ? st.ppi : "—")}</span>
+        <span>· Midpoint: ${esc(st.midpoint != null ? st.midpoint : "—")}</span>
+        <span>· Plot Point II: ${esc(st.ppii != null ? st.ppii : "—")}</span>
+        <span>· Truby ${(st.truby || []).length} 节点</span>
+        <span style="margin-left:auto;font-size:var(--fs-meta)">展开参考阈值 ▾</span>
+      </summary>
+      <div class="kv" style="grid-template-columns:130px 1fr;font-size:var(--fs-sm)">
+        <div class="k">Plot Point I</div><div>${esc(st.ppi)}（参考 0.22–0.25）</div>
+        <div class="k">Midpoint</div><div>${esc(st.midpoint)}（参考 0.48–0.52）</div>
+        <div class="k">Plot Point II</div><div>${esc(st.ppii)}（参考 0.78–0.82）</div>
         <div class="k">Truby 四节点</div><div>${(st.truby || []).map(esc).join(" · ")}</div>
       </div>
       ${viol.length ? `<div style="color:var(--bad);margin-top:8px;font-size:var(--fs-sm)">${viol.map(esc).join("；")}</div>` : ""}
-    </div>
-    <div style="display:flex;gap:8px;margin:14px 0 10px;align-items:center;flex-wrap:wrap">
-      <span class="pill gold">分镜表</span>
-      <span class="pill" style="cursor:pointer" onclick="showScreenplay()">剧本原文</span>
-      <button class="btn sm" id="btn_rewrite_ep" style="margin-left:auto" onclick="aiRewriteEpisode()">${ico("sparkle")} AI 精写第 ${CUR_EP} 集剧本</button>
-    </div>
-    <div class="muted" style="margin-bottom:8px">场次（点击编辑目标/冲突/结果，M2.5 rewrite）</div>
-    <div id="screenplay" class="hide"></div>
-    <div id="memview"></div>
+    </details>
+    <div id="screenplay" class="hide" style="margin-bottom:12px"></div>
+    <div class="muted" style="font-size:var(--fs-meta);margin-bottom:8px">场次清单 · 点击任意场次编辑目标 / 冲突 / 结果（M2.5）</div>
     <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">
-      ${d.scenes.map(sc => `<div class="card" style="cursor:pointer" onclick="editScene(${sc.number})">
-        <div style="display:flex;justify-content:space-between"><b style="font-size:var(--fs-table)">场 ${sc.number}</b>
+      ${d.scenes.map(sc => `<div class="card" style="cursor:pointer;padding:14px 16px" onclick="editScene(${sc.number})">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b style="font-size:var(--fs-table)">场 ${sc.number}</b>
           <span class="pill" style="font-size:var(--fs-micro)">${esc((sc.beats || [])[0] || "")}</span></div>
-        <div class="muted" style="font-size:var(--fs-meta);margin-top:6px;line-height:1.7">目标：${esc(sc.goal)}<br>冲突：${esc(sc.conflict)}<br>结果：${esc(sc.result)}</div></div>`).join("")}
-    </div>`;
+        <div class="muted" style="font-size:var(--fs-meta);margin-top:6px;line-height:1.65">目标：${esc(sc.goal)}<br>冲突：${esc(sc.conflict)}<br>结果：${esc(sc.result)}</div></div>`).join("")}
+    </div>
+    <div id="memview" style="margin-top:14px"></div>`;
   renderMemory();
 }
 async function showScreenplay() {
@@ -2686,11 +2695,17 @@ async function renderMemory() {
   const box = $("#memview"); if (!box) return;
   let d; try { d = await api("/api/dramas/" + CUR.id + "/memory"); } catch (e) { return; }
   if (!d.context) return;
-  box.innerHTML = `<h2 style="font-size:var(--fs-table);margin-top:18px">长篇连贯性记忆 <span class="hint">C1 四层 · 跨集不跑偏</span></h2>
-    <pre style="white-space:pre-wrap;font-size:var(--fs-sm);color:var(--fg);background:#0a0e15;border:1px solid var(--line);border-radius:10px;padding:14px">${esc(d.context)}</pre>
-    <div style="margin:8px 0"><span class="pill ${d.violations.length ? "bad" : "ok"}">记忆层 ${d.violations.length ? d.violations.length + " 项超限" : "合规"}</span>
-      <span class="pill ${d.audit.length ? "bad" : "ok"}" style="margin-left:6px">因果链审计 ${d.audit.length ? d.audit.length + " 处问题" : "通过"}</span></div>
-    <div class="muted" style="font-size:var(--fs-meta)">因果链变更记录（触发→过程→结果）示例：${d.change_records.slice(0,2).map(r => `场${r.scene_no}: ${esc(r.trigger)}→${esc(r.process)}→${esc(r.result)}`).join("；") || "—"}</div>`;
+  const hasIssue = (d.violations && d.violations.length) || (d.audit && d.audit.length);
+  box.innerHTML = `<details class="meta-fold" ${hasIssue ? "open" : ""}>
+    <summary>
+      <b>长篇连贯性记忆</b>
+      <span class="pill ${d.violations.length ? "bad" : "ok"}" style="font-size:var(--fs-micro)">记忆层 ${d.violations.length ? d.violations.length + " 项超限" : "合规"}</span>
+      <span class="pill ${d.audit.length ? "bad" : "ok"}" style="font-size:var(--fs-micro)">因果链审计 ${d.audit.length ? d.audit.length + " 处问题" : "通过"}</span>
+      <span style="margin-left:auto;font-size:var(--fs-meta)">C1 四层 · 展开查看 ▾</span>
+    </summary>
+    <pre style="white-space:pre-wrap;font-size:var(--fs-sm);color:var(--ink-2);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--radius-md);padding:12px;margin:0 0 8px">${esc(d.context)}</pre>
+    <div class="muted" style="font-size:var(--fs-meta)">因果链变更记录（触发→过程→结果）：${d.change_records.slice(0,2).map(r => `场${r.scene_no}: ${esc(r.trigger)}→${esc(r.process)}→${esc(r.result)}`).join("；") || "—"}</div>
+  </details>`;
 }
 async function editScene(no) {
   const d = await api("/api/dramas/" + CUR.id + "/script?episode=" + CUR_EP);
