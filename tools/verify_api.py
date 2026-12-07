@@ -613,13 +613,22 @@ e1 = client.get("/api/dramas/%d/script?episode=1" % pid, headers=H).json()
 e2 = client.get("/api/dramas/%d/script?episode=2" % pid, headers=H).json()
 check("每集剧本不同", e1["scenes"][0]["event"] != e2["scenes"][0]["event"])
 
-# 成本看板
+# 成本看板 + 真实 Token 用量汇总 + 项目多维进度条
 r = client.get("/api/dramas/%d/cost-dashboard" % pid, headers=H)
 d = r.json()
 check("成本看板 200", r.status_code == 200)
 check("看板含北极星", "minutes_per_yuan" in d["north_star"])
 check("看板含过程指标", len(d["process"]) >= 4)
 check("看板含影视指标", len(d["film_process"]) >= 4)
+check("看板含真实用量字段", isinstance(d.get("real_usage"), dict) and "total_tokens" in d["real_usage"])
+ru = client.get("/api/usage/summary", headers=H)
+check("全局 Token 用量汇总 200", ru.status_code == 200 and "cache_hit_rate" in ru.json() and "by_model" in ru.json())
+rp = client.get("/api/dramas?limit=10&offset=0&sort=progress", headers=H)
+_p0 = rp.json()["items"][0]
+check("项目列表含进度条与时间戳与用量", rp.status_code == 200
+      and isinstance(_p0.get("progress_pct"), int)
+      and len(_p0.get("progress_stages") or []) == 5
+      and "created_at" in _p0 and "usage" in _p0 and bool(_p0.get("next_step")))
 
 # 供应商三段式
 r = client.get("/api/dramas/%d/provider-tasks" % pid, headers=H)

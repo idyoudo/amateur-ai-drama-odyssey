@@ -344,8 +344,11 @@ window.addEventListener("hashchange", () => {
 
 /* ---------- 概览 ---------- */
 async function viewOverview() {
-  const [cfg, d] = await Promise.all([api("/api/models/config"),
-    api("/api/dramas?limit=6&offset=0&sort=id")]);
+  const [cfg, d, us] = await Promise.all([
+    api("/api/models/config"),
+    api("/api/dramas?limit=6&offset=0&sort=id"),
+    api("/api/usage/summary").catch(() => ({})),
+  ]);
   const projs = d.items || [];
   const projTotal = d.total || 0;
   const configured = cfg.available.length;
@@ -353,9 +356,10 @@ async function viewOverview() {
     title: "概览",
     body: `
     <div class="stats">
-      <div class="stat"><div class="k">19</div><div class="l">流程模块</div></div>
-      <div class="stat"><div class="k">${configured}</div><div class="l">已配置模型</div></div>
-      <div class="stat"><div class="k">${projTotal}</div><div class="l">项目</div></div>
+      <div class="stat"><div class="k">${projTotal}</div><div class="l">项目总数 · ${configured} 类模型生效</div></div>
+      <div class="stat"><div class="k">${fmtTokens(us.total_tokens || 0)}</div><div class="l">全站百炼总 Token（入 ${fmtTokens(us.prompt_tokens || 0)} / 出 ${fmtTokens(us.completion_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${us.cache_hit_rate || 0}%</div><div class="l">缓存命中率（省 ${fmtTokens(us.cached_tokens || 0)} Token）</div></div>
+      <div class="stat"><div class="k">${us.image_count || 0} 张 / ${us.video_seconds || 0}s</div><div class="l">真实生图 / 视频 · ${us.calls || 0} 次实调</div></div>
     </div>
     <h2>制作流程</h2>
     <div class="card">
@@ -545,17 +549,61 @@ function viewGuide() {
   }, true);
 }
 /* 项目卡：与全站一致的浅色内容卡（无深色封面） */
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso.endsWith("Z") ? iso : iso + "Z");
+  if (isNaN(d.getTime())) return String(iso).slice(0, 16).replace("T", " ");
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function fmtTokens(n) {
+  n = Number(n || 0);
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+  return String(n);
+}
 function projectCard(p) {
+  const pct = Number(p.progress_pct || 0);
   const badge = p.deliverable ? `<span class="pill ok"><i class="dot ok"></i>可交付</span>`
     : (p.stages_passed ? `<span class="pill gold">${p.stages_passed}/19 阶段</span>` : `<span class="pill">未制作</span>`);
   const dur = fmtDur(p.episode_seconds || (p.minutes || 30) * 60);
   const aspect = p.aspect ? ` · ${esc(p.aspect)}` : "";
-  const src = (p.source_meta && p.source_meta.type === "novel") ? " · 小说改编" : "";
+  const src = (p.source_meta && p.source_meta.type === "novel") ? " · 小说改编" : " · 原创";
+  const u = p.usage || {};
+  const tokStr = u.total_tokens ? `Token ${fmtTokens(u.total_tokens)}` : "Token 0";
+  const mediaStr = [
+    u.image_count ? `图 ${u.image_count}` : "",
+    u.video_seconds ? `视频 ${u.video_seconds}s` : "",
+    u.audio_chars ? `配音 ${u.audio_chars}字` : "",
+  ].filter(Boolean).join(" · ");
   return `<div class="card click project-card" onclick="go('project:${p.id}')">
     <div class="pbody">
       <div class="pc-head"><h3 class="pc-title">${esc(p.title)}</h3>${badge}</div>
-      <div class="pc-meta">${p.episodes || 6} 集 × ${dur}${aspect}${src}${p.shots ? " · " + p.shots + " 镜" : ""}</div>
+      <div class="pc-meta">${esc(p.platform || "未定平台")} · ${p.episodes || 6} 集 × ${dur}${aspect}${src}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
+        ${p.genre ? `<span class="pill" style="font-size:var(--fs-micro)">${esc(p.genre)}</span>` : ""}
+        ${p.rating ? `<span class="pill" style="font-size:var(--fs-micro)">${esc(p.rating)}</span>` : ""}
+        ${p.hit_formula ? `<span class="pill gold" style="font-size:var(--fs-micro)">配方：${esc(p.hit_formula)}</span>` : ""}
+      </div>
       <div class="pc-logline">${esc(p.logline || "")}</div>
+      <div style="margin-top:10px">
+        <div style="display:flex;justify-content:space-between;font-size:var(--fs-micro);margin-bottom:4px">
+          <span class="muted">综合制作进度 · ${esc(p.next_step || "")}</span>
+          <b>${pct}%</b>
+        </div>
+        <div class="progress"><i style="width:${Math.min(100, pct)}%"></i></div>
+      </div>
+      <div class="pc-meta" style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;font-size:var(--fs-micro)">
+        <span>角色定妆 ${p.characters_locked || 0}/${p.characters_total || 0}</span>
+        <span>关键帧 ${p.shots_generated || 0}/${p.shots_total || p.shots || 0}</span>
+        <span>视频 ${p.shots_video_done || 0} 镜</span>
+        <span>配音 ${p.shots_voice_done || 0} 镜</span>
+        <span>${tokStr}${mediaStr ? " · " + mediaStr : ""}</span>
+      </div>
+      <div class="muted" style="margin-top:6px;font-size:11px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <span>创建：${fmtTime(p.created_at)}</span>
+        <span>更新：${fmtTime(p.updated_at || p.last_run_at)}</span>
+      </div>
     </div></div>`;
 }
 
@@ -854,6 +902,7 @@ function renderProjects() {
       <input id="psearch" placeholder="搜索片名 / logline / 题材" style="max-width:260px" value="${esc(PROJS.q)}" oninput="scheduleProjectSearch()">
       <select id="psort" style="max-width:170px" onchange="changeProjectSort()">
         <option value="id" ${PROJS.sort === "id" ? "selected" : ""}>按创建时间</option>
+        <option value="progress" ${PROJS.sort === "progress" ? "selected" : ""}>按制作进度</option>
         <option value="title" ${PROJS.sort === "title" ? "selected" : ""}>按片名</option>
         <option value="deliverable" ${PROJS.sort === "deliverable" ? "selected" : ""}>可交付优先</option></select>
       <span class="muted" style="font-size:var(--fs-sm)">共 ${PROJS.total} 个</span>
@@ -972,11 +1021,16 @@ async function viewProject(id) {
 
   const passed = run ? run.summary.passed : 0, total = 19;
   const dur = fmtDur(p.episode_seconds || (p.minutes || 30) * 60);
+  const totalDur = fmtDur(p.total_duration_sec || (p.episodes || 6) * (p.episode_seconds || (p.minutes || 30) * 60));
   const aspect = (p.delivery_spec || {}).master || "";
   const sm = p.source_meta || {};
+  const pct = Number(p.progress_pct || 0);
+  const pStages = p.progress_stages || [];
+  const u = p.usage || {};
   const srcRow = sm.type === "novel" ? `<div class="k">改编来源</div><div>《${esc(sm.title || p.title)}》${
     sm.author ? " · " + esc(sm.author) : ""}${sm.words_wan ? " · 原作 " + esc(sm.words_wan) + " 万字" : ""}${
-    sm.chapters ? " / " + esc(sm.chapters) + " 章" : ""}${sm.filename ? " · " + esc(sm.filename) : ""}</div>` : "";
+    sm.chapters ? " / " + esc(sm.chapters) + " 章" : ""}${sm.filename ? " · " + esc(sm.filename) : ""}</div>`
+    : `<div class="k">创作来源</div><div>原创剧本</div>`;
   setMain({
     title: esc(p.title),
     top: `<div class="right">
@@ -988,16 +1042,40 @@ async function viewProject(id) {
         <button class="btn ghost" id="runbtn">${ico("play")} 运行流水线</button>
         <button class="btn" id="prodbtn">${ico("sparkle")} 一键全流程</button></div>`,
     body: `
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+        <div><b style="font-size:var(--fs-table)">项目综合制作进度</b>
+          <span class="pill ${pct >= 80 ? "ok" : "gold"}" style="margin-left:8px">${pct}%</span>
+          <span class="muted" style="font-size:var(--fs-sm);margin-left:10px">${esc(p.next_step || "")}</span></div>
+        <span class="muted" style="font-size:var(--fs-micro)">创建 ${fmtTime(p.created_at)} · 更新 ${fmtTime(p.updated_at)}${p.last_run_at ? " · 最近运行 " + fmtTime(p.last_run_at) : ""}</span>
+      </div>
+      <div class="progress" style="height:8px;margin-bottom:12px"><i style="width:${Math.min(100, pct)}%"></i></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+        ${pStages.map(st => `<div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px">
+          <div style="display:flex;justify-content:space-between;font-size:var(--fs-micro);margin-bottom:4px">
+            <b>${esc(st.label)}</b><span>${st.pct}%</span></div>
+          <div class="progress" style="margin-bottom:4px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
+          <div class="muted" style="font-size:11px">${esc(st.detail)}</div>
+        </div>`).join("")}
+      </div>
+    </div>
     <div id="epbar" style="margin-bottom:12px"></div>
-    <div class="stats" id="projstats" style="margin-bottom:16px"></div>
+    <div class="stats" id="projstats" style="margin-bottom:14px"></div>
+    <div class="stats" style="margin-bottom:16px">
+      <div class="stat"><div class="k">${fmtTokens(u.total_tokens || 0)}</div><div class="l">百炼实测总 Token（入 ${fmtTokens(u.prompt_tokens || 0)} / 出 ${fmtTokens(u.completion_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${u.cache_hit_rate || 0}%</div><div class="l">提示词缓存命中（省 ${fmtTokens(u.cached_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${u.image_count || 0} 张 / ${u.video_seconds || 0}s</div><div class="l">真实生图张数 / 视频秒数</div></div>
+      <div class="stat"><div class="k">${u.calls || 0} 次</div><div class="l">实调次数 · 配音 ${u.audio_chars || 0} 字 · 耗时 ${((u.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
+    </div>
     <div class="card">
       <div class="kv">
         <div class="k">Logline</div><div>${esc(p.logline)}</div>
-        <div class="k">目标平台</div><div>${esc(p.platform || "—")}</div>
-        <div class="k">分集规格</div><div>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</div>
+        <div class="k">目标平台与分级</div><div>${esc(p.platform || "—")} · ${esc(p.genre || "—")} · ${esc(p.rating || "—")}${p.hit_formula ? " · 推荐配方：" + esc(p.hit_formula) : ""}</div>
+        <div class="k">分集与总时长</div><div>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}（预计全剧 ${totalDur} · 剧本 ${p.scripts_total || 0} 集 / ${p.scenes_total || 0} 场 · 角色 ${p.characters_locked || 0}/${p.characters_total || 0} 已定妆）</div>
         ${srcRow}
         <div class="k">交付规格</div><div>${(p.delivery_spec && p.delivery_spec.master) ? `主母版 ${p.delivery_spec.master} · 平台版 ${p.delivery_spec.platform} · 衍生 ${p.delivery_spec.derived}` : "—"}</div>
-        <div class="k">流水线</div><div>${run ? `<span class="pill ${run.summary.deliverable ? "ok" : "bad"}">${passed}/${total} 阶段通过 ${run.summary.deliverable ? "· 可交付" : ""}</span>` : `<span class="pill">尚未运行</span>`}</div>
+        <div class="k">时间轴</div><div>创建于 ${fmtTime(p.created_at)} · 更新于 ${fmtTime(p.updated_at)} · 最近运行 ${fmtTime(p.last_run_at)}</div>
+        <div class="k">流水线门禁</div><div>${run ? `<span class="pill ${run.summary.deliverable ? "ok" : "bad"}">${passed}/${total} 阶段通过 ${run.summary.deliverable ? "· 可交付" : ""}</span>` : `<span class="pill">尚未运行</span>`}</div>
       </div>
     </div>
     <details class="params" id="modelrouting" style="margin:16px 0">
@@ -1424,7 +1502,32 @@ async function renderCost() {
   let d; try { d = await api("/api/dramas/" + CUR.id + "/cost-dashboard"); }
   catch (e) { box.innerHTML = `<div class="muted">${esc(e.message)}</div>`; return; }
   const bar = (v) => `<div class="progress" style="margin-top:6px"><i style="width:${Math.min(v, 100)}%"></i></div>`;
+  const ru = d.real_usage || {};
+  const byModel = ru.by_model || [];
+  const recent = ru.recent || [];
   box.innerHTML = `
+    <h2 style="font-size:var(--fs-table);margin-top:0">百炼真实 Token 与媒体消耗 <span class="hint">${esc(ru.source || "供应商接口实测回传")}</span></h2>
+    <div class="stats" style="margin-bottom:14px">
+      <div class="stat"><div class="k">${fmtTokens(ru.total_tokens || 0)}</div><div class="l">实测总 Token（入 ${fmtTokens(ru.prompt_tokens || 0)} / 出 ${fmtTokens(ru.completion_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${ru.cache_hit_rate || 0}%</div><div class="l">缓存命中率（节省 ${fmtTokens(ru.cached_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${ru.image_count || 0} 张 · ${ru.video_seconds || 0}s</div><div class="l">真实生图 / 视频时长</div></div>
+      <div class="stat"><div class="k">${ru.calls || 0} 次</div><div class="l">真实调用 · 配音 ${ru.audio_chars || 0} 字 · 耗时 ${((ru.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
+    </div>
+    ${byModel.length ? `<div class="card" style="padding:0;margin-bottom:16px"><table>
+      <thead><tr><th>模型</th><th>调用次数</th><th>输入/输出 Token</th><th>缓存命中</th><th>图/视频/配音</th></tr></thead><tbody>
+      ${byModel.map(m => `<tr><td><b>${esc(m.model)}</b> <span class="pill" style="font-size:11px">${esc(m.kind)}</span></td>
+        <td>${m.calls}</td><td>${fmtTokens(m.prompt_tokens)} / ${fmtTokens(m.completion_tokens)}</td>
+        <td>${fmtTokens(m.cached_tokens)}</td>
+        <td>${m.image_count ? m.image_count + " 张 " : ""}${m.video_seconds ? m.video_seconds + "s " : ""}${m.audio_chars ? m.audio_chars + " 字" : ""}${(!m.image_count && !m.video_seconds && !m.audio_chars) ? "—" : ""}</td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:14px">本项目尚无真实供应商调用记录（执行剧本精写、定妆照、分镜生图、视频或配音后将自动记账）。</div>`}
+    ${recent.length ? `<details style="margin-bottom:16px"><summary style="cursor:pointer;font-size:var(--fs-sm);font-weight:600">最近真实调用明细（${recent.length} 条）</summary>
+      <div class="card" style="padding:0;margin-top:8px"><table>
+        <thead><tr><th>时间</th><th>动作</th><th>模型</th><th>Token</th><th>耗时</th></tr></thead><tbody>
+        ${recent.map(r => `<tr><td class="muted">${fmtTime(r.created_at)}</td><td>${esc(r.action)}</td><td>${esc(r.model)}</td>
+          <td>${r.total_tokens || (r.image_count ? r.image_count + "张图" : (r.video_seconds ? r.video_seconds + "s视频" : (r.audio_chars ? r.audio_chars + "字" : "—")))}</td>
+          <td>${(r.elapsed_ms / 1000).toFixed(1)}s</td></tr>`).join("")}
+        </tbody></table></div></details>` : ""}
+    <h2 style="font-size:var(--fs-table)">预算预估模型（M14 规划口径）</h2>
     <div class="stats" style="margin-bottom:16px">
       <div class="stat"><div class="k">${d.north_star.deliverable_minutes}</div><div class="l">可交付母版分钟</div></div>
       <div class="stat"><div class="k">¥${d.north_star.est_cost_cny}</div><div class="l">预估总成本</div></div>

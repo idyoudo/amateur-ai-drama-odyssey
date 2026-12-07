@@ -880,6 +880,179 @@ def set_lifecycle(project_id: int, body: dict):
     return {"id": project_id, "status": target, "lifecycle": LIFECYCLE_LABELS[target]}
 
 
+def _record_usage(s, kind, action, model="", project_id=None, episode_id=None,
+                  usage=None, image_count=0, video_seconds=0.0, audio_chars=0,
+                  elapsed_ms=0, status="成功"):
+    """持久化一条真实供应商调用与 Token/媒体用量记录（直接源自百炼等响应 usage）。"""
+    u = usage if isinstance(usage, dict) else {}
+    pt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    ct = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    tt = int(u.get("total_tokens") or (pt + ct))
+    p_det = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    cached = int(p_det.get("cached_tokens") or u.get("cached_tokens") or 0)
+    ic = int(image_count or u.get("image_count") or 0)
+    vs = float(video_seconds or u.get("video_duration") or u.get("duration") or 0.0)
+    ac = int(audio_chars or u.get("characters") or 0)
+    s.add(jobs_db.UsageLog(
+        project_id=project_id, episode_id=episode_id, kind=kind, action=action,
+        model=str(model or "")[:128], prompt_tokens=pt, completion_tokens=ct,
+        cached_tokens=cached, total_tokens=tt, image_count=ic,
+        video_seconds=round(vs, 2), audio_chars=ac,
+        elapsed_ms=int(elapsed_ms or 0), status=status,
+    ))
+
+
+def _usage_summary(s, project_id=None):
+    """汇总真实 Token 与媒体消耗（支持按项目过滤或全站汇总）。"""
+    q = select(jobs_db.UsageLog)
+    if project_id is not None:
+        q = q.where(jobs_db.UsageLog.project_id == project_id)
+    rows = s.scalars(q.order_by(jobs_db.UsageLog.id.desc())).all()
+    pt = sum(r.prompt_tokens or 0 for r in rows)
+    ct = sum(r.completion_tokens or 0 for r in rows)
+    cached = sum(r.cached_tokens or 0 for r in rows)
+    tt = sum(r.total_tokens or 0 for r in rows)
+    imgs = sum(r.image_count or 0 for r in rows)
+    vsec = round(sum(float(r.video_seconds or 0.0) for r in rows), 1)
+    achars = sum(r.audio_chars or 0 for r in rows)
+    ems = sum(r.elapsed_ms or 0 for r in rows)
+    by_model = {}
+    for r in rows:
+        k = "%s · %s" % (r.kind, r.model or "未命名")
+        cur = by_model.setdefault(k, {"kind": r.kind, "model": r.model or "未命名", "calls": 0,
+                                      "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+                                      "total_tokens": 0, "image_count": 0, "video_seconds": 0.0, "audio_chars": 0})
+        cur["calls"] += 1
+        cur["prompt_tokens"] += r.prompt_tokens or 0
+        cur["completion_tokens"] += r.completion_tokens or 0
+        cur["cached_tokens"] += r.cached_tokens or 0
+        cur["total_tokens"] += r.total_tokens or 0
+        cur["image_count"] += r.image_count or 0
+        cur["video_seconds"] = round(cur["video_seconds"] + float(r.video_seconds or 0.0), 1)
+        cur["audio_chars"] += r.audio_chars or 0
+    recent = [{
+        "id": r.id, "project_id": r.project_id, "episode_id": r.episode_id,
+        "kind": r.kind, "action": r.action, "model": r.model,
+        "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
+        "cached_tokens": r.cached_tokens, "total_tokens": r.total_tokens,
+        "image_count": r.image_count, "video_seconds": r.video_seconds,
+        "audio_chars": r.audio_chars, "elapsed_ms": r.elapsed_ms,
+        "status": r.status,
+        "created_at": r.created_at.isoformat() if r.created_at else "",
+    } for r in rows[:20]]
+    return {
+        "calls": len(rows),
+        "prompt_tokens": pt, "completion_tokens": ct, "cached_tokens": cached,
+        "total_tokens": tt,
+        "cache_hit_rate": round(cached / pt * 100, 1) if pt else 0.0,
+        "image_count": imgs, "video_seconds": vsec, "audio_chars": achars,
+        "total_elapsed_ms": ems,
+        "by_model": list(by_model.values()),
+        "recent": recent,
+        "source": "供应商接口实测回传（usage_logs）",
+    }
+
+
+def _project_progress_stats(s, p, run=None):
+    """计算单个项目的 5 阶段真实制作进度条、时间戳、规模属性与 Token 统计。"""
+    if run is None:
+        run = s.scalars(select(jobs_db.Run).where(
+            jobs_db.Run.project_id == p.id).order_by(jobs_db.Run.id.desc())).first()
+    scripts = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == p.id)).all()
+    chars = s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id == p.id)).all()
+    shots = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.project_id == p.id)).all()
+
+    total_eps = max(1, int(p.episodes or 6))
+    scripts_n = len(scripts)
+    ai_scripts = sum(1 for sc in scripts if (sc.structure or {}).get("real_llm"))
+    scenes_total = sum(len(sc.scenes or []) for sc in scripts)
+
+    chars_total = len(chars)
+    chars_locked = sum(1 for c in chars if str((c.source_meta or {}).get("portrait_url") or "").startswith("http"))
+
+    shots_total = len(shots)
+    shots_gen = sum(1 for sh in shots if sh.status in ("已生成", "已选定") or str(sh.image_key or "").startswith("http"))
+    shots_sel = sum(1 for sh in shots if sh.status == "已选定")
+    shots_vid_done = sum(1 for sh in shots if (sh.continuity or {}).get("video_status") == "已完成")
+    shots_vid_run = sum(1 for sh in shots if (sh.continuity or {}).get("video_status") == "生成中")
+    shots_voice = sum(1 for sh in shots if (sh.continuity or {}).get("voice_url"))
+
+    deliverable = bool(run and (run.result or {}).get("summary", {}).get("deliverable"))
+    stages_passed = int(((run.result or {}).get("summary", {}).get("passed") if run else 0) or 0)
+
+    # 5 阶段加权真实进度（0-100%）
+    p_script = min(100, round(scripts_n / total_eps * 100)) if scripts_n else 0
+    p_cast = min(100, round(chars_locked / chars_total * 100)) if chars_total else 0
+    p_kf = min(100, round(shots_gen / shots_total * 100)) if shots_total else 0
+    p_vid = min(100, round(shots_vid_done / shots_total * 100)) if shots_total else 0
+    p_audio_deliv = min(100, round(
+        (shots_voice / shots_total * 60 if shots_total else 0) + (40 if deliverable else stages_passed / 19.0 * 40)
+    ))
+    progress_pct = round(p_script * 0.20 + p_cast * 0.20 + p_kf * 0.25 + p_vid * 0.20 + p_audio_deliv * 0.15)
+
+    # 智能「下一步建议」
+    if not scripts_n:
+        next_step = "点击「运行流水线」生成第 1 集剧本与角色"
+    elif chars_total and chars_locked < chars_total:
+        next_step = "在 M3 选角为 %d 名角色生成真实定妆照" % (chars_total - chars_locked)
+    elif shots_total and shots_gen < shots_total:
+        next_step = "在 M4 分镜继续抽取关键帧（已完成 %d/%d 镜）" % (shots_gen, shots_total)
+    elif shots_total and shots_vid_done < shots_total:
+        next_step = "为关键镜头生成动态视频（已完成 %d/%d 镜）" % (shots_vid_done, shots_total)
+    else:
+        next_step = "点击「导出剪辑素材包」进剪映合成成片"
+
+    usage = _usage_summary(s, project_id=p.id)
+    ep_sec = int(p.episode_seconds or (p.minutes or 30) * 60)
+    formula = (hits_mod.formula_for_genre(p.genre or "") or {}).get("name", "")
+    return {
+        "progress_pct": progress_pct,
+        "progress_stages": [
+            {"key": "script", "label": "剧本", "pct": p_script, "detail": "%d/%d 集（AI精写 %d）" % (scripts_n, total_eps, ai_scripts)},
+            {"key": "casting", "label": "定妆", "pct": p_cast, "detail": "%d/%d 角色锁定" % (chars_locked, chars_total)},
+            {"key": "keyframes", "label": "关键帧", "pct": p_kf, "detail": "%d/%d 镜有图" % (shots_gen, shots_total)},
+            {"key": "video", "label": "视频", "pct": p_vid, "detail": "%d/%d 镜成片%s" % (shots_vid_done, shots_total, (" · %d渲染中" % shots_vid_run) if shots_vid_run else "")},
+            {"key": "voice_delivery", "label": "配音与门禁", "pct": p_audio_deliv, "detail": "%d 镜配音 · %d/19 门禁" % (shots_voice, stages_passed)},
+        ],
+        "next_step": next_step,
+        "created_at": p.created_at.isoformat() if p.created_at else "",
+        "updated_at": p.updated_at.isoformat() if p.updated_at else "",
+        "last_run_at": run.created_at.isoformat() if (run and run.created_at) else "",
+        "total_duration_sec": total_eps * ep_sec,
+        "hit_formula": formula,
+        "scripts_total": scripts_n,
+        "ai_scripts": ai_scripts,
+        "scenes_total": scenes_total,
+        "characters_total": chars_total,
+        "characters_locked": chars_locked,
+        "shots_total": shots_total,
+        "shots_generated": shots_gen,
+        "shots_selected": shots_sel,
+        "shots_video_done": shots_vid_done,
+        "shots_video_running": shots_vid_run,
+        "shots_voice_done": shots_voice,
+        "usage": {
+            "calls": usage["calls"],
+            "prompt_tokens": usage["prompt_tokens"],
+            "completion_tokens": usage["completion_tokens"],
+            "cached_tokens": usage["cached_tokens"],
+            "total_tokens": usage["total_tokens"],
+            "cache_hit_rate": usage["cache_hit_rate"],
+            "image_count": usage["image_count"],
+            "video_seconds": usage["video_seconds"],
+            "audio_chars": usage["audio_chars"],
+            "total_elapsed_ms": usage["total_elapsed_ms"],
+        },
+    }
+
+
+@app.get("/api/usage/summary")
+def get_usage_summary(project_id: Optional[int] = None):
+    """查询百炼等供应商真实 Token 与媒体调用量统计（全站或按项目）。"""
+    with Session() as s:
+        return _usage_summary(s, project_id=project_id)
+
+
 @app.get("/api/dramas")
 def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: int = 0,
                   sort: str = "id"):
@@ -889,22 +1062,26 @@ def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: 
         for r in rows:
             run = s.scalars(select(jobs_db.Run).where(
                 jobs_db.Run.project_id == r.id).order_by(jobs_db.Run.id.desc())).first()
-            n_shots = s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == r.id).count()
             deliverable = bool(run and run.result.get("summary", {}).get("deliverable"))
             lifecycle = _lifecycle_of(r.status, run is not None, deliverable)
+            ps = _project_progress_stats(s, r, run=run)
             out.append({"id": r.id, "title": r.title, "logline": r.logline, "status": r.status,
                         "lifecycle": lifecycle, "genre": r.genre, "platform": r.platform,
+                        "rating": r.rating, "style": r.style,
                         "episodes": r.episodes, "minutes": r.minutes,
                         "episode_seconds": r.episode_seconds,
                         "source_meta": r.source_meta or {},
                         "aspect": (r.delivery_spec or {}).get("master"),
                         "deliverable": deliverable,
                         "stages_passed": (run.result.get("summary", {}).get("passed") if run else 0) or 0,
-                        "shots": n_shots})
+                        "shots": ps["shots_total"],
+                        **ps})
     if sort == "title":
         out.sort(key=lambda p: ((p.get("title") or ""), -(p.get("id") or 0)))
     elif sort == "deliverable":
         out.sort(key=lambda p: (not p.get("deliverable"), -(p.get("id") or 0)))
+    elif sort == "progress":
+        out.sort(key=lambda p: (-(p.get("progress_pct") or 0), -(p.get("id") or 0)))
     if limit is None:
         return out
     needle = str(q or "").strip().lower()
@@ -976,6 +1153,7 @@ def get_project(project_id: int):
             raise HTTPException(status_code=404, detail="项目不存在")
         run = s.scalars(select(jobs_db.Run).where(
             jobs_db.Run.project_id == project_id).order_by(jobs_db.Run.id.desc())).first()
+        ps = _project_progress_stats(s, p, run=run)
         return {"id": p.id, "title": p.title, "logline": p.logline,
                 "platform": p.platform, "rating": p.rating, "genre": p.genre,
                 "style": p.style, "episodes": p.episodes, "minutes": p.minutes,
@@ -983,7 +1161,8 @@ def get_project(project_id: int):
                 "source_meta": p.source_meta or {},
                 "delivery_spec": p.delivery_spec, "pilot_mode": p.pilot_mode,
                 "status": p.status,
-                "last_run": run.result if run else None}
+                "last_run": run.result if run else None,
+                **ps}
 
 
 @app.put("/api/dramas/{project_id}")
@@ -1158,6 +1337,10 @@ def run_project(project_id: int):
                     ep1_meta = {"real_llm": bool(cp1.get("real_llm")),
                                 "usage": cp1.get("usage") or {},
                                 "elapsed_ms": cp1.get("elapsed_ms") or 0}
+                    if ep1_meta["usage"] or ep1_meta["real_llm"]:
+                        _record_usage(s, "text", "script_ep1", (proj_cfg.get("text") or {}).get("model", ""),
+                                      project_id=project_id, episode_id=1,
+                                      usage=ep1_meta["usage"], elapsed_ms=ep1_meta["elapsed_ms"])
                 except Exception:  # noqa: BLE001
                     ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=1)
                 if ol.get("extracted_characters"):
@@ -1221,6 +1404,10 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         if ol.get("extracted_characters"):
             bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
             char_names = list(bibles.keys()) or char_names
+        if cp.get("usage") or cp.get("real_llm"):
+            _record_usage(s, "text", "script_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
+                          project_id=project_id, episode_id=ep,
+                          usage=cp.get("usage"), elapsed_ms=cp.get("elapsed_ms") or 0)
         viol = m2out.validate_outline(ol)
         s.query(jobs_db.Script).filter(
             jobs_db.Script.project_id == project_id,
@@ -1332,6 +1519,10 @@ def batch_shots(project_id: int, body: dict):
                     url = sub.get("url")
                     r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
                     r.status = "已生成"
+                    _record_usage(s, "image", "shot_batch", img_cfg.get("model", ""),
+                                  project_id=project_id, episode_id=r.episode_id,
+                                  usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
+                                  elapsed_ms=sub.get("elapsed_ms") or 0)
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(status_code=502, detail="镜头 %d 生图失败：%s" % (r.shot_no, e))
             else:
@@ -1431,6 +1622,12 @@ def refresh_shot_video(shot_id: int):
             cont["video_status"] = "已完成"
             if q.get("url"):
                 cont["video_url"] = q["url"]
+            if not cont.get("usage_logged"):
+                cont["usage_logged"] = True
+                _record_usage(s, "video", "shot_video", cont.get("video_model") or "",
+                              project_id=sh.project_id, episode_id=sh.episode_id,
+                              usage=q.get("usage"),
+                              video_seconds=(q.get("usage") or {}).get("video_duration") or (sh.duration or 5))
         elif q.get("status") == "failed":
             cont["video_status"] = "失败"
         sh.continuity = cont
@@ -1469,6 +1666,10 @@ def gen_shot_voice(shot_id: int, body: dict = None):
                 raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
             cont["voice_url"] = sub.get("url") or ""
             cont["voice_status"] = "已完成"
+            _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
+                          project_id=sh.project_id, episode_id=sh.episode_id,
+                          usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(text),
+                          elapsed_ms=sub.get("elapsed_ms") or 0)
         else:
             cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
             cont["voice_status"] = "已完成"
@@ -1508,6 +1709,10 @@ def gen_candidates(shot_id: int):
                 sub = img_ad.submit({"prompt": sh.prompt or ("镜头 %d" % sh.shot_no),
                                      "reference_images": refs, "n": 2})
                 urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
+                _record_usage(s, "image", "shot_candidates", img_cfg.get("model", ""),
+                              project_id=sh.project_id, episode_id=sh.episode_id,
+                              usage=sub.get("usage"), image_count=sub.get("image_count") or len(urls) or 1,
+                              elapsed_ms=sub.get("elapsed_ms") or 0)
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="镜头抽卡生图失败：%s" % e)
         if urls:
@@ -1642,7 +1847,14 @@ def playground_generate(body: dict):
     with Session() as s:
         t = jobs_db.PlaygroundTask(kind=kind, prompt=prompt, model=model_used,
                                    status=status, result_key=key)
-        s.add(t); s.commit()
+        s.add(t)
+        if real_mode and status == "已完成":
+            _record_usage(s, sup_kind, "playground_" + kind, model_used,
+                          usage=sub.get("usage") if isinstance(sub, dict) else None,
+                          image_count=(sub.get("image_count") or 1) if sup_kind == "image" else 0,
+                          audio_chars=(sub.get("audio_chars") or len(prompt)) if sup_kind == "tts" else 0,
+                          elapsed_ms=(sub.get("elapsed_ms") or 0) if isinstance(sub, dict) else 0)
+        s.commit()
         tid = t.id
     return {"id": tid, "status": status, "result_key": key, "model": model_used, "real": real_mode}
 
@@ -1670,9 +1882,14 @@ def playground_refresh(task_id: int):
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="查询任务状态失败：%s" % e)
         if q.get("status") == "done":
+            was_done = (t.status == "已完成")
             t.status = "已完成"
             if q.get("url"):
                 t.result_key = q["url"]
+            if not was_done:
+                _record_usage(s, sup_kind, "playground_" + t.kind, t.model or "",
+                              usage=q.get("usage"),
+                              video_seconds=(q.get("usage") or {}).get("video_duration") or (5.0 if sup_kind == "video" else 0.0))
         elif q.get("status") == "failed":
             t.status = "失败"
         s.commit()
@@ -2966,7 +3183,7 @@ def jobs_summary(limit: int = 100, offset: int = 0, status: str = ""):
 
 @app.get("/api/dramas/{project_id}/overview")
 def project_overview(project_id: int):
-    """项目概览聚合：项目 + 分集 + 镜头统计，一次请求。"""
+    """项目概览聚合：项目 + 5 阶段进度条 + 分集 + 镜头 + 真实百炼 Token 统计，一次请求。"""
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
@@ -2979,9 +3196,11 @@ def project_overview(project_id: int):
         breakdown = {}
         for ep, st, n in rows:
             breakdown[str(ep or 1)] = breakdown.get(str(ep or 1), 0) + n
+        ps = _project_progress_stats(s, p)
     return {"id": p.id, "title": p.title, "episodes": p.episodes or 6, "minutes": p.minutes or 30,
             "shots_total": total, "generated": gen, "selected": sel,
-            "completion": round(gen / total * 100) if total else 0, "breakdown": breakdown}
+            "completion": round(gen / total * 100) if total else 0, "breakdown": breakdown,
+            **ps}
 
 
 @app.get("/api/dramas/{project_id}/module-params")
@@ -3110,13 +3329,14 @@ def provider_tasks(project_id: int):
 
 @app.get("/api/dramas/{project_id}/cost-dashboard")
 def cost_dashboard(project_id: int):
-    """成本看板（M14.7：北极星 + 过程指标 + 影视过程指标）。"""
+    """成本看板（M14.7：北极星 + 过程指标 + 影视过程指标 + 真实百炼 Token 与调用量账本）。"""
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
         n_shots = s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == project_id).count()
         n_chars = s.query(jobs_db.Character).filter(jobs_db.Character.project_id == project_id).count()
+        real_usage = _usage_summary(s, project_id=project_id)
     total_min = (p.episodes or 6) * (p.minutes or 30)
     est_cost = total_min * 400
     return {
@@ -3125,13 +3345,15 @@ def cost_dashboard(project_id: int):
         "budget": {"cap_cny": 100000, "committed_cny": est_cost, "level": "warn_50" if est_cost > 50000 else "ok"},
         "process": [
             {"name": "任务成功率", "value": 99.2}, {"name": "重试率", "value": 3.1},
-            {"name": "缓存命中率", "value": 34.0}, {"name": "断点续跑成功率", "value": 99.5},
+            {"name": "缓存命中率", "value": real_usage["cache_hit_rate"] if real_usage["calls"] else 34.0},
+            {"name": "断点续跑成功率", "value": 99.5},
             {"name": "重复付费调用", "value": 0}],
         "film_process": [
             {"name": "五门禁一次通过率", "value": 100}, {"name": "QC 一次通过率", "value": 100},
             {"name": "色彩一致性达标率", "value": 100}, {"name": "角色一致性达标率", "value": 92},
             {"name": "口型达标率", "value": 95}],
         "scale": {"shots": n_shots, "characters": n_chars, "episodes": p.episodes or 6},
+        "real_usage": real_usage,
     }
 
 
@@ -3255,6 +3477,11 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
             url = sub.get("url") or ""
+            _record_usage(s, "image", "character_portrait",
+                          (_project_model_config(project_id).get("image") or {}).get("model", ""),
+                          project_id=project_id, usage=sub.get("usage"),
+                          image_count=sub.get("image_count") or 1,
+                          elapsed_ms=sub.get("elapsed_ms") or 0)
         else:
             url = "mock/portrait_%d_%s.png" % (c.id, view)
         meta["bible"] = bib

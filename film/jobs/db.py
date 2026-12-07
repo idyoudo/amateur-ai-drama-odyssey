@@ -163,6 +163,32 @@ class ProviderCall(Base):
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
 
+class UsageLog(Base):
+    """真实模型调用与 Token/媒体用量台账（直接采集自百炼等供应商响应 usage 字段）。"""
+    __tablename__ = "usage_logs"
+    __table_args__ = (
+        Index("ix_usage_logs_project", "project_id"),
+        Index("ix_usage_logs_kind", "kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    episode_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)       # text/image/video/tts
+    action: Mapped[str] = mapped_column(String(32), nullable=False)     # script/portrait/shot_keyframe/shot_video/shot_voice/playground
+    model: Mapped[str] = mapped_column(String(128), nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    image_count: Mapped[int] = mapped_column(Integer, default=0)
+    video_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    audio_chars: Mapped[int] = mapped_column(Integer, default=0)
+    elapsed_ms: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="成功")
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+
+
 class ModuleParams(Base):
     """项目级模块参数（每个模块的关键输入，未填用推荐默认值）。"""
     __tablename__ = "module_params"

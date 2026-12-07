@@ -267,6 +267,8 @@ class DashScopeImageProvider:
         }
         if payload.get("size"):
             body["parameters"]["size"] = payload["size"]
+        t0 = time.time()
+
         def _do():
             try:
                 r = httpx.post(url, json=body, timeout=self.timeout,
@@ -280,6 +282,7 @@ class DashScopeImageProvider:
             return r.json()
 
         data = _with_retry(_do, retries=2)
+        elapsed_ms = int((time.time() - t0) * 1000)
         img_urls = []
         choices = (data.get("output") or {}).get("choices") or []
         for ch in choices:
@@ -288,8 +291,11 @@ class DashScopeImageProvider:
                 if isinstance(it, dict) and it.get("image"):
                     img_urls.append(it["image"])
         img_url = img_urls[0] if img_urls else None
+        usage = data.get("usage") or {}
         return {"task_id": data.get("request_id") or "ds-image-ok", "status": "done",
-                "url": img_url, "urls": img_urls, "raw": data}
+                "url": img_url, "urls": img_urls, "usage": usage,
+                "image_count": int(usage.get("image_count") or len(img_urls)),
+                "elapsed_ms": elapsed_ms, "raw": data}
 
     def query(self, task_id):
         return {"task_id": task_id, "status": "done"}
@@ -346,7 +352,8 @@ class DashScopeVideoProvider:
             raise ProviderError("百炼视频查询 %d" % r.status_code, retryable=True)
         if r.status_code >= 400:
             raise ProviderError("百炼视频查询 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        out = (r.json().get("output") or {})
+        body_json = r.json()
+        out = (body_json.get("output") or {})
         st = str(out.get("task_status") or "RUNNING").upper()
         if st == "SUCCEEDED":
             status = "done"
@@ -355,7 +362,8 @@ class DashScopeVideoProvider:
         else:
             status = "running"
         video_url = out.get("video_url") or out.get("url")
-        return {"task_id": task_id, "status": status, "url": video_url, "raw": out}
+        usage = body_json.get("usage") or {}
+        return {"task_id": task_id, "status": status, "url": video_url, "usage": usage, "raw": out}
 
     def download(self, result):
         return {"object_key": "video/dashscope_out.mp4", "url": result.get("url")}
@@ -390,6 +398,8 @@ class DashScopeTTSProvider:
                 "sample_rate": int(payload.get("sample_rate") or self.sample_rate),
             },
         }
+        t0 = time.time()
+
         def _do():
             try:
                 r = httpx.post(url, json=body, timeout=self.timeout,
@@ -402,8 +412,14 @@ class DashScopeTTSProvider:
                 raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
-        audio = ((_with_retry(_do, retries=2).get("output") or {}).get("audio") or {})
-        return {"task_id": audio.get("id") or "ds-tts-ok", "status": "done", "url": audio.get("url")}
+        data = _with_retry(_do, retries=2)
+        elapsed_ms = int((time.time() - t0) * 1000)
+        audio = ((data.get("output") or {}).get("audio") or {})
+        usage = data.get("usage") or {}
+        return {"task_id": audio.get("id") or "ds-tts-ok", "status": "done",
+                "url": audio.get("url"), "usage": usage,
+                "audio_chars": int(usage.get("characters") or len(payload.get("prompt", ""))),
+                "elapsed_ms": elapsed_ms}
 
     def query(self, task_id):
         return {"task_id": task_id, "status": "done"}
