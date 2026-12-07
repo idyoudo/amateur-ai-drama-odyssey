@@ -421,7 +421,7 @@ async function viewOverview() {
           return `<span class="pill" style="font-size:var(--fs-meta)">${meta[1]}</span>`; }).join("")}</div></div>`).join("")}
     </div>
     <h2>最近项目</h2>
-    ${projs.length ? `<div class="cards">${projs.slice(0, 6).map(projectCard).join("")}</div>`
+    ${projs.length ? projectTable(projs.slice(0, 6))
       : `<div class="card empty">${ico("film")}<div>还没有项目</div>
         <div class="muted" style="font-size:var(--fs-sm);margin-top:6px">30 秒体验：一键创建示例项目并跑完 19 阶段</div>
         <div style="margin-top:14px"><button class="btn" onclick="seedDemo()">创建示例项目</button>
@@ -612,6 +612,70 @@ function fmtTokens(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
   if (n >= 1000) return (n / 1000).toFixed(1) + "k";
   return String(n);
+}
+function projectRow(p) {
+  const pct = Number(p.progress_pct || 0);
+  const badge = p.deliverable ? `<span class="pill ok" style="font-size:11px">可交付</span>`
+    : (p.stages_passed ? `<span class="pill gold" style="font-size:11px">${p.stages_passed}/19</span>` : `<span class="pill" style="font-size:11px">未制作</span>`);
+  const dur = fmtDur(p.episode_seconds || (p.minutes || 30) * 60);
+  const srcTag = (p.source_meta && p.source_meta.type === "novel") ? "小说改编" : "原创";
+  const u = p.usage || {};
+  const textTok = u.text_total_tokens || u.total_tokens || 0;
+  const costParts = [
+    textTok ? `文本 ${fmtTokens(textTok)}` : "",
+    u.image_count ? `图 ${u.image_count}` : "",
+    u.video_seconds ? `视频 ${u.video_seconds}s` : "",
+    u.audio_chars ? `配音 ${u.audio_chars}字` : "",
+  ].filter(Boolean);
+  const vidDone = p.shots_video_done || 0;
+  return `<tr style="cursor:pointer" onclick="go('project:${p.id}')">
+    <td style="min-width:240px;max-width:340px">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+        <b style="font-size:var(--fs-table);color:var(--ink)">${esc(p.title)}</b>
+        ${badge}
+      </div>
+      <div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.logline || "")}">${esc(p.logline || "—")}</div>
+    </td>
+    <td style="white-space:nowrap">
+      <div style="font-size:var(--fs-sm)">${p.episodes || 6} 集 × ${dur}${p.aspect ? " · " + esc(p.aspect) : ""}</div>
+      <div class="muted" style="font-size:11px;margin-top:3px">${esc(p.platform || "未定平台")} · ${esc(p.genre || "—")} · ${srcTag}</div>
+    </td>
+    <td style="min-width:210px">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+        <div class="progress" style="flex:1;min-width:80px"><i style="width:${Math.min(100, pct)}%"></i></div>
+        <b style="font-size:var(--fs-sm);min-width:34px;text-align:right">${pct}%</b>
+      </div>
+      <div class="muted" style="font-size:11px;display:flex;gap:8px;flex-wrap:wrap">
+        <span>定妆 ${p.characters_locked || 0}/${p.characters_total || 0}</span>
+        <span>图 ${p.shots_generated || 0}/${p.shots_total || p.shots || 0}</span>
+        <span style="${vidDone ? "color:var(--ok);font-weight:600" : ""}">视频 ${vidDone}</span>
+        <span>配音 ${p.shots_voice_done || 0}</span>
+      </div>
+    </td>
+    <td style="white-space:nowrap;font-size:12px">
+      ${costParts.length ? `<div>${costParts.slice(0, 2).join(" · ")}</div>${costParts.length > 2 ? `<div class="muted" style="font-size:11px;margin-top:2px">${costParts.slice(2).join(" · ")}</div>` : ""}` : `<span class="muted">—</span>`}
+    </td>
+    <td style="white-space:nowrap">
+      <div style="font-size:12px">${fmtTime(p.updated_at || p.last_run_at)}</div>
+      <div class="muted" style="font-size:11px;margin-top:2px">创建 ${fmtTime(p.created_at).slice(5)}</div>
+    </td>
+    <td style="white-space:nowrap;text-align:right" onclick="event.stopPropagation()">
+      <button class="btn sm" onclick="go('project:${p.id}')">进入制作</button>
+    </td>
+  </tr>`;
+}
+function projectTable(items) {
+  return `<div class="card" style="padding:0"><div class="table-scroll"><table>
+    <thead><tr>
+      <th>项目名称与梗概</th>
+      <th>规格与题材</th>
+      <th>制作进度与成片</th>
+      <th>百炼消耗</th>
+      <th>时间</th>
+      <th style="text-align:right">操作</th>
+    </tr></thead>
+    <tbody>${items.map(projectRow).join("")}</tbody>
+  </table></div></div>`;
 }
 function projectCard(p) {
   const pct = Number(p.progress_pct || 0);
@@ -962,13 +1026,13 @@ function renderProjects() {
         <button class="btn ghost sm" id="viewboard" onclick="setProjView('board')">看板</button>
       </div>
     </div>
-    <div class="cards" id="plist">${PROJS.items.length ? PROJS.items.map(projectCard).join("") : ""}</div>
+    <div id="plist">${PROJS.items.length ? projectTable(PROJS.items) : ""}</div>
     <div id="pboard" class="hide"></div>
-    <div id="projpager">${PROJS.total ? pagerBar(PROJS, "projectsGoPage") : ""}</div>
+    <div id="projpager">${PROJS.pages > 1 ? pagerBar(PROJS, "projectsGoPage") : ""}</div>
     ${PROJS.total ? "" : `<div class="card empty">${ico("film")}<div>${PROJS.q ? "无匹配项目" : "还没有项目"}</div>
       ${PROJS.q ? "" : `<div style="margin-top:14px"><button class="btn" onclick="seedDemo()">创建示例项目</button>
       <button class="linkbtn" style="margin-left:14px" onclick="go('new-project')">手动立项</button></div>`}</div>`}`,
-  });
+  }, true);
   setProjView(PROJ_VIEW);
   if (focusId) {
     const el = document.getElementById(focusId);
