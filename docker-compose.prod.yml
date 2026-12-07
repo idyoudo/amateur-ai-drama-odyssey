@@ -27,6 +27,10 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+      MEDIA_DIR: /data/aado_media
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+    volumes:
+      - aado_media:/data/aado_media
     ports:
       - "${API_PORT:-6868}:4000"
     depends_on:
@@ -40,6 +44,10 @@ services:
       dockerfile: docker/Dockerfile
     environment:
       DATABASE_URL: postgresql+psycopg2://aado:${POSTGRES_PASSWORD}@postgres:5432/AADO
+      MEDIA_DIR: /data/aado_media
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+    volumes:
+      - aado_media:/data/aado_media
     command: ["python", "-m", "apps.worker.main"]
     depends_on:
       postgres:
@@ -48,3 +56,4 @@ services:
 
 volumes:
   aado_pgdata:
+  aado_media:

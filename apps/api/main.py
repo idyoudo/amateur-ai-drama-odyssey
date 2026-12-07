@@ -20,6 +20,7 @@ from film import novels as novel_parser
 from film import subtitles as subtitle_mod
 from film.jobs import db as jobs_db
 from film.projects import project as proj_mod
+from film.storage import media_cache
 from film.suppliers import config as sup_config
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///:memory:")
@@ -39,6 +40,9 @@ _INDEX_DDL = [
     "CREATE INDEX IF NOT EXISTS ix_jobs_project ON jobs (project_id)",
     "CREATE INDEX IF NOT EXISTS ix_runs_project ON runs (project_id)",
     "CREATE INDEX IF NOT EXISTS ix_characters_project ON characters (project_id)",
+    "CREATE INDEX IF NOT EXISTS ix_scripts_project_episode ON scripts (project_id, episode_id)",
+    "CREATE INDEX IF NOT EXISTS ix_provider_calls_project ON provider_calls (project_id)",
+    "CREATE INDEX IF NOT EXISTS ix_usage_logs_project_id ON usage_logs (project_id, id)",
 ]
 with engine.begin() as _c:
     from sqlalchemy import text as _text
@@ -483,6 +487,93 @@ def home():
     return HTMLResponse(html, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
+@app.get("/media/{rel_path:path}", include_in_schema=False)
+def serve_cached_media(rel_path: str):
+    """提供本地持久化媒体资产（支持视频 Range 拖动 + 长期不可变缓存，不受百炼 24h 签名过期影响）。"""
+    full = media_cache.local_media_path(rel_path)
+    if not full:
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
+    return FileResponse(full, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.post("/api/media/backfill")
+def backfill_remote_media(project_id: Optional[int] = None):
+    """将库中尚未落盘的远程临时签名媒体 URL（定妆照/关键帧/候选/视频/配音/生成台）批量落盘为持久化 /media/...。"""
+    stats = {"migrated": 0, "failed": 0, "skipped": 0}
+
+    def _pull(url, kind, ext):
+        if not media_cache.is_remote_url(url):
+            return url, False
+        local = media_cache.persist_remote_media(url, kind=kind, default_ext=ext)
+        if local != url and local.startswith("/media/"):
+            stats["migrated"] += 1
+            return local, True
+        stats["failed"] += 1
+        return url, False
+
+    with Session() as s:
+        cq = select(jobs_db.Character)
+        if project_id is not None:
+            cq = cq.where(jobs_db.Character.project_id == project_id)
+        for c in s.scalars(cq).all():
+            meta = dict(c.source_meta or {})
+            u = meta.get("portrait_url") or ""
+            if media_cache.is_remote_url(u):
+                loc, ok = _pull(u, "portrait", ".png")
+                if ok:
+                    meta.setdefault("source_portrait_url", u)
+                    meta["portrait_url"] = loc
+                    c.source_meta = meta
+            else:
+                stats["skipped"] += 1
+
+        sq = select(jobs_db.Shot)
+        if project_id is not None:
+            sq = sq.where(jobs_db.Shot.project_id == project_id)
+        for sh in s.scalars(sq).all():
+            if media_cache.is_remote_url(sh.image_key):
+                loc, ok = _pull(sh.image_key, "image", ".png")
+                if ok:
+                    sh.image_key = loc
+            cont = dict(sh.continuity or {})
+            changed = False
+            if media_cache.is_remote_url(cont.get("video_url")):
+                loc, ok = _pull(cont["video_url"], "video", ".mp4")
+                if ok:
+                    cont.setdefault("source_video_url", cont["video_url"])
+                    cont["video_url"] = loc
+                    changed = True
+            if media_cache.is_remote_url(cont.get("voice_url")):
+                loc, ok = _pull(cont["voice_url"], "audio", ".mp3")
+                if ok:
+                    cont.setdefault("source_voice_url", cont["voice_url"])
+                    cont["voice_url"] = loc
+                    changed = True
+            if changed:
+                sh.continuity = cont
+
+        cand_q = select(jobs_db.Candidate)
+        if project_id is not None:
+            shot_ids = [r[0] for r in s.query(jobs_db.Shot.id).filter(jobs_db.Shot.project_id == project_id).all()]
+            cand_q = cand_q.where(jobs_db.Candidate.shot_id.in_(shot_ids)) if shot_ids else cand_q.where(False)
+        for cd in s.scalars(cand_q).all():
+            if media_cache.is_remote_url(cd.image_key):
+                loc, ok = _pull(cd.image_key, "image", ".png")
+                if ok:
+                    cd.image_key = loc
+
+        if project_id is None:
+            for t in s.scalars(select(jobs_db.PlaygroundTask)).all():
+                if media_cache.is_remote_url(t.result_key):
+                    k = "video" if "视频" in (t.kind or "") else ("audio" if "配音" in (t.kind or "") else "image")
+                    ext = ".mp4" if k == "video" else (".mp3" if k == "audio" else ".png")
+                    loc, ok = _pull(t.result_key, k, ext)
+                    if ok:
+                        t.result_key = loc
+        s.commit()
+    return stats
+
+
 @app.get("/models")
 def models_page():
     return RedirectResponse(url="/#/models", status_code=307)
@@ -912,6 +1003,11 @@ def _usage_summary(s, project_id=None):
     ct = sum(r.completion_tokens or 0 for r in rows)
     cached = sum(r.cached_tokens or 0 for r in rows)
     tt = sum(r.total_tokens or 0 for r in rows)
+    text_rows = [r for r in rows if r.kind == "text"]
+    text_pt = sum(r.prompt_tokens or 0 for r in text_rows)
+    text_ct = sum(r.completion_tokens or 0 for r in text_rows)
+    text_cached = sum(r.cached_tokens or 0 for r in text_rows)
+    text_tt = sum(r.total_tokens or 0 for r in text_rows)
     imgs = sum(r.image_count or 0 for r in rows)
     vsec = round(sum(float(r.video_seconds or 0.0) for r in rows), 1)
     achars = sum(r.audio_chars or 0 for r in rows)
@@ -944,7 +1040,10 @@ def _usage_summary(s, project_id=None):
         "calls": len(rows),
         "prompt_tokens": pt, "completion_tokens": ct, "cached_tokens": cached,
         "total_tokens": tt,
-        "cache_hit_rate": round(cached / pt * 100, 1) if pt else 0.0,
+        "text_prompt_tokens": text_pt, "text_completion_tokens": text_ct,
+        "text_cached_tokens": text_cached, "text_total_tokens": text_tt,
+        "text_cache_hit_rate": round(text_cached / text_pt * 100, 1) if text_pt else 0.0,
+        "cache_hit_rate": round(text_cached / text_pt * 100, 1) if text_pt else (round(cached / pt * 100, 1) if pt else 0.0),
         "image_count": imgs, "video_seconds": vsec, "audio_chars": achars,
         "total_elapsed_ms": ems,
         "by_model": list(by_model.values()),
@@ -968,10 +1067,10 @@ def _project_progress_stats(s, p, run=None):
     scenes_total = sum(len(sc.scenes or []) for sc in scripts)
 
     chars_total = len(chars)
-    chars_locked = sum(1 for c in chars if str((c.source_meta or {}).get("portrait_url") or "").startswith("http"))
+    chars_locked = sum(1 for c in chars if media_cache.is_media_url((c.source_meta or {}).get("portrait_url")))
 
     shots_total = len(shots)
-    shots_gen = sum(1 for sh in shots if sh.status in ("已生成", "已选定") or str(sh.image_key or "").startswith("http"))
+    shots_gen = sum(1 for sh in shots if sh.status in ("已生成", "已选定") or media_cache.is_media_url(sh.image_key))
     shots_sel = sum(1 for sh in shots if sh.status == "已选定")
     shots_vid_done = sum(1 for sh in shots if (sh.continuity or {}).get("video_status") == "已完成")
     shots_vid_run = sum(1 for sh in shots if (sh.continuity or {}).get("video_status") == "生成中")
@@ -980,11 +1079,17 @@ def _project_progress_stats(s, p, run=None):
     deliverable = bool(run and (run.result or {}).get("summary", {}).get("deliverable"))
     stages_passed = int(((run.result or {}).get("summary", {}).get("passed") if run else 0) or 0)
 
-    # 5 阶段加权真实进度（0-100%）
-    p_script = min(100, round(scripts_n / total_eps * 100)) if scripts_n else 0
-    p_cast = min(100, round(chars_locked / chars_total * 100)) if chars_total else 0
-    p_kf = min(100, round(shots_gen / shots_total * 100)) if shots_total else 0
-    p_vid = min(100, round(shots_vid_done / shots_total * 100)) if shots_total else 0
+    def _pct(done, total):
+        if not total or not done:
+            return 0
+        v = min(100, round(done / total * 100))
+        return 1 if v == 0 else v
+
+    # 5 阶段加权真实进度（0-100%；已产出>0时保底1%避免四舍五入误显0%）
+    p_script = _pct(scripts_n, total_eps)
+    p_cast = _pct(chars_locked, chars_total)
+    p_kf = _pct(shots_gen, shots_total)
+    p_vid = _pct(shots_vid_done, shots_total)
     p_audio_deliv = min(100, round(
         (shots_voice / shots_total * 60 if shots_total else 0) + (40 if deliverable else stages_passed / 19.0 * 40)
     ))
@@ -1208,7 +1313,7 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
     # 若只剩默认占位角色且尚未生成真实定妆图，清理占位角色改用原著真实角色
     for c in list(existing):
         meta = c.source_meta or {}
-        if c.name in ("主角", "配角") and not str(meta.get("portrait_url") or "").startswith("http"):
+        if c.name in ("主角", "配角") and not media_cache.is_media_url(meta.get("portrait_url")):
             s.delete(c)
             existing.remove(c)
     s.flush()
@@ -1260,8 +1365,38 @@ def _project_character_maps(s, project_id):
     return bibles, portraits
 
 
+def _apply_safety_prompt(prompt):
+    """统一追加原创虚构面孔防肖像风控词，降低 IP 改编触发 FaceDetectionSuspect 概率。"""
+    p = str(prompt or "").strip()
+    guard = "原创虚构面孔，非真人明星或知名影视演员肖像"
+    if guard in p:
+        return p
+    return (p + "，" + guard) if p else guard
+
+
+def _delete_shots_cascade(s, project_id, episode_id=None):
+    """删除镜头前级联清理 candidates 表，避免孤儿记录。"""
+    q = s.query(jobs_db.Shot.id).filter(jobs_db.Shot.project_id == project_id)
+    if episode_id is not None:
+        q = q.filter(jobs_db.Shot.episode_id == episode_id)
+    sids = [r[0] for r in q.all()]
+    if sids:
+        s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id.in_(sids)).delete(synchronize_session=False)
+        s.query(jobs_db.Shot).filter(jobs_db.Shot.id.in_(sids)).delete(synchronize_session=False)
+    return len(sids)
+
+
+def _shot_has_real_media(sh):
+    cont = sh.continuity or {}
+    return bool(
+        media_cache.is_media_url(sh.image_key)
+        or media_cache.is_media_url(cont.get("video_url"))
+        or media_cache.is_media_url(cont.get("voice_url"))
+    )
+
+
 @app.post("/api/dramas/{project_id}/run")
-def run_project(project_id: int):
+def run_project(project_id: int, reset_shots: bool = False):
     from film import pipeline
     from film.casting import character as m3ch
     with Session() as s:
@@ -1320,11 +1455,28 @@ def run_project(project_id: int):
                     ex.source_meta = meta
                 bibles[cn] = meta["bible"]
 
-        s.query(jobs_db.Script).filter(jobs_db.Script.project_id == project_id).delete()
+        existing_scripts = {
+            int(sc.episode_id or 1): sc for sc in s.scalars(select(jobs_db.Script).where(
+                jobs_db.Script.project_id == project_id)).all()
+        }
+        existing_shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id)).all()
+        protected_eps = set()
+        if not reset_shots:
+            for sh in existing_shots:
+                if _shot_has_real_media(sh):
+                    protected_eps.add(int(sh.episode_id or 1))
+            for ep_no, sc in existing_scripts.items():
+                if (sc.structure or {}).get("real_llm"):
+                    protected_eps.add(ep_no)
+
         shots_all = []
         total_eps = p.episodes or 6
         ep1_meta = {"real_llm": False, "usage": {}, "elapsed_ms": 0}
         for _ep in range(1, total_eps + 1):
+            if _ep in protected_eps and _ep in existing_scripts:
+                # 已有 AI 精写剧本或已付费关键帧/视频/配音的分集受保护，运行流水线绝不静默覆盖
+                continue
             # 性能与成本保护：先导集 Ep1 走真实大模型（含原著精准章节+爆款配方+单次同步提取角色圣经），
             # 其余集秒出结构骨架；后续任何集数可在剧本页点「AI 精写本集」按需调用
             if _ep == 1:
@@ -1341,7 +1493,8 @@ def run_project(project_id: int):
                         _record_usage(s, "text", "script_ep1", (proj_cfg.get("text") or {}).get("model", ""),
                                       project_id=project_id, episode_id=1,
                                       usage=ep1_meta["usage"], elapsed_ms=ep1_meta["elapsed_ms"])
-                except Exception:  # noqa: BLE001
+                except Exception as _e:  # noqa: BLE001
+                    ep1_meta["fallback_reason"] = str(_e)[:200]
                     ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=1)
                 if ol.get("extracted_characters"):
                     bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
@@ -1354,12 +1507,15 @@ def run_project(project_id: int):
                        "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}
             if _ep == 1:
                 st_meta.update(ep1_meta)
+            s.query(jobs_db.Script).filter(
+                jobs_db.Script.project_id == project_id,
+                jobs_db.Script.episode_id == _ep).delete()
             s.add(jobs_db.Script(project_id=project_id, episode_id=_ep, form=ol["form"],
                                  scenes=ol["scenes"], structure=st_meta))
+            _delete_shots_cascade(s, project_id, episode_id=_ep)
             for _sh in make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect):
                 _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
 
-        s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == project_id).delete()
         for sh in shots_all:
             s.add(jobs_db.Shot(project_id=project_id, episode_id=sh.get("episode_id", 1),
                   **{k: sh[k] for k in
@@ -1367,6 +1523,7 @@ def run_project(project_id: int):
                   continuity=sh.get("continuity", {})))
         s.commit()
     result["llm_metrics"] = ep1_meta
+    result["protected_episodes"] = sorted(protected_eps)
     return result
 
 
@@ -1423,9 +1580,7 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         shot_count = 0
         if sync_shots:
             aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
-            s.query(jobs_db.Shot).filter(
-                jobs_db.Shot.project_id == project_id,
-                jobs_db.Shot.episode_id == ep).delete()
+            _delete_shots_cascade(s, project_id, episode_id=ep)
             new_shots = make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect)
             for sh in new_shots:
                 s.add(jobs_db.Shot(project_id=project_id, episode_id=ep,
@@ -1440,8 +1595,8 @@ def rewrite_episode_script(project_id: int, body: dict = None):
 
 
 @app.post("/api/dramas/{project_id}/shots/generate")
-def gen_shots(project_id: int):
-    """从剧本派生分镜表（M4）：每个场次 1–3 镜，落库。"""
+def gen_shots(project_id: int, episode: Optional[int] = None, force: bool = False):
+    """从库中已有剧本本地派生分镜表（M4，0 模型费用）：默认保护已有真实媒体的分集，级联清理候选。"""
     from film.script import generate as m2gen
     from film.storyboard import make_shotlist, validate_shot
     from film.suppliers import adapter as sup_adapter
@@ -1449,25 +1604,45 @@ def gen_shots(project_id: int):
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-        ol, _ = m2gen.generate_outline(p.logline, sup_adapter.make_adapter("text", _project_model_config(project_id).get("text", {})), episode=1)
-        shots_all = []
-        for _ep in range(1, (p.episodes or 6) + 1):
-            for _sh in make_shotlist(ol, ["主角", "配角"]):
-                _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
-        shots = shots_all
-        for sh in shots:
-            v = validate_shot(sh)
-            if v:
-                raise HTTPException(status_code=422, detail=v)
-        # 清旧、写新
-        s.query(jobs_db.Shot).filter(jobs_db.Shot.project_id == project_id).delete()
-        for sh in shots:
-            s.add(jobs_db.Shot(project_id=project_id, episode_id=sh.get("episode_id", 1),
-                  **{k: sh[k] for k in
-                  ("shot_no","scene_no","size","angle","move","duration","characters","dialogue","prompt","status")},
-                  continuity=sh.get("continuity", {})))
+        bibles, _ = _project_character_maps(s, project_id)
+        char_names = list(bibles.keys()) or ["主角", "配角"]
+        is_short = (p.episode_seconds or 1800) <= 300
+        aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
+        existing_scripts = {
+            int(sc.episode_id or 1): sc for sc in s.scalars(select(jobs_db.Script).where(
+                jobs_db.Script.project_id == project_id)).all()
+        }
+        mock_ad = sup_adapter.MockProvider("text")
+        target_eps = [episode] if episode is not None else list(range(1, (p.episodes or 6) + 1))
+        written = 0
+        skipped_eps = []
+        for _ep in target_eps:
+            if not force:
+                ep_shots = s.scalars(select(jobs_db.Shot).where(
+                    jobs_db.Shot.project_id == project_id,
+                    jobs_db.Shot.episode_id == _ep)).all()
+                if any(_shot_has_real_media(x) for x in ep_shots):
+                    skipped_eps.append(_ep)
+                    continue
+            sc = existing_scripts.get(_ep)
+            if sc is not None and sc.scenes:
+                ol = {"form": sc.form, "scenes": sc.scenes}
+            else:
+                ol, _ = m2gen.generate_outline(p.logline, mock_ad, episode=_ep)
+            ep_new = make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect)
+            for sh in ep_new:
+                v = validate_shot(sh)
+                if v:
+                    raise HTTPException(status_code=422, detail=v)
+            _delete_shots_cascade(s, project_id, episode_id=_ep)
+            for sh in ep_new:
+                s.add(jobs_db.Shot(project_id=project_id, episode_id=_ep,
+                      **{k: sh[k] for k in
+                      ("shot_no","scene_no","size","angle","move","duration","characters","dialogue","prompt","status")},
+                      continuity=sh.get("continuity", {})))
+                written += 1
         s.commit()
-    return {"count": len(shots)}
+    return {"count": written, "skipped_episodes": skipped_eps}
 
 
 @app.get("/api/dramas/{project_id}/episodes")
@@ -1501,24 +1676,28 @@ def list_shots(project_id: int, episode: int = None):
 
 @app.post("/api/dramas/{project_id}/shots/batch")
 def batch_shots(project_id: int, body: dict):
-    """批量生成所选镜头关键帧（已配图像模型时自动挂载角色定妆参考图调真实供应商，否则走离线 Mock）。"""
+    """批量生成所选镜头关键帧（限定 project_id，逐镜独立落库，自动持久化媒体防过期）。"""
     from film.suppliers import adapter as sup_adapter
     ids = body.get("shot_ids") or []
     img_cfg = _project_model_config(project_id).get("image", {})
     img_ad = sup_adapter.make_adapter("image", img_cfg)
     real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+    generated = 0
+    failed = []
     with Session() as s:
         _, portraits = _project_character_maps(s, project_id)
-        rows = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.id.in_(ids))).all()
+        rows = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.id.in_(ids))).all()
         for r in rows:
             if real_mode:
-                refs = [portraits[cn] for cn in (r.characters or []) if portraits.get(cn)]
+                refs = [media_cache.resolve_for_provider(portraits[cn])
+                        for cn in (r.characters or []) if portraits.get(cn)]
                 try:
-                    base_prompt = r.prompt or ("镜头 %d" % r.shot_no)
-                    safe_prompt = base_prompt + "，原创虚构面孔，非真人明星或知名影视演员肖像"
+                    safe_prompt = _apply_safety_prompt(r.prompt or ("镜头 %d" % r.shot_no))
                     sub = img_ad.submit({"prompt": safe_prompt,
                                          "reference_images": refs, "n": 1})
-                    url = sub.get("url")
+                    url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
                     r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
                     r.status = "已生成"
                     _record_usage(s, "image", "shot_batch", img_cfg.get("model", ""),
@@ -1526,13 +1705,17 @@ def batch_shots(project_id: int, body: dict):
                                   usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
                                   elapsed_ms=sub.get("elapsed_ms") or 0)
                     s.commit()
+                    generated += 1
                 except Exception as e:  # noqa: BLE001
-                    raise HTTPException(status_code=502, detail="镜头 %d 生图失败：%s" % (r.shot_no, e))
+                    if len(rows) == 1:
+                        raise HTTPException(status_code=502, detail="镜头 %d 生图失败：%s" % (r.shot_no, e))
+                    failed.append({"shot_id": r.id, "shot_no": r.shot_no, "error": str(e)[:200]})
             else:
                 r.status = "已生成"
                 r.image_key = "mock/shot_%d.png" % r.shot_no
                 s.commit()
-    return {"generated": len(rows), "real": real_mode}
+                generated += 1
+    return {"generated": generated, "failed": failed, "real": real_mode}
 
 
 @app.put("/api/shots/{shot_id}")
@@ -1571,14 +1754,16 @@ def gen_shot_video(shot_id: int, body: dict = None):
         vid_cfg = _project_model_config(sh.project_id).get("video", {})
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
-        prompt = (body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip()
+        prompt = _apply_safety_prompt((body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip())
         refs = []
-        if sh.image_key and str(sh.image_key).startswith(("http://", "https://")):
-            refs.append(sh.image_key)
+        if media_cache.is_media_url(sh.image_key):
+            refs.append(media_cache.resolve_for_provider(sh.image_key))
         _, portraits = _project_character_maps(s, sh.project_id)
         for cn in (sh.characters or []):
-            if portraits.get(cn) and portraits[cn] not in refs:
-                refs.append(portraits[cn])
+            if portraits.get(cn):
+                resolved = media_cache.resolve_for_provider(portraits[cn])
+                if resolved not in refs:
+                    refs.append(resolved)
         cont = dict(sh.continuity or {})
         if real_mode:
             dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
@@ -1586,14 +1771,21 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 sub = vid_ad.submit({"prompt": prompt, "reference_images": refs, "duration": dur})
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
+            import time as _time
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
             cont["video_model"] = vid_cfg.get("model") or ""
+            cont["video_duration_req"] = dur
+            cont["video_submitted_at"] = _time.time()
+            cont["usage_logged"] = False
+            cont.pop("video_error", None)
+            cont.pop("video_url", None)
         else:
             cont["video_task_id"] = "mock:shot_%d" % sh.shot_no
             cont["video_status"] = "已完成"
             cont["video_url"] = "mock/shot_%d.mp4" % sh.shot_no
             cont["video_model"] = "演示数据"
+            cont.pop("video_error", None)
         sh.continuity = cont
         s.commit()
     return {"shot_id": shot_id, "status": cont["video_status"],
@@ -1625,13 +1817,18 @@ def refresh_shot_video(shot_id: int):
             cont["video_status"] = "已完成"
             cont.pop("video_error", None)
             if q.get("url"):
-                cont["video_url"] = q["url"]
+                cont.setdefault("source_video_url", q["url"])
+                cont["video_url"] = media_cache.persist_remote_media(q["url"], kind="video", default_ext=".mp4")
             if not cont.get("usage_logged"):
+                import time as _time
                 cont["usage_logged"] = True
+                billed_sec = (q.get("usage") or {}).get("video_duration") or cont.get("video_duration_req") or max(5, sh.duration or 5)
+                sub_at = cont.get("video_submitted_at")
+                el_ms = int((_time.time() - float(sub_at)) * 1000) if sub_at else 0
                 _record_usage(s, "video", "shot_video", cont.get("video_model") or "",
                               project_id=sh.project_id, episode_id=sh.episode_id,
                               usage=q.get("usage"),
-                              video_seconds=(q.get("usage") or {}).get("video_duration") or (sh.duration or 5))
+                              video_seconds=billed_sec, elapsed_ms=max(0, el_ms))
         elif q.get("status") == "failed":
             cont["video_status"] = "失败"
             raw = q.get("raw") or {}
@@ -1678,7 +1875,9 @@ def gen_shot_voice(shot_id: int, body: dict = None):
                 sub = tts_ad.submit({"prompt": text, "voice": voice or "longanlingxin"})
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
-            cont["voice_url"] = sub.get("url") or ""
+            raw_voice_url = sub.get("url") or ""
+            cont["source_voice_url"] = raw_voice_url
+            cont["voice_url"] = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
             cont["voice_status"] = "已完成"
             _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
                           project_id=sh.project_id, episode_id=sh.episode_id,
@@ -1718,11 +1917,13 @@ def gen_candidates(shot_id: int):
         rnd = random.Random(shot_id)
         urls = []
         if real_mode:
-            refs = [portraits[cn] for cn in (sh.characters or []) if portraits.get(cn)]
+            refs = [media_cache.resolve_for_provider(portraits[cn])
+                    for cn in (sh.characters or []) if portraits.get(cn)]
             try:
-                sub = img_ad.submit({"prompt": sh.prompt or ("镜头 %d" % sh.shot_no),
+                sub = img_ad.submit({"prompt": _apply_safety_prompt(sh.prompt or ("镜头 %d" % sh.shot_no)),
                                      "reference_images": refs, "n": 2})
-                urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
+                raw_urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
+                urls = [media_cache.persist_remote_media(u, kind="image", default_ext=".png") for u in raw_urls]
                 _record_usage(s, "image", "shot_candidates", img_cfg.get("model", ""),
                               project_id=sh.project_id, episode_id=sh.episode_id,
                               usage=sub.get("usage"), image_count=sub.get("image_count") or len(urls) or 1,
@@ -1849,7 +2050,9 @@ def playground_generate(body: dict):
                 payload["voice"] = body["voice"]
             sub = ad.submit(payload)
             if sub.get("status") == "done" and sub.get("url"):
-                key = sub["url"]
+                _mk = "audio" if sup_kind == "tts" else ("video" if sup_kind == "video" else "image")
+                _ext = ".mp3" if _mk == "audio" else (".mp4" if _mk == "video" else ".png")
+                key = media_cache.persist_remote_media(sub["url"], kind=_mk, default_ext=_ext)
                 status = "已完成"
             elif sub.get("task_id") and sub.get("status") == "submitted":
                 key = "task:%s" % sub["task_id"]
@@ -1899,7 +2102,9 @@ def playground_refresh(task_id: int):
             was_done = (t.status == "已完成")
             t.status = "已完成"
             if q.get("url"):
-                t.result_key = q["url"]
+                _mk = "video" if sup_kind == "video" else ("audio" if sup_kind == "tts" else "image")
+                _ext = ".mp4" if _mk == "video" else (".mp3" if _mk == "audio" else ".png")
+                t.result_key = media_cache.persist_remote_media(q["url"], kind=_mk, default_ext=_ext)
             if not was_done:
                 _record_usage(s, sup_kind, "playground_" + t.kind, t.model or "",
                               usage=q.get("usage"),
@@ -3372,15 +3577,19 @@ def cost_dashboard(project_id: int):
 
 
 @app.get("/api/dramas/{project_id}/screenplay")
-def screenplay(project_id: int):
-    """从场次生成可读剧本（INT./EXT. 场景 + 动作/目标-冲突-结果行）。"""
+def screenplay(project_id: int, episode: int = 1):
+    """从指定分集场次生成可读剧本（INT./EXT. 场景 + 动作/目标-冲突-结果行）。"""
     with Session() as s:
         sc = s.scalars(select(jobs_db.Script).where(
-            jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.id.desc())).first()
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == episode).order_by(jobs_db.Script.id.desc())).first()
+        if sc is None:
+            sc = s.scalars(select(jobs_db.Script).where(
+                jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.id.desc())).first()
         p = s.get(jobs_db.Project, project_id)
     if sc is None or not sc.scenes:
         raise HTTPException(status_code=404, detail="无剧本")
-    lines = ["《%s》 剧本" % (p.title if p else ""), ""]
+    lines = ["《%s》 第 %d 集剧本" % (p.title if p else "", int(sc.episode_id or episode)), ""]
     for i, x in enumerate(sc.scenes, 1):
         loc = "INT." if x.get("number", 0) % 2 else "EXT."
         lines.append("%s 场景 %d — %s" % (loc, x.get("number", i), x.get("event", "")))
@@ -3469,6 +3678,19 @@ def update_character(project_id: int, char_id: int, body: dict):
             "portrait_url": meta.get("portrait_url") or "", "bible": bib}
 
 
+@app.delete("/api/dramas/{project_id}/characters/{char_id}")
+def delete_character(project_id: int, char_id: int):
+    """删除项目中的占位或冗余角色。"""
+    with Session() as s:
+        c = s.get(jobs_db.Character, char_id)
+        if c is None or c.project_id != project_id:
+            raise HTTPException(status_code=404, detail="角色不存在")
+        name = c.name
+        s.delete(c)
+        s.commit()
+    return {"deleted": char_id, "name": name}
+
+
 @app.post("/api/dramas/{project_id}/characters/{char_id}/portrait")
 def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
     """基于角色圣经调真实图像模型（如 Wan 2.7 Image Pro）生成三视图/定妆照并锁定。"""
@@ -3482,7 +3704,7 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
             raise HTTPException(status_code=404, detail="角色不存在")
         meta = dict(c.source_meta or {})
         bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(c.name)
-        prompt = (body.get("prompt") or m3ch.compile_anchor_prompt(bib, view=view)).strip()
+        prompt = _apply_safety_prompt((body.get("prompt") or m3ch.compile_anchor_prompt(bib, view=view)).strip())
         img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         if real_mode:
@@ -3490,7 +3712,9 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                 sub = img_ad.submit({"prompt": prompt, "n": 1})
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
-            url = sub.get("url") or ""
+            raw_url = sub.get("url") or ""
+            meta["source_portrait_url"] = raw_url
+            url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png")
             _record_usage(s, "image", "character_portrait",
                           (_project_model_config(project_id).get("image") or {}).get("model", ""),
                           project_id=project_id, usage=sub.get("usage"),

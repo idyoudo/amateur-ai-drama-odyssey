@@ -5,23 +5,39 @@
 - 所有适配器用 httpx；无凭据时由 make_adapter 返回 MockProvider（见 adapter.py）。
 依据：PRD/M17.5-F02（屏蔽各供应商差异）、C-13。
 """
+import random
 import time
 
 
 class ProviderError(Exception):
-    """供应商调用失败（携带可重试性）。"""
+    """供应商调用失败（携带可重试性与可选 Retry-After 秒数）。"""
 
-    def __init__(self, message, retryable=True):
+    def __init__(self, message, retryable=True, retry_after=None):
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 def _join(base, path):
     return base.rstrip("/") + path
 
 
+def _parse_retry_after(resp):
+    try:
+        v = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+        return max(0.5, min(30.0, float(v))) if v else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_connect_only_exc(exc):
+    """仅建连阶段异常可安全重试；ReadTimeout 可能服务端已执行，付费提交绝不盲目双发。"""
+    name = type(exc).__name__
+    return name in ("ConnectTimeout", "ConnectError", "RemoteProtocolError", "PoolTimeout")
+
+
 def _with_retry(fn, retries=2, base_delay=1.5):
-    """对可重试异常（网络超时/429/5xx）做指数退避重试；4xx 客户端错误立即失败不浪费额度。"""
+    """对可重试异常（建连超时/429/5xx）做指数退避+抖动重试；4xx 与 ReadTimeout 不重复付费。"""
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -30,7 +46,8 @@ def _with_retry(fn, retries=2, base_delay=1.5):
             last_err = e
             if not e.retryable or attempt >= retries:
                 raise
-            time.sleep(base_delay * (2 ** attempt))
+            delay = e.retry_after if e.retry_after is not None else (base_delay * (2 ** attempt) + random.uniform(0, 0.4))
+            time.sleep(delay)
     raise last_err
 
 
@@ -45,7 +62,11 @@ class OpenAICompatText:
     def submit(self, payload):
         import httpx
         url = _join(self.api_url, "/chat/completions")
-        body = {"model": self.model, "messages": [{"role": "user", "content": payload.get("prompt", "")}]}
+        msgs = []
+        if payload.get("system_prompt"):
+            msgs.append({"role": "system", "content": payload["system_prompt"]})
+        msgs.append({"role": "user", "content": payload.get("prompt", "")})
+        body = {"model": self.model, "messages": msgs}
         if payload.get("enable_thinking") is False:
             body["enable_thinking"] = False
         if payload.get("json_mode"):
@@ -274,9 +295,9 @@ class DashScopeImageProvider:
                 r = httpx.post(url, json=body, timeout=self.timeout,
                                headers={"Authorization": "Bearer " + self.api_key})
             except Exception as e:  # noqa: BLE001
-                raise ProviderError("百炼图像请求失败：%s" % e, retryable=True)
+                raise ProviderError("百炼图像请求失败：%s" % e, retryable=_is_connect_only_exc(e))
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("百炼图像供应商 %d" % r.status_code, retryable=True)
+                raise ProviderError("百炼图像供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
             if r.status_code >= 400:
                 raise ProviderError("百炼图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
@@ -334,9 +355,9 @@ class DashScopeVideoProvider:
                                headers={"Authorization": "Bearer " + self.api_key,
                                         "X-DashScope-Async": "enable"})
             except Exception as e:  # noqa: BLE001
-                raise ProviderError("百炼视频提交失败：%s" % e, retryable=True)
+                raise ProviderError("百炼视频提交失败：%s" % e, retryable=_is_connect_only_exc(e))
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("百炼视频供应商 %d" % r.status_code, retryable=True)
+                raise ProviderError("百炼视频供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
             if r.status_code >= 400:
                 raise ProviderError("百炼视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
@@ -347,13 +368,24 @@ class DashScopeVideoProvider:
     def query(self, task_id):
         import httpx
         url = _join(self.api_url, "/tasks/%s" % task_id)
-        r = httpx.get(url, timeout=self.timeout, headers={"Authorization": "Bearer " + self.api_key})
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("百炼视频查询 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("百炼视频查询 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        body_json = r.json()
-        out = (body_json.get("output") or {})
+
+        def _do():
+            try:
+                r = httpx.get(url, timeout=self.timeout, headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("百炼视频查询网络失败：%s" % e, retryable=True)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("百炼视频查询 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+            if r.status_code >= 400:
+                raise ProviderError("百炼视频查询 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        body_json = _with_retry(_do, retries=2)
+        out = dict(body_json.get("output") or {})
+        if not out.get("code") and body_json.get("code"):
+            out["code"] = body_json.get("code")
+        if not out.get("message") and body_json.get("message"):
+            out["message"] = body_json.get("message")
         st = str(out.get("task_status") or "RUNNING").upper()
         if st == "SUCCEEDED":
             status = "done"
@@ -405,9 +437,9 @@ class DashScopeTTSProvider:
                 r = httpx.post(url, json=body, timeout=self.timeout,
                                headers={"Authorization": "Bearer " + self.api_key})
             except Exception as e:  # noqa: BLE001
-                raise ProviderError("百炼语音请求失败：%s" % e, retryable=True)
+                raise ProviderError("百炼语音请求失败：%s" % e, retryable=_is_connect_only_exc(e))
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("百炼语音供应商 %d" % r.status_code, retryable=True)
+                raise ProviderError("百炼语音供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
             if r.status_code >= 400:
                 raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
