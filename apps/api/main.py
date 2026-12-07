@@ -17,6 +17,7 @@ from film import formats as fmt
 from film import hits as hits_mod
 from film import marketing as marketing_mod
 from film import novels as novel_parser
+from film import safety as safety_mod
 from film import subtitles as subtitle_mod
 from film.jobs import db as jobs_db
 from film.projects import project as proj_mod
@@ -1440,10 +1441,9 @@ def _project_character_maps(s, project_id):
     return bibles, portraits
 
 
-def _apply_safety_prompt(prompt):
-    """剥离内部工程参考槽位词并统一追加原创虚构面孔防肖像风控词，降低触发 FaceDetectionSuspect 概率。"""
-    import re as _re
-    p = _re.sub(r"参考槽位：@[^，,]+[，,]?\s*", "", str(prompt or "")).strip(" ，,")
+def _apply_safety_prompt(prompt, characters=None, character_bibles=None):
+    """剥离内部工程参考槽位词与易撞脸知名 IP 人名，统一追加原创虚构面孔防肖像风控词。"""
+    p = safety_mod.scrub_ip_names(prompt, characters=characters, character_bibles=character_bibles)
     guard = "原创虚构面孔，非真人明星或知名影视演员肖像"
     if guard in p:
         return p
@@ -1922,6 +1922,124 @@ def refresh_shot_video(shot_id: int):
         s.commit()
     return {"shot_id": shot_id, "status": cont.get("video_status"),
             "video_url": cont.get("video_url"), "error": cont.get("video_error")}
+
+
+@app.get("/api/safe-style-presets")
+def list_safe_style_presets():
+    """返回 AI 防撞脸视觉风格预设列表（供 FaceDetectionSuspect 一键选风格重生使用）。"""
+    return {"presets": safety_mod.SAFE_STYLE_PRESETS}
+
+
+@app.post("/api/shots/{shot_id}/safe-regenerate")
+def safe_regenerate_shot(shot_id: int, body: dict = None):
+    """AI 一键防撞脸重生：选风格 -> AI 自动去 IP 人名改写安全提示词 -> 无旧脸参考重抽关键帧 -> 自动重提交视频。"""
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    style_key = str(body.get("style_key") or "guoman_3d").strip()
+    custom_hint = str(body.get("custom_hint") or "").strip()
+    use_ai_rewrite = bool(body.get("use_ai_rewrite", True))
+    regen_img = bool(body.get("regenerate_image", True))
+    regen_vid = bool(body.get("regenerate_video", True))
+    preset = safety_mod.get_style_preset(style_key)
+
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        proj_cfg = _project_model_config(sh.project_id)
+        bibles, _ = _project_character_maps(s, sh.project_id)
+
+        text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {})) if use_ai_rewrite else None
+        safe_prompt, ai_rewritten, rw_usage, rw_ms = safety_mod.de_celebrity_prompt(
+            sh.prompt or ("镜头 %d" % sh.shot_no),
+            characters=sh.characters or [],
+            character_bibles=bibles,
+            style_key=preset["key"],
+            custom_hint=custom_hint,
+            text_adapter=text_ad,
+        )
+        sh.prompt = safe_prompt
+        cont = dict(sh.continuity or {})
+        cont["safe_style"] = preset["key"]
+        if ai_rewritten and rw_usage:
+            _record_usage(s, "text", "safe_prompt_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
+                          project_id=sh.project_id, episode_id=sh.episode_id,
+                          usage=rw_usage, elapsed_ms=rw_ms)
+        sh.continuity = cont
+        s.commit()
+
+        # 第 2 步：不带易撞脸旧定妆参考图，以全新原创风格重抽关键帧
+        img_cfg = proj_cfg.get("image", {})
+        img_ad = sup_adapter.make_adapter("image", img_cfg)
+        real_img = not isinstance(img_ad, sup_adapter.MockProvider)
+        if regen_img:
+            if real_img:
+                try:
+                    sub = img_ad.submit({"prompt": safe_prompt, "reference_images": [], "n": 1})
+                except Exception as e:  # noqa: BLE001
+                    emsg = str(e)
+                    if "Arrearage" in emsg or "overdue" in emsg.lower():
+                        raise HTTPException(status_code=402, detail="百炼账号余额/套餐额度不足（Arrearage）。已保存 AI 防撞脸安全提示词，充值后点重试即可立即生成。")
+                    raise HTTPException(status_code=502, detail="防撞脸重抽关键帧失败：%s" % emsg)
+                url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
+                sh.image_key = url or ("mock/shot_%d_safe.png" % sh.shot_no)
+                sh.status = "已生成"
+                _record_usage(s, "image", "safe_regen_image", img_cfg.get("model", ""),
+                              project_id=sh.project_id, episode_id=sh.episode_id,
+                              usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
+                              elapsed_ms=sub.get("elapsed_ms") or 0)
+            else:
+                sh.image_key = "mock/shot_%d_safe.png" % sh.shot_no
+                sh.status = "已生成"
+            s.commit()
+
+        # 第 3 步：用新关键帧与安全提示词立即重提交视频
+        vid_cfg = proj_cfg.get("video", {})
+        vid_ad = sup_adapter.make_adapter("video", vid_cfg)
+        real_vid = not isinstance(vid_ad, sup_adapter.MockProvider)
+        if regen_vid:
+            cont = dict(sh.continuity or {})
+            if real_vid:
+                refs = [media_cache.resolve_for_provider(sh.image_key)] if media_cache.is_media_url(sh.image_key) else []
+                dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
+                try:
+                    vsub = vid_ad.submit({"prompt": safe_prompt, "reference_images": refs, "duration": dur})
+                except Exception as e:  # noqa: BLE001
+                    emsg = str(e)
+                    if "Arrearage" in emsg or "overdue" in emsg.lower():
+                        raise HTTPException(status_code=402, detail="百炼账号余额/套餐额度不足（Arrearage）。安全提示词与新关键帧已保存，充值后即可提交视频。")
+                    raise HTTPException(status_code=502, detail="防撞脸重提交视频失败：%s" % emsg)
+                import time as _time
+                cont["video_task_id"] = vsub.get("task_id")
+                cont["video_status"] = "生成中"
+                cont["video_model"] = vid_cfg.get("model") or ""
+                cont["video_duration_req"] = dur
+                cont["video_submitted_at"] = _time.time()
+                cont["usage_logged"] = False
+                cont.pop("video_error", None)
+                cont.pop("video_url", None)
+            else:
+                cont["video_task_id"] = "mock:safe_%d" % sh.shot_no
+                cont["video_status"] = "已完成"
+                cont["video_url"] = "mock/shot_%d_safe.mp4" % sh.shot_no
+                cont["video_model"] = "演示数据"
+                cont.pop("video_error", None)
+            sh.continuity = cont
+            s.commit()
+
+        return {
+            "shot_id": sh.id,
+            "shot_no": sh.shot_no,
+            "style_key": preset["key"],
+            "style_label": preset["label"],
+            "ai_rewritten": ai_rewritten,
+            "safe_prompt": sh.prompt,
+            "image_key": sh.image_key,
+            "video_status": (sh.continuity or {}).get("video_status") or "未生成",
+            "video_task_id": (sh.continuity or {}).get("video_task_id"),
+            "video_url": (sh.continuity or {}).get("video_url"),
+            "real": real_img or real_vid,
+        }
 
 
 @app.post("/api/shots/{shot_id}/voice")

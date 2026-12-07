@@ -1442,6 +1442,7 @@ async function renderMediaGallery() {
   const withImg = shots.filter(s => isMediaUrl(s.image_key));
   const withVideo = shots.filter(s => isMediaUrl((s.continuity || {}).video_url));
   const pendingVideo = shots.filter(s => (s.continuity || {}).video_status === "生成中");
+  const failedShots = shots.filter(s => (s.continuity || {}).video_status === "失败");
   const withVoice = shots.filter(s => isMediaUrl((s.continuity || {}).voice_url));
   const vPct = shots.length ? Math.round(withVideo.length / shots.length * 100) : 0;
   const aPct = shots.length ? Math.round(withVoice.length / shots.length * 100) : 0;
@@ -1543,12 +1544,13 @@ async function renderMediaGallery() {
   const shotListSection = shots.length
     ? `<div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 10px;flex-wrap:wrap;gap:8px">
         <h3 style="margin:0;font-size:var(--fs-table)">第 ${CUR_EP} 集全部分镜视频与配音清单（${shots.length} 镜）</h3>
-        <div style="display:flex;gap:8px">
-          ${pendingVideo.length ? `<button class="btn sm" onclick="refreshAllPendingVideos()">刷新 ${pendingVideo.length} 个渲染中视频</button>` : ""}
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${failedShots.length ? `<button class="btn sm" onclick="openSafeRegenFailed()">${ico("sparkle")} 一键 AI 防撞脸选风格重生（${failedShots.length} 镜）</button>` : ""}
+          ${pendingVideo.length ? `<button class="btn ghost sm" onclick="refreshAllPendingVideos()">刷新 ${pendingVideo.length} 个渲染中视频</button>` : ""}
         </div>
       </div>
       <div class="card" style="padding:0;margin-bottom:16px"><div class="table-scroll"><table>
-        <thead><tr><th>镜头</th><th>关键帧</th><th>视频状态</th><th>台词配音</th><th>台词/画面概要</th><th>操作</th></tr></thead>
+        <thead><tr><th>镜头</th><th>关键帧</th><th style="min-width:210px">视频状态</th><th>台词配音</th><th style="max-width:220px">台词/画面概要</th><th style="text-align:right">操作</th></tr></thead>
         <tbody>${shots.map(s => {
           const cont = s.continuity || {};
           const hasImg = isMediaUrl(s.image_key);
@@ -1559,15 +1561,17 @@ async function renderMediaGallery() {
           const vPillCls = vSt === "生成中" ? "gold" : (vSt === "失败" ? "bad" : (hasV ? "ok" : ""));
           const vPillTxt = vSt === "生成中" ? "云端渲染中" : (vSt === "失败" ? "生成失败" : (hasV ? "已完成" : "待生视频"));
           return `<tr>
-            <td><b>镜 ${s.shot_no}</b> <span class="muted">场 ${s.scene_no} · ${s.duration}s</span></td>
-            <td><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有图" : "待出图"}</span></td>
-            <td><span class="pill ${vPillCls}" style="font-size:11px">${vPillTxt}</span>
-              ${vErr ? `<div style="color:var(--bad);font-size:11px;margin-top:4px;max-width:220px;line-height:1.45">${esc(vErr)}</div>` : ""}</td>
-            <td>${hasA ? `<audio src="${esc(cont.voice_url)}" controls style="height:28px;max-width:170px"></audio>` : `<span class="muted" style="font-size:11px">未配音</span>`}</td>
-            <td class="muted" style="max-width:240px;font-size:12px">${esc((s.dialogue || s.prompt || "—").slice(0, 48))}</td>
-            <td style="white-space:nowrap">
+            <td style="white-space:nowrap"><b>镜 ${s.shot_no}</b> <span class="muted">场 ${s.scene_no} · ${s.duration}s</span></td>
+            <td style="white-space:nowrap"><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有图" : "待出图"}</span></td>
+            <td style="min-width:210px;max-width:270px;white-space:normal">
+              <span class="pill ${vPillCls}" style="font-size:11px">${vPillTxt}</span>
+              ${vErr ? `<div style="color:var(--bad);font-size:11px;margin-top:4px;line-height:1.45;white-space:normal;word-break:break-word">${esc(vErr)}</div>` : ""}</td>
+            <td style="white-space:nowrap">${hasA ? `<audio src="${esc(cont.voice_url)}" controls style="height:28px;max-width:160px"></audio>` : `<span class="muted" style="font-size:11px">未配音</span>`}</td>
+            <td class="muted" style="max-width:220px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.dialogue || s.prompt || "")}">${esc((s.dialogue || s.prompt || "—").slice(0, 42))}</td>
+            <td style="white-space:nowrap;text-align:right">
               ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${s.id}')">刷新</button> ` : ""}
-              <button class="btn ${hasV ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "查看/重试" : (hasV ? "重做" : "生视频/配音")}</button>
+              ${vSt === "失败" ? `<button class="btn sm" onclick="openSafeRegenModal([{id:${s.id},shot_no:${s.shot_no}}])">${ico("sparkle")} AI防撞脸重生</button> ` : ""}
+              <button class="btn ${hasV || vSt === "失败" ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "导演台" : (hasV ? "重做" : "生视频/配音")}</button>
             </td>
           </tr>`;
         }).join("")}</tbody></table></div></div>`
@@ -1894,12 +1898,15 @@ async function sbOpen(shotId, shotNo) {
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;flex-wrap:wrap;gap:8px">
         <b style="font-size:var(--fs-table)">② 图生视频（Wan 3.0 · 原生音频） <span class="pill ${vSt==="已完成"?"ok":(vSt==="生成中"?"gold":(vSt==="失败"?"bad":""))}">${esc(vSt)}</span></b>
-        <div style="display:flex;gap:8px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${shotId}')">刷新视频状态</button>` : ""}
+          <button class="btn ghost sm" onclick="openSafeRegenModal([{id:${sh.id},shot_no:${sh.shot_no}}])">${ico("sparkle")} AI 选风格防撞脸重生</button>
           <button class="btn sm" id="btn_svid" onclick="genShotVideo('${shotId}', ${sh.shot_no})">${ico("film")} 用当前关键帧生视频</button>
         </div>
       </div>
-      ${cont.video_error ? `<div style="color:var(--bad);font-size:var(--fs-sm);margin-bottom:10px;padding:8px 10px;border:1px solid var(--bad);border-radius:8px">${esc(cont.video_error)}</div>` : ""}
+      ${cont.video_error ? `<div style="color:var(--bad);font-size:var(--fs-sm);margin-bottom:10px;padding:10px 12px;border:1px solid var(--bad);border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="flex:1;min-width:200px;line-height:1.5">${esc(cont.video_error)}</span>
+        <button class="btn sm" onclick="openSafeRegenModal([{id:${sh.id},shot_no:${sh.shot_no}}])">${ico("sparkle")} 一键 AI 选风格修复</button></div>` : ""}
       ${vIsUrl ? `<div style="margin-bottom:12px"><video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:320px;border-radius:8px;background:#000"></video>
         <div style="margin-top:6px"><a class="btn ghost sm" href="${esc(vUrl)}" target="_blank">下载本镜视频 MP4</a></div></div>`
         : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">${vSt === "生成中" ? "视频正在云端渲染（约 1–2 分钟），稍后点「刷新视频状态」。" : "选好关键帧后，点击「用当前关键帧生视频」即可直出动态视频。"}</div>`}
@@ -1918,6 +1925,132 @@ function closeModal() { $$(".modal").forEach(m => m.remove()); }
 function refreshShotView() {
   if (CUR.stage === "M5 摄影") return renderMediaGallery();
   return renderStoryboard();
+}
+async function openSafeRegenFailed() {
+  try {
+    const shots = await api("/api/dramas/" + CUR.id + "/shots?episode=" + CUR_EP);
+    const failed = shots.filter(s => (s.continuity || {}).video_status === "失败");
+    if (!failed.length) return toast("本集没有失败镜头");
+    openSafeRegenModal(failed.map(s => ({ id: s.id, shot_no: s.shot_no })));
+  } catch (e) { toast("读取镜头失败：" + e.message); }
+}
+async function openSafeRegenModal(items) {
+  if (!items || !items.length) return;
+  let presets = [
+    { key: "guoman_3d", label: "东方现代国漫 3D 电影风（推荐）", badge: "通过率最高", desc: "追光/深海级 3D 国漫电影 CG 渲染，全新原创东亚虚构角色建模，彻底规避真人演员撞脸。" },
+    { key: "anime_cyber", label: "暗黑赛博二次元电影风", badge: "风格鲜明", desc: "高细节电影级二次元动画，赛璐璐戏剧光影，悬疑奇幻氛围强且零真人撞脸风险。" },
+    { key: "east_asian_original", label: "东方现代写实 · 原创素颜面孔", badge: "保留写实", desc: "保留都市写实电影感，但将人物彻底重构为普通原创东亚青年/中年面孔，避开欧美知名演员。" },
+    { key: "stylized_25d", label: "2.5D 厚涂插画电影风", badge: "高质感", desc: "电影级 2.5D 半厚涂数字绘画质感，光影层次极强，适合奇幻/悬疑短剧大片感。" },
+  ];
+  try {
+    const d = await api("/api/safe-style-presets");
+    if (d && Array.isArray(d.presets) && d.presets.length) presets = d.presets;
+  } catch (e) {}
+
+  let picked = presets[0].key;
+  const labelShots = items.length === 1 ? `镜 ${items[0].shot_no}` : `${items.length} 个风控失败镜头（${items.map(x => "镜" + x.shot_no).join("、")}）`;
+  const m = document.createElement("div");
+  m.className = "modal";
+  m.id = "saferegen_" + Date.now();
+  m.innerHTML = `<div class="box" style="max-width:620px">
+    <div class="mhead"><h2>✨ AI 防撞脸选风格并自动重生</h2><button class="btn ghost sm" id="sr_x">取消</button></div>
+    <div class="mbody">
+      <div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px;line-height:1.6">
+        目标：<b>${esc(labelShots)}</b>。系统将自动剥离易触发演员肖像风控的知名 IP 人名，用你选中的风格由 AI 重写安全提示词，并自动重抽无撞脸关键帧、重新提交视频。
+      </div>
+      <div style="font-size:var(--fs-meta);color:var(--dim);margin-bottom:8px">第 1 步：选择防撞脸视觉风格（点击切换）</div>
+      <div id="sr_presets" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;margin-bottom:14px">
+        ${presets.map(pr => `<div class="card click sr-opt" data-key="${esc(pr.key)}" style="padding:10px 12px;${pr.key === picked ? "border-color:var(--accent);background:var(--surface-3)" : ""}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+            <b style="font-size:var(--fs-sm)">${esc(pr.label)}</b>
+            <span class="pill ${pr.key === "guoman_3d" ? "ok" : ""}" style="font-size:10px">${esc(pr.badge || "")}</span>
+          </div>
+          <div class="muted" style="font-size:11px;line-height:1.5">${esc(pr.desc)}</div>
+        </div>`).join("")}
+      </div>
+      <div class="stack" style="gap:10px;margin-bottom:14px">
+        <label class="fld"><small>导演补充要求（可选，如：黑发少年戴银边眼镜、雨夜霓虹街景）</small>
+          <input id="sr_hint" placeholder="留空则按原剧情动作与所选画风由 AI 自动生成"></label>
+        <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:var(--fs-sm)">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="sr_ai" checked style="width:auto;margin:0"> AI 智能重写提示词（自动脱敏 IP 人名）</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="sr_img" checked style="width:auto;margin:0"> 自动重抽防撞脸新关键帧</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="sr_vid" checked style="width:auto;margin:0"> 出图后立即重提交视频</label>
+        </div>
+      </div>
+      <div id="sr_status" class="muted" style="font-size:var(--fs-sm);margin-bottom:12px"></div>
+      <div style="display:flex;gap:10px;justify-content:flex-end">
+        <button class="btn ghost" id="sr_cancel">取消</button>
+        <button class="btn" id="sr_go">${ico("sparkle")} 确认由 AI 自动生成（${items.length} 镜）</button>
+      </div>
+    </div></div>`;
+  document.body.appendChild(m);
+  const closeSelf = () => m.remove();
+  m.querySelector("#sr_x").onclick = closeSelf;
+  m.querySelector("#sr_cancel").onclick = closeSelf;
+  m.onclick = (e) => { if (e.target === m) closeSelf(); };
+  m.querySelectorAll(".sr-opt").forEach(el => {
+    el.onclick = () => {
+      picked = el.dataset.key;
+      m.querySelectorAll(".sr-opt").forEach(o => {
+        const on = o.dataset.key === picked;
+        o.style.borderColor = on ? "var(--accent)" : "";
+        o.style.background = on ? "var(--surface-3)" : "";
+      });
+    };
+  });
+  m.querySelector("#sr_go").onclick = async () => {
+    const goBtn = m.querySelector("#sr_go");
+    const stEl = m.querySelector("#sr_status");
+    const body = {
+      style_key: picked,
+      custom_hint: (m.querySelector("#sr_hint").value || "").trim(),
+      use_ai_rewrite: m.querySelector("#sr_ai").checked,
+      regenerate_image: m.querySelector("#sr_img").checked,
+      regenerate_video: m.querySelector("#sr_vid").checked,
+    };
+    goBtn.disabled = true;
+    let ok = 0, fail = 0, firstErr = "";
+    const t0 = Date.now();
+    const tick = setInterval(() => {
+      goBtn.textContent = `AI 自动生成中（${ok + fail}/${items.length} · ${Math.round((Date.now() - t0) / 1000)}s）…`;
+    }, 500);
+    let idx = 0;
+    const conc = Math.min(2, items.length);
+    const worker = async () => {
+      while (idx < items.length) {
+        const it = items[idx++];
+        stEl.textContent = `正在处理 镜 ${it.shot_no}（重写安全提示词 → 重抽关键帧 → 提交视频）…`;
+        try {
+          await api(`/api/shots/${it.id}/safe-regenerate`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body), timeoutMs: 240000,
+          });
+          ok += 1;
+        } catch (e) {
+          fail += 1;
+          if (!firstErr) firstErr = (e && e.message) ? e.message : String(e);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: conc }, worker));
+    clearInterval(tick);
+    if (fail && !ok) {
+      goBtn.disabled = false;
+      goBtn.innerHTML = `${ico("sparkle")} 重试（${items.length} 镜）`;
+      stEl.style.color = "var(--bad)";
+      stEl.textContent = firstErr;
+      toast(firstErr);
+      return;
+    }
+    closeSelf();
+    toast(fail ? `已完成 ${ok} 镜，${fail} 镜失败（${firstErr.slice(0, 50)}）` : `全部 ${ok} 镜已完成防撞脸重生并提交视频！`);
+    const wasSbOpen = !!$("#sbmodal");
+    if (wasSbOpen && items.length === 1) { closeModal(); refreshShotView(); await sbOpen(items[0].id, items[0].shot_no); }
+    else { refreshShotView(); }
+  };
 }
 async function saveShotEdit(shotId) {
   try {
