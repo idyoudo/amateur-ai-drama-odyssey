@@ -86,6 +86,17 @@ check("空输入回退 None", _parse_llm_outline("") is None)
 check("code fence 中的 JSON 可解析", _parse_llm_outline("```json\n" + fake + "\n```") is not None)
 p_short = script_gen.build_script_prompt("废骨少年逆袭", mode="short_drama", genre="玄幻", formula="极端反差/打脸", characters=["林渊"], memory_context="第1集被逐出家族", episode=2)
 check("商业短剧编剧提示词含黄金3秒与配方", "黄金3秒" in p_short and "极端反差/打脸" in p_short and "第 2 集" in p_short)
+# 单次 LLM 输出同步提取角色圣经 + 补齐漏拍
+_combo = _j.dumps({
+    "characters": [{"name": "哈利·波特", "archetype": "逆袭少年", "appearance": "乱黑发翠绿眼闪电疤"}],
+    "scenes": [{"number": i + 1, "event": "事件%d" % (i + 1), "goal": "g", "conflict": "c",
+                "result": "r", "beats": ["Opening Image"], "characters": ["哈利·波特"], "dialogue_sample": "你是谁？"}
+               for i in range(12)],
+})
+ol_c = _parse_llm_outline(_combo)
+check("解析角色圣经并自动补齐15拍", ol_c is not None and outline.validate_outline(ol_c) == []
+      and ol_c["extracted_characters"][0]["name"] == "哈利·波特"
+      and ol_c["scenes"][0]["dialogue_sample"] == "你是谁？")
 
 # ---------------- 汇总 ----------------
 total = _total[0]

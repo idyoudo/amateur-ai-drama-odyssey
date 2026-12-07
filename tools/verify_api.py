@@ -137,6 +137,9 @@ d = r.json()
 check("导入小说立项 200", r.status_code == 200 and d["source_meta"].get("novel_id") == novel_id)
 check("导入小说来源字段", d["source_meta"].get("filename") == "测试小说.txt"
       and d["source_meta"].get("chapters") == 3)
+_imp_pid = d["id"]
+r_imp_run = client.post("/api/dramas/%d/run" % _imp_pid, headers=H)
+check("导入小说项目运行流水线 200（真实读 Novel.text）", r_imp_run.status_code == 200 and len(r_imp_run.json()["stages"]) == 19)
 
 # ---------------- 入队 + 幂等 ----------------
 r1 = client.post("/api/drama-jobs", headers=H, json={"project_id": "p1", "type": "shot_video",

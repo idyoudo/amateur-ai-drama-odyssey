@@ -68,10 +68,27 @@ except adapters.ProviderError as e:
 # 文本 5xx → 可重试
 with_httpx(FakeHttpx(post_map={"chat/completions": FakeResp(503)}))
 try:
-    adapters.OpenAICompatText("k", "https://api.x/v1", "m").submit({"prompt": "x"})
+    adapters.OpenAICompatText("k", "https://api.x/v1", "m", max_retries=0).submit({"prompt": "x"})
     check("文本 5xx 抛错", False)
 except adapters.ProviderError as e:
     check("文本 5xx 可重试", e.retryable is True)
+
+# 自动重试（首次 503 → 二次 200 成功）
+_retry_state = {"n": 0}
+class RetryHttpx(FakeHttpx):
+    def post(self, url, json=None, timeout=None, headers=None):
+        _retry_state["n"] += 1
+        if _retry_state["n"] == 1:
+            return FakeResp(503, text="busy")
+        return FakeResp(200, {"choices": [{"message": {"content": "recovered"}}], "usage": {"total_tokens": 42}})
+with_httpx(RetryHttpx())
+_orig_sleep = adapters.time.sleep
+adapters.time.sleep = lambda _s: None
+try:
+    rr = adapters.OpenAICompatText("k", "https://api.x/v1", "m", max_retries=2).submit({"prompt": "hi"})
+    check("5xx 自动重试成功", rr["status"] == "done" and _retry_state["n"] == 2 and rr["usage"]["total_tokens"] == 42)
+finally:
+    adapters.time.sleep = _orig_sleep
 
 # 图像
 with_httpx(FakeHttpx(post_map={"images/generations": FakeResp(200, {"data": [{"url": "https://img/1.png"}]})}))

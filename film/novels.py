@@ -10,6 +10,28 @@ CHAPTER_RE = re.compile(
     re.I | re.M,
 )
 AUTHOR_RE = re.compile(r"(?:作\s*者|Author)\s*[:：]\s*(.+)")
+SYNOPSIS_RE = re.compile(r"(?:【\s*(?:内容简介|简介|故事简介)\s*】|(?:内容简介|简介)\s*[:：])\s*\n?(.+)")
+
+
+def extract_chapter_slice(text, episode=1, total_episodes=1, max_chars=2200):
+    """按章节精确抽取第 episode 集对应的原著文本（无章节标记时按比例切分，控制 token 上限）。"""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    matches = list(CHAPTER_RE.finditer(text))
+    if matches:
+        n_ch = len(matches)
+        ep = max(1, int(episode or 1))
+        tot = max(1, int(total_episodes or 1))
+        ch_start = min(n_ch - 1, int((ep - 1) * n_ch / float(tot)))
+        ch_end = min(n_ch, max(ch_start + 1, int(ep * n_ch / float(tot))))
+        s_pos = matches[ch_start].start()
+        e_pos = matches[ch_end].start() if ch_end < n_ch else len(text)
+        return text[s_pos:e_pos].strip()[:max_chars]
+    tot = max(1, int(total_episodes or 1))
+    chunk = max(max_chars, len(text) // tot)
+    start = min(max(0, (max(1, int(episode or 1)) - 1) * chunk), max(0, len(text) - max_chars))
+    return text[start:start + max_chars].strip()
 
 
 def decode_bytes(data):
@@ -65,14 +87,19 @@ def parse_novel(text, filename=""):
 
     logline = ""
     first_chapter = CHAPTER_RE.search(text)
+    preamble = text[:first_chapter.start()] if first_chapter else text[:1200]
+    syn_m = SYNOPSIS_RE.search(preamble)
+    if syn_m:
+        logline = " ".join(syn_m.group(1).split())[:180]
     body = text[first_chapter.end():] if first_chapter else text
-    for para in re.split(r"\n\s*\n", body):
-        p = " ".join(para.split())
-        if not p or p == title or AUTHOR_RE.search(p) or CHAPTER_RE.match(p):
-            continue
-        if len(p) >= 20:
-            logline = p[:120]
-            break
+    if not logline:
+        for para in re.split(r"\n\s*\n", body):
+            p = " ".join(para.split())
+            if not p or p == title or AUTHOR_RE.search(p) or CHAPTER_RE.match(p):
+                continue
+            if len(p) >= 20:
+                logline = p[:120]
+                break
 
     start = 0
     if first_chapter:

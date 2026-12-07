@@ -50,17 +50,19 @@ def make_shotlist(outline, characters=None, character_bibles=None, art_style="",
             else:
                 role_idx = min(j, len(_DRAMATIC_ROLES) - 1)
                 size, angle, move, dur, beat_note = _DRAMATIC_ROLES[role_idx]
-            char = characters[(sc["number"] + j) % len(characters)]
+            scene_chars = sc.get("characters") if isinstance(sc.get("characters"), list) and sc.get("characters") else characters
+            char = scene_chars[(sc["number"] + j) % len(scene_chars)] if scene_chars else ""
             ref_slots = ["@%s" % char] if char else []
             bib = bibles.get(char) or {}
             vis = bib.get("visual") or {}
             anchor_desc = vis.get("appearance") or ""
+            costume_desc = vis.get("costume") or ""
             action_text = _scene_action_text(sc, j)
             prompt_parts = []
             if ref_slots:
                 prompt_parts.append("参考槽位：%s" % " ".join(ref_slots))
             if anchor_desc:
-                prompt_parts.append("角色锁定：%s" % anchor_desc)
+                prompt_parts.append("角色锁定：%s%s" % (anchor_desc, ("，" + costume_desc) if costume_desc else ""))
             prompt_parts.append("%s, %s, %s" % (size, angle, move))
             prompt_parts.append("%s镜头（%s）" % ("人物" if char else "空镜", beat_note))
             prompt_parts.append(action_text)
@@ -72,7 +74,7 @@ def make_shotlist(outline, characters=None, character_bibles=None, art_style="",
             # 连续性字段（剧本监督标准 E-57）：屏幕运动方向 / 视线 / 时间 / 参考槽位 / 口型省钱策略
             entry = "left" if (sc["number"] + j) % 2 == 0 else "right"
             exit_side = "right" if entry == "left" else "left"  # 左入右出
-            dialogue = (sc.get("dialogue_sample") or "") if j == 1 else ""
+            dialogue = (sc.get("dialogue_sample") or "") if (j == 1 or n == 1) else ""
             lipsync_needed = bool(dialogue) and size in ("MCU", "CU") and angle != "over_shoulder"
             shots.append({
                 "shot_no": no, "scene_no": sc["number"],

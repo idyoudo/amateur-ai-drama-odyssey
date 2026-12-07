@@ -1008,18 +1008,63 @@ def update_project(project_id: int, body: UpdateProject):
 
 
 def _novel_excerpt_for_episode(s, p, episode=1):
-    """若项目源自小说导入，按集号抽取原著对应段落作为编剧上下文（上限 800 字）。"""
+    """若项目源自小说导入，按章节精确抽取第 episode 集对应的原著文本（控制 token 上限 ≤2200 字）。"""
     nid = (p.source_meta or {}).get("novel_id")
     if not nid:
         return ""
     nov = s.get(jobs_db.Novel, int(nid))
-    if nov is None or not nov.content:
+    if nov is None or not nov.text:
         return ""
-    txt = nov.content
-    total_eps = max(1, int(p.episodes or 1))
-    chunk = max(800, len(txt) // total_eps)
-    start = min(max(0, (episode - 1) * chunk), max(0, len(txt) - 800))
-    return " ".join(txt[start:start + 900].split())[:800]
+    return novel_parser.extract_chapter_slice(
+        nov.text, episode=episode, total_episodes=max(1, int(p.episodes or 1)), max_chars=2200)
+
+
+def _sync_extracted_characters(s, project_id, extracted_chars):
+    """把大模型从原著提取的真实角色圣经同步落库（仅替换无真实定妆图的占位「主角/配角」）。"""
+    from film.casting import character as m3ch
+    if not extracted_chars:
+        return _project_character_maps(s, project_id)
+    existing = s.scalars(select(jobs_db.Character).where(
+        jobs_db.Character.project_id == project_id)).all()
+    # 若只剩默认占位角色且尚未生成真实定妆图，清理占位角色改用原著真实角色
+    for c in list(existing):
+        meta = c.source_meta or {}
+        if c.name in ("主角", "配角") and not str(meta.get("portrait_url") or "").startswith("http"):
+            s.delete(c)
+            existing.remove(c)
+    s.flush()
+    by_name = {c.name: c for c in existing}
+    for ec in extracted_chars:
+        name = str(ec.get("name") or "").strip()[:64]
+        if not name:
+            continue
+        voice = str(ec.get("voice_key") or "longanlingxin").strip()
+        if voice not in ("longanlingxin", "longanlufeng"):
+            voice = "longanlingxin"
+        bib = m3ch.build_character_bible(
+            name,
+            archetype=str(ec.get("archetype") or "核心角色"),
+            flaw_contrast=str(ec.get("flaw_contrast") or "外冷内热"),
+            obsession=str(ec.get("obsession") or "突破困境"),
+            speech_style=str(ec.get("speech_style") or "短句有锋芒"),
+            appearance=str(ec.get("appearance") or "轮廓立体、极具辨识度"),
+            costume=str(ec.get("costume") or "固定主色调服装"),
+            signature_prop=str(ec.get("signature_prop") or "标志性随身物件"),
+        )
+        cur = by_name.get(name)
+        if cur is None:
+            s.add(jobs_db.Character(
+                project_id=project_id, name=name, voice_key=voice,
+                anchors=["front", "side", "full_body"], status="待定妆",
+                source_meta={"bible": bib}))
+        else:
+            meta = dict(cur.source_meta or {})
+            meta["bible"] = bib
+            cur.source_meta = meta
+            if not cur.voice_key or cur.voice_key == "v1":
+                cur.voice_key = voice
+    s.flush()
+    return _project_character_maps(s, project_id)
 
 
 def _project_character_maps(s, project_id):
@@ -1099,26 +1144,35 @@ def run_project(project_id: int):
         s.query(jobs_db.Script).filter(jobs_db.Script.project_id == project_id).delete()
         shots_all = []
         total_eps = p.episodes or 6
+        ep1_meta = {"real_llm": False, "usage": {}, "elapsed_ms": 0}
         for _ep in range(1, total_eps + 1):
-            # 性能与成本保护：先导集 Ep1 走真实大模型（含小说正文+爆款配方），其余集秒出结构骨架；
-            # 后续任何集数可在剧本页点「AI 精写本集」按需调用 qwen4-max
+            # 性能与成本保护：先导集 Ep1 走真实大模型（含原著精准章节+爆款配方+单次同步提取角色圣经），
+            # 其余集秒出结构骨架；后续任何集数可在剧本页点「AI 精写本集」按需调用
             if _ep == 1:
                 excerpt = _novel_excerpt_for_episode(s, p, 1)
                 try:
-                    ol, _ = m2gen.generate_outline(
+                    ol, cp1 = m2gen.generate_outline(
                         p.logline, real_text_ad, episode=1, mode=script_mode,
                         genre=p.genre or "", formula=formula_name,
                         characters=char_names, memory_context=excerpt)
+                    ep1_meta = {"real_llm": bool(cp1.get("real_llm")),
+                                "usage": cp1.get("usage") or {},
+                                "elapsed_ms": cp1.get("elapsed_ms") or 0}
                 except Exception:  # noqa: BLE001
                     ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=1)
+                if ol.get("extracted_characters"):
+                    bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
+                    char_names = list(bibles.keys()) or char_names
             else:
                 ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=_ep)
             viol = m2out.validate_outline(ol)
+            st_meta = {"violations": viol, "beats_covered": 15,
+                       "truby": list(m2out.enums.TRUBY_NODES),
+                       "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}
+            if _ep == 1:
+                st_meta.update(ep1_meta)
             s.add(jobs_db.Script(project_id=project_id, episode_id=_ep, form=ol["form"],
-                                 scenes=ol["scenes"],
-                                 structure={"violations": viol, "beats_covered": 15,
-                                            "truby": list(m2out.enums.TRUBY_NODES),
-                                            "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}))
+                                 scenes=ol["scenes"], structure=st_meta))
             for _sh in make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect):
                 _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
 
@@ -1129,6 +1183,7 @@ def run_project(project_id: int):
                   ("shot_no","scene_no","size","angle","move","duration","characters","dialogue","prompt","status")},
                   continuity=sh.get("continuity", {})))
         s.commit()
+    result["llm_metrics"] = ep1_meta
     return result
 
 
@@ -1157,12 +1212,15 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         extra_note = (body.get("instruction") or "").strip()
         mem = (excerpt + ("\n导演补充要求：" + extra_note if extra_note else "")).strip()
         try:
-            ol, _ = m2gen.generate_outline(
+            ol, cp = m2gen.generate_outline(
                 p.logline, text_ad, episode=ep, mode=script_mode,
                 genre=p.genre or "", formula=formula_name,
                 characters=char_names, memory_context=mem)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="AI 精写剧本失败：%s" % e)
+        if ol.get("extracted_characters"):
+            bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
+            char_names = list(bibles.keys()) or char_names
         viol = m2out.validate_outline(ol)
         s.query(jobs_db.Script).filter(
             jobs_db.Script.project_id == project_id,
@@ -1171,7 +1229,10 @@ def rewrite_episode_script(project_id: int, body: dict = None):
                              scenes=ol["scenes"],
                              structure={"violations": viol, "beats_covered": 15,
                                         "truby": list(m2out.enums.TRUBY_NODES),
-                                        "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"]}))
+                                        "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"],
+                                        "real_llm": bool(cp.get("real_llm")),
+                                        "usage": cp.get("usage") or {},
+                                        "elapsed_ms": cp.get("elapsed_ms") or 0}))
         shot_count = 0
         if sync_shots:
             aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
@@ -1187,7 +1248,8 @@ def rewrite_episode_script(project_id: int, body: dict = None):
             shot_count = len(new_shots)
         s.commit()
     return {"episode": ep, "scenes": len(ol["scenes"]), "shots": shot_count,
-            "real": real_mode, "violations": viol}
+            "real": bool(cp.get("real_llm")), "usage": cp.get("usage") or {},
+            "elapsed_ms": cp.get("elapsed_ms") or 0, "violations": viol}
 
 
 @app.post("/api/dramas/{project_id}/shots/generate")

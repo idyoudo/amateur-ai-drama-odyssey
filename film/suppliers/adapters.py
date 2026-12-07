@@ -20,11 +20,27 @@ def _join(base, path):
     return base.rstrip("/") + path
 
 
-class OpenAICompatText:
-    """OpenAI 兼容文本生成（chat/completions）。"""
+def _with_retry(fn, retries=2, base_delay=1.5):
+    """对可重试异常（网络超时/429/5xx）做指数退避重试；4xx 客户端错误立即失败不浪费额度。"""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except ProviderError as e:
+            last_err = e
+            if not e.retryable or attempt >= retries:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
+    raise last_err
 
-    def __init__(self, api_key, api_url, model, timeout=60):
-        self.api_key, self.api_url, self.model, self.timeout = api_key, api_url, model, timeout
+
+class OpenAICompatText:
+    """OpenAI 兼容文本生成（chat/completions），内置重试、JSON 模式与 token 统计。"""
+
+    def __init__(self, api_key, api_url, model, timeout=120, max_retries=2):
+        self.api_key, self.api_url, self.model = api_key, api_url, model
+        self.timeout, self.max_retries = timeout, max_retries
+        self._cache = {}
 
     def submit(self, payload):
         import httpx
@@ -32,21 +48,35 @@ class OpenAICompatText:
         body = {"model": self.model, "messages": [{"role": "user", "content": payload.get("prompt", "")}]}
         if payload.get("enable_thinking") is False:
             body["enable_thinking"] = False
+        if payload.get("json_mode"):
+            body["response_format"] = {"type": "json_object"}
         if payload.get("max_tokens"):
             body["max_tokens"] = int(payload["max_tokens"])
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("文本请求失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("文本供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("文本供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        return {"task_id": "text-ok", "status": "done", "text": r.json()}
+
+        t0 = time.time()
+
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("文本请求失败：%s" % e, retryable=True)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("文本供应商 %d" % r.status_code, retryable=True)
+            if r.status_code >= 400:
+                raise ProviderError("文本供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        data = _with_retry(_do, retries=self.max_retries)
+        elapsed_ms = int((time.time() - t0) * 1000)
+        usage = data.get("usage") or {}
+        res = {"task_id": "text-ok", "status": "done", "text": data,
+               "usage": usage, "elapsed_ms": elapsed_ms}
+        self._cache["text-ok"] = res
+        return res
 
     def query(self, task_id):
-        return {"task_id": task_id, "status": "done"}
+        return self._cache.get(task_id) or {"task_id": task_id, "status": "done"}
 
     def download(self, result):
         return {"object_key": "text/response.json", "data": result.get("text")}
@@ -237,16 +267,19 @@ class DashScopeImageProvider:
         }
         if payload.get("size"):
             body["parameters"]["size"] = payload["size"]
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("百炼图像请求失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("百炼图像供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("百炼图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        data = r.json()
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("百炼图像请求失败：%s" % e, retryable=True)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("百炼图像供应商 %d" % r.status_code, retryable=True)
+            if r.status_code >= 400:
+                raise ProviderError("百炼图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        data = _with_retry(_do, retries=2)
         img_urls = []
         choices = (data.get("output") or {}).get("choices") or []
         for ch in choices:
@@ -289,17 +322,20 @@ class DashScopeVideoProvider:
             params["size"] = payload["size"]
         if params:
             body["parameters"] = params
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key,
-                                    "X-DashScope-Async": "enable"})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("百炼视频提交失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("百炼视频供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("百炼视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        out = (r.json().get("output") or {})
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key,
+                                        "X-DashScope-Async": "enable"})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("百炼视频提交失败：%s" % e, retryable=True)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("百炼视频供应商 %d" % r.status_code, retryable=True)
+            if r.status_code >= 400:
+                raise ProviderError("百炼视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        out = (_with_retry(_do, retries=2).get("output") or {})
         return {"task_id": out.get("task_id"), "status": "submitted"}
 
     def query(self, task_id):
@@ -354,16 +390,19 @@ class DashScopeTTSProvider:
                 "sample_rate": int(payload.get("sample_rate") or self.sample_rate),
             },
         }
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("百炼语音请求失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("百炼语音供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        audio = ((r.json().get("output") or {}).get("audio") or {})
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("百炼语音请求失败：%s" % e, retryable=True)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("百炼语音供应商 %d" % r.status_code, retryable=True)
+            if r.status_code >= 400:
+                raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        audio = ((_with_retry(_do, retries=2).get("output") or {}).get("audio") or {})
         return {"task_id": audio.get("id") or "ds-tts-ok", "status": "done", "url": audio.get("url")}
 
     def query(self, task_id):

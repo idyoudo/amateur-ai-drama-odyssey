@@ -6,20 +6,24 @@ from . import enums, outline
 
 
 PROMPT_TEMPLATE = (
-    "你是商业短剧首席编剧。请围绕故事核「%s」生成高质量单集 Step Outline，"
-    "输出严格 JSON：{\"scenes\":[{\"number\":1,\"event\":\"\",\"goal\":\"\",\"conflict\":\"\",\"result\":\"\","
-    "\"beats\":[\"Opening Image\"],\"hook\":\"\",\"dialogue_sample\":\"\"}]}。"
+    "你是商业短剧首席编剧。请围绕故事核「%s」生成高质量单集 Step Outline 与核心角色档案，"
+    "输出严格 JSON（禁止 Markdown 包裹）：\n"
+    "{\"characters\":[{\"name\":\"角色真名\",\"archetype\":\"人设标签\",\"flaw_contrast\":\"核心反差/缺陷\","
+    "\"obsession\":\"核心执念\",\"speech_style\":\"说话风格\",\"appearance\":\"固定外貌锚定词（年龄/五官/发型/特征）\","
+    "\"costume\":\"固定主色调服装\",\"signature_prop\":\"标志性道具\",\"voice_key\":\"longanlingxin或longanlufeng\"}],"
+    "\"scenes\":[{\"number\":1,\"event\":\"具体可拍画面事件\",\"goal\":\"角色本场目标\",\"conflict\":\"直接阻碍与冲突\","
+    "\"result\":\"场尾转折结果\",\"beats\":[\"Opening Image\"],\"characters\":[\"出场角色名\"],\"dialogue_sample\":\"≤18字核心强台词\"}]}\n"
     "硬性创作准则："
-    "1) 黄金3秒开局：第1场直接抛强冲突/反差画面，禁止慢热背景介绍；"
-    "2) 视觉化叙事：每场必须有可拍的具体动作与障碍，禁止大段心理独白和流水账；"
-    "3) 台词有潜台词：短句、带锋芒、符合角色性格，禁止播音腔和说教感；"
-    "4) 冲突递进与集尾断章：覆盖 Save the Cat 15 拍，场次三元（目标/冲突/结果）齐备，最后1场必留强悬念反转。"
-    "只输出合法 JSON，不要多余解释。")
+    "1) 紧扣提供的原著正文与角色真名，提取 2-4 名核心角色（绝对不要用「主角」「配角」泛称）；"
+    "2) 输出 12-15 场高密度快节奏场次，第 1 场黄金3秒直接抛强冲突画面，最后 1 场必留强悬念断章；"
+    "3) 视觉化动作替代心理独白，每场含 1 句有锋芒的短台词（≤18字），禁止播音腔和说教感；"
+    "4) 每场 beats 从 Save the Cat 15 拍英文原名中依次分配（Opening Image 到 Final Image 全部覆盖）。"
+    "只输出合法 JSON。")
 
 
 def build_script_prompt(logline, mode="half_hour", genre="", formula="",
                         characters=None, memory_context="", episode=1):
-    """编译带爆款节奏、角色设定与跨集记忆的商业编剧提示词。"""
+    """编译带爆款节奏、原著正文、角色设定与跨集记忆的商业编剧提示词。"""
     parts = [PROMPT_TEMPLATE % logline]
     extra = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
     if genre:
@@ -27,17 +31,39 @@ def build_script_prompt(logline, mode="half_hour", genre="", formula="",
     if formula:
         extra.append("优先遵循爆款叙事配方：%s。" % formula)
     if characters:
-        extra.append("核心角色设定：%s。" % "；".join(str(c) for c in characters[:6]))
+        real_chars = [str(c) for c in characters[:6] if str(c) not in ("主角", "配角")]
+        if real_chars:
+            extra.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
     if memory_context:
-        extra.append("前情连贯性记忆（不得违背既定设定与因果）：%s" % str(memory_context)[:600])
+        extra.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:2200])
     if mode == "short_drama":
-        extra.append("竖屏短剧强节奏约束：每场控制在15-25秒内完成一次情绪波动或反转，台词单句≤18字。")
-    parts.append(" ".join(extra))
+        extra.append("竖屏短剧强节奏约束：总计 12-15 场，每场 1-2 个强视觉动作，台词短促有力≤18字。")
+    parts.append("\n".join(extra))
     return "\n".join(parts)
 
 
+def _normalize_beats(scenes):
+    """保证合法 LLM 产出的场景列表覆盖全部 15 拍（防止模型翻译拍名或漏 1 拍导致整集真实剧本被丢弃）。"""
+    valid_set = set(enums.BEATS_15)
+    covered = set()
+    for sc in scenes:
+        cleaned = [b for b in (sc.get("beats") or []) if b in valid_set]
+        sc["beats"] = cleaned
+        covered.update(cleaned)
+    missing = [b for b in enums.BEATS_15 if b not in covered]
+    if missing and scenes:
+        n = len(scenes)
+        for idx, b in enumerate(missing):
+            pos = min(n - 1, int(idx * n / float(len(missing))))
+            if b not in scenes[pos]["beats"]:
+                scenes[pos]["beats"].append(b)
+    for i, sc in enumerate(scenes):
+        if not sc["beats"]:
+            sc["beats"] = [enums.BEATS_15[i % len(enums.BEATS_15)]]
+
+
 def _parse_llm_outline(text, episode=1):
-    """尝试解析 LLM 返回的 JSON outline；失败返回 None（回退 Mock）。"""
+    """尝试解析 LLM 返回的 JSON outline 与角色圣经；失败返回 None（回退 Mock）。"""
     import json as _json
     import re as _re
     if not text:
@@ -56,38 +82,73 @@ def _parse_llm_outline(text, episode=1):
     if not isinstance(scenes_raw, list) or not scenes_raw:
         return None
     scenes = []
-    for i, sc in enumerate(scenes_raw[:30], 1):
-        scenes.append(outline.make_scene(
+    for i, sc in enumerate(scenes_raw[:25], 1):
+        if not isinstance(sc, dict):
+            continue
+        item = outline.make_scene(
             sc.get("number", i), "SLUG", sc.get("event", "") or "事件 %d" % i,
             sc.get("goal", "") or "目标", sc.get("conflict", "") or "冲突",
-            sc.get("result", "") or "结果", sc.get("beats") or ["Opening Image"]))
-    return outline.make_outline("half_hour", scenes, 0.24, 0.50, 0.80, list(enums.TRUBY_NODES))
+            sc.get("result", "") or "结果", sc.get("beats") or ["Opening Image"])
+        if sc.get("dialogue_sample"):
+            item["dialogue_sample"] = str(sc["dialogue_sample"]).strip()
+        if sc.get("hook"):
+            item["hook"] = str(sc["hook"]).strip()
+        if isinstance(sc.get("characters"), list) and sc["characters"]:
+            item["characters"] = [str(c).strip() for c in sc["characters"] if str(c).strip()][:3]
+        scenes.append(item)
+    if not scenes:
+        return None
+    # 若 LLM 只给了少于 12 场（如 8-11 场），保留真实内容并补齐尾声节奏场以满足 half_hour 12 场下限
+    while len(scenes) < 12:
+        k = len(scenes) + 1
+        last = scenes[-1]
+        scenes.append(outline.make_scene(
+            k, "SLUG", "余波与悬念延伸（接场 %d）" % last["number"],
+            last["goal"], last["conflict"], last["result"], [enums.BEATS_15[(k - 1) % 15]]))
+    _normalize_beats(scenes)
+    ol = outline.make_outline("half_hour", scenes, 0.24, 0.50, 0.80, list(enums.TRUBY_NODES))
+    chars_raw = (data or {}).get("characters")
+    if isinstance(chars_raw, list) and chars_raw:
+        ol["extracted_characters"] = [c for c in chars_raw if isinstance(c, dict) and c.get("name")][:6]
+    return ol
 
 
 def generate_outline(logline, adapter, episode=1, mode="half_hour",
                      genre="", formula="", characters=None, memory_context=""):
     """调 LLM（或 Mock）生成 Step Outline，结构校验后返回 (outline, checkpoint)。
 
-    真实 LLM：解析其 JSON 输出为 outline；解析失败或 Mock：回退确定性 outline。
+    真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与 token 用量）；解析失败或 Mock：回退确定性 outline。
     结构不合规抛 ValueError（上游 worker 转 content_reject 失败，不自动重试）。
     """
     prompt = build_script_prompt(
         logline, mode=mode, genre=genre, formula=formula,
         characters=characters, memory_context=memory_context, episode=episode)
-    sub = adapter.submit({"prompt": prompt, "enable_thinking": False})
+    sub = adapter.submit({"prompt": prompt, "enable_thinking": False, "json_mode": True})
     result = adapter.query(sub["task_id"])
-    text = None
-    if isinstance(result, dict):
-        text = result.get("text") or result.get("data")
-        if isinstance(text, dict):
-            ch = text.get("choices")
-            if isinstance(ch, list) and ch:
-                text = (ch[0].get("message") or {}).get("content")
-    ol = _parse_llm_outline(text, episode) or _mock_outline(episode)
+    raw_resp = None
+    if isinstance(sub, dict) and (sub.get("text") or sub.get("data")):
+        raw_resp = sub.get("text") or sub.get("data")
+    elif isinstance(result, dict):
+        raw_resp = result.get("text") or result.get("data")
+    text = raw_resp
+    if isinstance(text, dict):
+        ch = text.get("choices")
+        if isinstance(ch, list) and ch:
+            text = (ch[0].get("message") or {}).get("content")
+    parsed = _parse_llm_outline(text, episode)
+    real_llm = parsed is not None
+    ol = parsed or _mock_outline(episode)
     violations = outline.validate_outline(ol)
     if violations:
         raise ValueError("生成的 outline 结构不合规：%s" % ";".join(violations))
-    checkpoint = {"produced_keys": [result.get("result", {}).get("object_key", "mock/outline")]}
+    usage = (sub.get("usage") if isinstance(sub, dict) else None) or {}
+    elapsed_ms = (sub.get("elapsed_ms") if isinstance(sub, dict) else 0) or 0
+    checkpoint = {
+        "produced_keys": [result.get("result", {}).get("object_key", "llm/outline" if real_llm else "mock/outline")],
+        "real_llm": real_llm,
+        "usage": usage,
+        "elapsed_ms": elapsed_ms,
+    }
     return ol, checkpoint
 
 
