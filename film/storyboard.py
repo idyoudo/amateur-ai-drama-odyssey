@@ -16,6 +16,48 @@ _SIZE_CYCLE = ("WS", "MS", "MCU", "CU", "MLS", "LS")
 _ANGLE_CYCLE = ("eye_level", "low", "high", "over_shoulder")
 _MOVE_CYCLE = ("固定", "推", "摇", "跟", "移")
 _DUR_CYCLE = (3, 4, 5, 2)
+_SIZE_ZH = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}
+_ANGLE_ZH = {"eye_level": "平视", "low": "低机位仰拍", "high": "高机位俯拍", "over_shoulder": "过肩镜头", "dutch": "倾斜构图"}
+
+
+def _match_mentioned_char(text, candidates):
+    """从事件/动作/台词文本中匹配首个真实提及的角色名（支持姓或名短匹配）。"""
+    txt = str(text or "")
+    if not txt or not candidates:
+        return ""
+    for cn in candidates:
+        if cn and cn in txt:
+            return cn
+    for cn in candidates:
+        short = cn.split("·")[0].strip() if "·" in cn else cn
+        if len(short) >= 2 and short in txt:
+            return cn
+    return ""
+
+
+def _pick_shot_character(sc, scene_chars, j, has_dialogue):
+    """按说话人与动作语义精准归属角色，避免张冠李戴。"""
+    if not scene_chars:
+        return ""
+    if has_dialogue:
+        sp = str(sc.get("speaker") or "").strip()
+        if sp:
+            for cn in scene_chars:
+                if sp == cn or sp in cn or cn in sp:
+                    return cn
+            return sp
+        m = _match_mentioned_char(
+            " ".join([str(sc.get("dialogue_sample") or ""), str(sc.get("conflict") or ""), str(sc.get("event") or "")]),
+            scene_chars,
+        )
+        if m:
+            return m
+        return scene_chars[0]
+    action_probe = str(sc.get("event") or "") if j == 0 else str(sc.get("result") or sc.get("conflict") or "")
+    m = _match_mentioned_char(action_probe, scene_chars)
+    if m:
+        return m
+    return scene_chars[(sc["number"] + j) % len(scene_chars)]
 
 
 def _scene_action_text(sc, slot_idx):
@@ -50,31 +92,29 @@ def make_shotlist(outline, characters=None, character_bibles=None, art_style="",
             else:
                 role_idx = min(j, len(_DRAMATIC_ROLES) - 1)
                 size, angle, move, dur, beat_note = _DRAMATIC_ROLES[role_idx]
+            dialogue = (sc.get("dialogue_sample") or "") if (j == 1 or n == 1) else ""
             scene_chars = sc.get("characters") if isinstance(sc.get("characters"), list) and sc.get("characters") else characters
-            char = scene_chars[(sc["number"] + j) % len(scene_chars)] if scene_chars else ""
+            char = _pick_shot_character(sc, scene_chars, j, bool(dialogue))
             ref_slots = ["@%s" % char] if char else []
             bib = bibles.get(char) or {}
             vis = bib.get("visual") or {}
             anchor_desc = vis.get("appearance") or ""
             costume_desc = vis.get("costume") or ""
+            eff_style = art_style or vis.get("art_style") or ""
             action_text = _scene_action_text(sc, j)
             prompt_parts = []
             if ref_slots:
                 prompt_parts.append("参考槽位：%s" % " ".join(ref_slots))
             if anchor_desc:
                 prompt_parts.append("角色锁定：%s%s" % (anchor_desc, ("，" + costume_desc) if costume_desc else ""))
-            prompt_parts.append("%s, %s, %s" % (size, angle, move))
-            prompt_parts.append("%s镜头（%s）" % ("人物" if char else "空镜", beat_note))
+            prompt_parts.append("%s，%s，%s运镜" % (_SIZE_ZH.get(size, size), _ANGLE_ZH.get(angle, angle), move))
             prompt_parts.append(action_text)
-            if aspect:
-                prompt_parts.append("构图：%s 安全框" % aspect)
-            if art_style:
-                prompt_parts.append("画风：%s" % art_style)
+            if eff_style:
+                prompt_parts.append("画风：%s" % eff_style)
             prompt = "，".join(prompt_parts)
             # 连续性字段（剧本监督标准 E-57）：屏幕运动方向 / 视线 / 时间 / 参考槽位 / 口型省钱策略
             entry = "left" if (sc["number"] + j) % 2 == 0 else "right"
             exit_side = "right" if entry == "left" else "left"  # 左入右出
-            dialogue = (sc.get("dialogue_sample") or "") if (j == 1 or n == 1) else ""
             lipsync_needed = bool(dialogue) and size in ("MCU", "CU") and angle != "over_shoulder"
             shots.append({
                 "shot_no": no, "scene_no": sc["number"],
@@ -86,6 +126,8 @@ def make_shotlist(outline, characters=None, character_bibles=None, art_style="",
                                "day_night": "day" if sc["number"] % 4 else "night",
                                "weather": "晴",
                                "ref_slots": ref_slots,
+                               "beat_note": beat_note,
+                               "aspect": aspect,
                                "lipsync_needed": lipsync_needed},
             })
     return shots

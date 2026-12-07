@@ -1052,14 +1052,23 @@ def _usage_summary(s, project_id=None):
     }
 
 
-def _project_progress_stats(s, p, run=None):
-    """计算单个项目的 5 阶段真实制作进度条、时间戳、规模属性与 Token 统计。"""
-    if run is None:
-        run = s.scalars(select(jobs_db.Run).where(
-            jobs_db.Run.project_id == p.id).order_by(jobs_db.Run.id.desc())).first()
-    scripts = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == p.id)).all()
-    chars = s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id == p.id)).all()
-    shots = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.project_id == p.id)).all()
+def _project_progress_stats(s, p, run=None, preloaded=None):
+    """计算单个项目的 5 阶段真实制作进度条、时间戳、规模属性与 Token 统计（支持批量预加载避免 N+1）。"""
+    if preloaded is not None:
+        if run is None:
+            run = preloaded.get("runs", {}).get(p.id)
+        scripts = preloaded.get("scripts", {}).get(p.id, [])
+        chars = preloaded.get("chars", {}).get(p.id, [])
+        shots = preloaded.get("shots", {}).get(p.id, [])
+        usage = preloaded.get("usage", {}).get(p.id)
+    else:
+        if run is None:
+            run = s.scalars(select(jobs_db.Run).where(
+                jobs_db.Run.project_id == p.id).order_by(jobs_db.Run.id.desc())).first()
+        scripts = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == p.id)).all()
+        chars = s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id == p.id)).all()
+        shots = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.project_id == p.id)).all()
+        usage = None
 
     total_eps = max(1, int(p.episodes or 6))
     scripts_n = len(scripts)
@@ -1107,7 +1116,8 @@ def _project_progress_stats(s, p, run=None):
     else:
         next_step = "点击「导出剪辑素材包」进剪映合成成片"
 
-    usage = _usage_summary(s, project_id=p.id)
+    if usage is None:
+        usage = _usage_summary(s, project_id=p.id)
     ep_sec = int(p.episode_seconds or (p.minutes or 30) * 60)
     formula = (hits_mod.formula_for_genre(p.genre or "") or {}).get("name", "")
     return {
@@ -1142,6 +1152,11 @@ def _project_progress_stats(s, p, run=None):
             "completion_tokens": usage["completion_tokens"],
             "cached_tokens": usage["cached_tokens"],
             "total_tokens": usage["total_tokens"],
+            "text_prompt_tokens": usage.get("text_prompt_tokens", 0),
+            "text_completion_tokens": usage.get("text_completion_tokens", 0),
+            "text_cached_tokens": usage.get("text_cached_tokens", 0),
+            "text_total_tokens": usage.get("text_total_tokens", 0),
+            "text_cache_hit_rate": usage.get("text_cache_hit_rate", 0.0),
             "cache_hit_rate": usage["cache_hit_rate"],
             "image_count": usage["image_count"],
             "video_seconds": usage["video_seconds"],
@@ -1149,6 +1164,52 @@ def _project_progress_stats(s, p, run=None):
             "total_elapsed_ms": usage["total_elapsed_ms"],
         },
     }
+
+
+def _batch_preload_project_stats(s, pids):
+    """一次 5 条固定批量 SQL 预加载全部项目统计数据，彻底消灭列表页 1+5N 查询风暴。"""
+    if not pids:
+        return {"runs": {}, "scripts": {}, "chars": {}, "shots": {}, "usage": {}}
+    runs_by = {}
+    for r in s.scalars(select(jobs_db.Run).where(jobs_db.Run.project_id.in_(pids)).order_by(jobs_db.Run.id.desc())).all():
+        runs_by.setdefault(r.project_id, r)
+    scripts_by = {}
+    for sc in s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id.in_(pids))).all():
+        scripts_by.setdefault(sc.project_id, []).append(sc)
+    chars_by = {}
+    for c in s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id.in_(pids))).all():
+        chars_by.setdefault(c.project_id, []).append(c)
+    shots_by = {}
+    for sh in s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.project_id.in_(pids))).all():
+        shots_by.setdefault(sh.project_id, []).append(sh)
+    usage_rows_by = {}
+    for u in s.scalars(select(jobs_db.UsageLog).where(jobs_db.UsageLog.project_id.in_(pids))).all():
+        usage_rows_by.setdefault(u.project_id, []).append(u)
+    usage_by = {}
+    for pid in pids:
+        urows = usage_rows_by.get(pid, [])
+        pt = sum(x.prompt_tokens or 0 for x in urows)
+        ct = sum(x.completion_tokens or 0 for x in urows)
+        cached = sum(x.cached_tokens or 0 for x in urows)
+        tt = sum(x.total_tokens or 0 for x in urows)
+        trows = [x for x in urows if x.kind == "text"]
+        tpt = sum(x.prompt_tokens or 0 for x in trows)
+        tct = sum(x.completion_tokens or 0 for x in trows)
+        tcached = sum(x.cached_tokens or 0 for x in trows)
+        ttt = sum(x.total_tokens or 0 for x in trows)
+        usage_by[pid] = {
+            "calls": len(urows),
+            "prompt_tokens": pt, "completion_tokens": ct, "cached_tokens": cached, "total_tokens": tt,
+            "text_prompt_tokens": tpt, "text_completion_tokens": tct,
+            "text_cached_tokens": tcached, "text_total_tokens": ttt,
+            "text_cache_hit_rate": round(tcached / tpt * 100, 1) if tpt else 0.0,
+            "cache_hit_rate": round(tcached / tpt * 100, 1) if tpt else (round(cached / pt * 100, 1) if pt else 0.0),
+            "image_count": sum(x.image_count or 0 for x in urows),
+            "video_seconds": round(sum(float(x.video_seconds or 0.0) for x in urows), 1),
+            "audio_chars": sum(x.audio_chars or 0 for x in urows),
+            "total_elapsed_ms": sum(x.elapsed_ms or 0 for x in urows),
+        }
+    return {"runs": runs_by, "scripts": scripts_by, "chars": chars_by, "shots": shots_by, "usage": usage_by}
 
 
 @app.get("/api/usage/summary")
@@ -1160,16 +1221,34 @@ def get_usage_summary(project_id: Optional[int] = None):
 
 @app.get("/api/dramas")
 def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: int = 0,
-                  sort: str = "id"):
-    out = []
+                  sort: str = "id", fields: Optional[str] = None):
+    needle = str(q or "").strip().lower()
     with Session() as s:
         rows = s.scalars(select(jobs_db.Project).order_by(jobs_db.Project.id.desc())).all()
+        if needle:
+            rows = [r for r in rows if needle in " ".join(
+                str(getattr(r, k, None) or "") for k in ("title", "logline", "genre", "platform", "status")).lower()]
+        if fields == "brief":
+            out = [{
+                "id": r.id, "title": r.title, "status": r.status,
+                "genre": r.genre, "platform": r.platform, "rating": r.rating,
+                "episodes": r.episodes, "minutes": r.minutes,
+            } for r in rows]
+            if sort == "title":
+                out.sort(key=lambda p: ((p.get("title") or ""), -(p.get("id") or 0)))
+            if limit is None:
+                return out
+            page, total, lim, off = _paginate(out, limit, offset)
+            return {"items": page, "total": total, "q": q or "", "limit": lim, "offset": off}
+
+        pids = [r.id for r in rows]
+        pre = _batch_preload_project_stats(s, pids)
+        out = []
         for r in rows:
-            run = s.scalars(select(jobs_db.Run).where(
-                jobs_db.Run.project_id == r.id).order_by(jobs_db.Run.id.desc())).first()
-            deliverable = bool(run and run.result.get("summary", {}).get("deliverable"))
+            run = pre["runs"].get(r.id)
+            deliverable = bool(run and (run.result or {}).get("summary", {}).get("deliverable"))
             lifecycle = _lifecycle_of(r.status, run is not None, deliverable)
-            ps = _project_progress_stats(s, r, run=run)
+            ps = _project_progress_stats(s, r, run=run, preloaded=pre)
             out.append({"id": r.id, "title": r.title, "logline": r.logline, "status": r.status,
                         "lifecycle": lifecycle, "genre": r.genre, "platform": r.platform,
                         "rating": r.rating, "style": r.style,
@@ -1178,7 +1257,7 @@ def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: 
                         "source_meta": r.source_meta or {},
                         "aspect": (r.delivery_spec or {}).get("master"),
                         "deliverable": deliverable,
-                        "stages_passed": (run.result.get("summary", {}).get("passed") if run else 0) or 0,
+                        "stages_passed": ((run.result or {}).get("summary", {}).get("passed") if run else 0) or 0,
                         "shots": ps["shots_total"],
                         **ps})
     if sort == "title":
@@ -1189,10 +1268,6 @@ def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: 
         out.sort(key=lambda p: (-(p.get("progress_pct") or 0), -(p.get("id") or 0)))
     if limit is None:
         return out
-    needle = str(q or "").strip().lower()
-    if needle:
-        out = [p for p in out if needle in " ".join(
-            str(p.get(k) or "") for k in ("title", "logline", "genre", "platform", "status")).lower()]
     page, total, lim, off = _paginate(out, limit, offset)
     return {"items": page, "total": total, "q": q or "",
             "limit": lim, "offset": off}
@@ -1366,8 +1441,9 @@ def _project_character_maps(s, project_id):
 
 
 def _apply_safety_prompt(prompt):
-    """统一追加原创虚构面孔防肖像风控词，降低 IP 改编触发 FaceDetectionSuspect 概率。"""
-    p = str(prompt or "").strip()
+    """剥离内部工程参考槽位词并统一追加原创虚构面孔防肖像风控词，降低触发 FaceDetectionSuspect 概率。"""
+    import re as _re
+    p = _re.sub(r"参考槽位：@[^，,]+[，,]?\s*", "", str(prompt or "")).strip(" ，,")
     guard = "原创虚构面孔，非真人明星或知名影视演员肖像"
     if guard in p:
         return p
@@ -1513,7 +1589,7 @@ def run_project(project_id: int, reset_shots: bool = False):
             s.add(jobs_db.Script(project_id=project_id, episode_id=_ep, form=ol["form"],
                                  scenes=ol["scenes"], structure=st_meta))
             _delete_shots_cascade(s, project_id, episode_id=_ep)
-            for _sh in make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect):
+            for _sh in make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect):
                 _sh = dict(_sh); _sh["episode_id"] = _ep; shots_all.append(_sh)
 
         for sh in shots_all:
@@ -1581,7 +1657,7 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         if sync_shots:
             aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
             _delete_shots_cascade(s, project_id, episode_id=ep)
-            new_shots = make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect)
+            new_shots = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
             for sh in new_shots:
                 s.add(jobs_db.Shot(project_id=project_id, episode_id=ep,
                       **{k: sh[k] for k in
@@ -1629,7 +1705,7 @@ def gen_shots(project_id: int, episode: Optional[int] = None, force: bool = Fals
                 ol = {"form": sc.form, "scenes": sc.scenes}
             else:
                 ol, _ = m2gen.generate_outline(p.logline, mock_ad, episode=_ep)
-            ep_new = make_shotlist(ol, char_names, character_bibles=bibles, aspect=aspect)
+            ep_new = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
             for sh in ep_new:
                 v = validate_shot(sh)
                 if v:
@@ -2261,10 +2337,9 @@ def notifications():
                           "title": "任务" + ("失败" if r.status == "failed" else ("待人工" if r.status == "waiting_human" else "重试耗尽")),
                           "detail": "%s · %s" % ((p.title if p else ""), r.type),
                           "link_project": r.project_id})
+        ran_pids = {r[0] for r in s.query(jobs_db.Run.project_id).distinct().all()}
         for pid, p in projs.items():
-            run = s.scalars(select(jobs_db.Run).where(
-                jobs_db.Run.project_id == pid).order_by(jobs_db.Run.id.desc())).first()
-            if run is None:
+            if pid not in ran_pids:
                 items.append({"type": "project", "severity": "warn", "title": "项目尚未运行流水线",
                               "detail": p.title, "link_project": pid})
     return {"items": items, "count": len(items)}
@@ -3483,7 +3558,6 @@ def get_memory(project_id: int):
             jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.episode_id)).all()
     m = memmod.make_memory()
     records = []
-    ad = sup_adapter.make_adapter("text", _project_model_config(project_id).get("text", {}))
     for sc in scripts:
         ol = {"form": sc.form, "scenes": sc.scenes or []}
         m = memmod.update_memory(m, sc.episode_id, ol,
@@ -3673,6 +3747,22 @@ def update_character(project_id: int, char_id: int, body: dict):
         bib["visual"] = vis
         meta["bible"] = bib
         c.source_meta = meta
+        # 同步最新角色外貌/服装到本项目尚未生成的分镜提示词（避免继续使用旧占位词）
+        app_txt = (vis.get("appearance") or "").strip()
+        cos_txt = (vis.get("costume") or "").strip()
+        if app_txt:
+            import re as _re
+            new_lock = "角色锁定：%s%s" % (app_txt, ("，" + cos_txt) if cos_txt else "")
+            pending_shots = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.status == "待生成")).all()
+            for sh in pending_shots:
+                if c.name in (sh.characters or []):
+                    old_p = str(sh.prompt or "")
+                    if "角色锁定：" in old_p:
+                        sh.prompt = _re.sub(r"角色锁定：[^，]+(?:，[^，]+)?(?=(?:，(?:WS|LS|MLS|MS|MCU|CU|ECU|全景|远景|中远景|中景|中近景|特写|大特写))|$)", new_lock, old_p, count=1)
+                    else:
+                        sh.prompt = new_lock + ("，" + old_p if old_p else "")
         s.commit()
     return {"id": c.id, "name": c.name, "voice_key": c.voice_key,
             "portrait_url": meta.get("portrait_url") or "", "bible": bib}

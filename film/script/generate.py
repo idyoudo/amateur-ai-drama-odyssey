@@ -12,34 +12,46 @@ PROMPT_TEMPLATE = (
     "\"obsession\":\"核心执念\",\"speech_style\":\"说话风格\",\"appearance\":\"固定外貌锚定词（年龄/五官/发型/特征）\","
     "\"costume\":\"固定主色调服装\",\"signature_prop\":\"标志性道具\",\"voice_key\":\"longanlingxin或longanlufeng\"}],"
     "\"scenes\":[{\"number\":1,\"event\":\"具体可拍画面事件\",\"goal\":\"角色本场目标\",\"conflict\":\"直接阻碍与冲突\","
-    "\"result\":\"场尾转折结果\",\"beats\":[\"Opening Image\"],\"characters\":[\"出场角色名\"],\"dialogue_sample\":\"≤18字核心强台词\"}]}\n"
+    "\"result\":\"场尾转折结果\",\"beats\":[\"Opening Image\"],\"characters\":[\"出场角色名\"],"
+    "\"speaker\":\"本场台词说话人真名\",\"dialogue_sample\":\"≤18字核心强台词\"}]}\n"
     "硬性创作准则："
     "1) 紧扣提供的原著正文与角色真名，提取 2-4 名核心角色（绝对不要用「主角」「配角」泛称）；"
     "2) 输出 12-15 场高密度快节奏场次，第 1 场黄金3秒直接抛强冲突画面，最后 1 场必留强悬念断章；"
-    "3) 视觉化动作替代心理独白，每场含 1 句有锋芒的短台词（≤18字），禁止播音腔和说教感；"
+    "3) 视觉化动作替代心理独白，每场含 1 句有锋芒的短台词（≤18字）且准确填写 speaker 说话人真名，禁止播音腔和说教感；"
     "4) 每场 beats 从 Save the Cat 15 拍英文原名中依次分配（Opening Image 到 Final Image 全部覆盖）。"
     "只输出合法 JSON。")
 
 
-def build_script_prompt(logline, mode="half_hour", genre="", formula="",
-                        characters=None, memory_context="", episode=1):
-    """编译带爆款节奏、原著正文、角色设定与跨集记忆的商业编剧提示词。"""
-    parts = [PROMPT_TEMPLATE % logline]
-    extra = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
+def build_script_messages(logline, mode="half_hour", genre="", formula="",
+                          characters=None, memory_context="", episode=1):
+    """拆分为固定 System（全剧不变，最大化 Qwen 前缀缓存命中）与动态 User（仅本集号与原著片段）。"""
+    sys_parts = [PROMPT_TEMPLATE % logline]
     if genre:
-        extra.append("题材：%s。" % genre)
+        sys_parts.append("题材：%s。" % genre)
     if formula:
-        extra.append("优先遵循爆款叙事配方：%s。" % formula)
+        sys_parts.append("优先遵循爆款叙事配方：%s。" % formula)
+    if mode == "short_drama":
+        sys_parts.append("竖屏短剧强节奏约束：总计 12-15 场，每场 1-2 个强视觉动作，台词短促有力≤18字。")
     if characters:
         real_chars = [str(c) for c in characters[:6] if str(c) not in ("主角", "配角")]
         if real_chars:
-            extra.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
+            sys_parts.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
+    sys_prompt = "\n".join(sys_parts)
+
+    user_parts = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
     if memory_context:
-        extra.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:2200])
-    if mode == "short_drama":
-        extra.append("竖屏短剧强节奏约束：总计 12-15 场，每场 1-2 个强视觉动作，台词短促有力≤18字。")
-    parts.append("\n".join(extra))
-    return "\n".join(parts)
+        user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:2200])
+    user_prompt = "\n".join(user_parts)
+    return sys_prompt, user_prompt
+
+
+def build_script_prompt(logline, mode="half_hour", genre="", formula="",
+                        characters=None, memory_context="", episode=1):
+    """编译带爆款节奏、原著正文、角色设定与跨集记忆的商业编剧提示词（兼容单字符串接口）。"""
+    sys_p, usr_p = build_script_messages(
+        logline, mode=mode, genre=genre, formula=formula,
+        characters=characters, memory_context=memory_context, episode=episode)
+    return sys_p + "\n" + usr_p
 
 
 def _normalize_beats(scenes):
@@ -107,6 +119,8 @@ def _parse_llm_outline(text, episode=1):
             sc.get("result", "") or "结果", sc.get("beats") or ["Opening Image"])
         if sc.get("dialogue_sample"):
             item["dialogue_sample"] = str(sc["dialogue_sample"]).strip()
+        if sc.get("speaker"):
+            item["speaker"] = str(sc["speaker"]).strip()
         if sc.get("hook"):
             item["hook"] = str(sc["hook"]).strip()
         if isinstance(sc.get("characters"), list) and sc["characters"]:
@@ -143,10 +157,15 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
     真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与 token 用量）；解析失败或 Mock：回退确定性 outline。
     结构不合规抛 ValueError（上游 worker 转 content_reject 失败，不自动重试）。
     """
-    prompt = build_script_prompt(
+    sys_prompt, user_prompt = build_script_messages(
         logline, mode=mode, genre=genre, formula=formula,
         characters=characters, memory_context=memory_context, episode=episode)
-    sub = adapter.submit({"prompt": prompt, "enable_thinking": False, "json_mode": True})
+    sub = adapter.submit({
+        "system_prompt": sys_prompt,
+        "prompt": user_prompt,
+        "enable_thinking": False,
+        "json_mode": True,
+    })
     result = adapter.query(sub["task_id"])
     raw_resp = None
     if isinstance(sub, dict) and (sub.get("text") or sub.get("data")):

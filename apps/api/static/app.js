@@ -222,10 +222,20 @@ function setMain(html, wide) {
   m.innerHTML = `<div class="topbar">${leading}${top}</div><div class="view ${wide ? "wide" : ""}">${html.body}</div>`;
   refreshBell();
 }
-async function refreshBell() {
+let _bellCache = { t: 0, count: 0 };
+async function refreshBell(force) {
+  const el = $("#bellcount");
+  if (!force && _bellCache.t && Date.now() - _bellCache.t < 15000) {
+    if (el) {
+      if (_bellCache.count > 0) { el.textContent = _bellCache.count > 99 ? "99+" : _bellCache.count; el.classList.remove("hide"); }
+      else el.classList.add("hide");
+    }
+    return;
+  }
   try {
     const d = await api("/api/notifications");
-    const el = $("#bellcount"); if (!el) return;
+    _bellCache = { t: Date.now(), count: d.count || 0 };
+    if (!el) return;
     if (d.count > 0) { el.textContent = d.count > 99 ? "99+" : d.count; el.classList.remove("hide"); }
     else el.classList.add("hide");
   } catch (e) {
@@ -1844,8 +1854,8 @@ async function renderCost() {
   box.innerHTML = `
     <h2 style="font-size:var(--fs-table);margin-top:0">百炼真实 Token 与媒体消耗 <span class="hint">${esc(ru.source || "供应商接口实测回传")}</span></h2>
     <div class="stats" style="margin-bottom:14px">
-      <div class="stat"><div class="k">${fmtTokens(ru.total_tokens || 0)}</div><div class="l">实测总 Token（入 ${fmtTokens(ru.prompt_tokens || 0)} / 出 ${fmtTokens(ru.completion_tokens || 0)}）</div></div>
-      <div class="stat"><div class="k">${ru.cache_hit_rate || 0}%</div><div class="l">缓存命中率（节省 ${fmtTokens(ru.cached_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${fmtTokens(ru.text_total_tokens || ru.total_tokens || 0)}</div><div class="l">文本 LLM Token（入 ${fmtTokens(ru.text_prompt_tokens || 0)} / 出 ${fmtTokens(ru.text_completion_tokens || 0)}；含多模态总计 ${fmtTokens(ru.total_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${ru.text_cache_hit_rate != null ? ru.text_cache_hit_rate : (ru.cache_hit_rate || 0)}%</div><div class="l">文本前缀缓存命中率（节省 ${fmtTokens(ru.text_cached_tokens || ru.cached_tokens || 0)}）</div></div>
       <div class="stat"><div class="k">${ru.image_count || 0} 张 · ${ru.video_seconds || 0}s</div><div class="l">真实生图 / 视频时长</div></div>
       <div class="stat"><div class="k">${ru.calls || 0} 次</div><div class="l">真实调用 · 配音 ${ru.audio_chars || 0} 字 · 耗时 ${((ru.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
     </div>
@@ -3105,7 +3115,7 @@ function renderAssets() {
 }
 async function viewAssets() {
   try {
-    const projs = await api("/api/dramas?limit=200&offset=0&sort=title");
+    const projs = await api("/api/dramas?limit=200&offset=0&sort=title&fields=brief");
     ASSET.projects = projs.items || [];
     ASSET.page = 1;
     await fetchAssets();
@@ -3200,7 +3210,7 @@ const SUB = { projects: [], tracks: [], languages: {}, statuses: [], project_id:
   episode: 1, language: "zh", track: null };
 async function viewSubtitles() {
   try {
-    const d = await api("/api/dramas?limit=200&offset=0&sort=title");
+    const d = await api("/api/dramas?limit=200&offset=0&sort=title&fields=brief");
     SUB.projects = d.items || [];
     SUB.projects_total = d.total || 0;
   }
@@ -3520,7 +3530,7 @@ async function loadDistributions() {
   try {
     const [d, projs] = await Promise.all([
       api("/api/distributions?limit=" + DIST.limit + "&offset=" + ((DIST.page - 1) * DIST.limit)),
-      api("/api/dramas?limit=200&offset=0&sort=title"),
+      api("/api/dramas?limit=200&offset=0&sort=title&fields=brief"),
     ]);
     DIST.items = d.items || [];
     DIST.total = d.total || 0;
@@ -3673,7 +3683,7 @@ async function loadReviews() {
   try {
     const [d, projs] = await Promise.all([
       api("/api/reviews?limit=" + REVIEW.limit + "&offset=" + ((REVIEW.page - 1) * REVIEW.limit)),
-      api("/api/dramas?limit=200&offset=0&sort=title"),
+      api("/api/dramas?limit=200&offset=0&sort=title&fields=brief"),
     ]);
     REVIEW.items = d.items || [];
     REVIEW.total = d.total || 0;
@@ -3784,7 +3794,7 @@ async function loadSettlements() {
   try {
     const [d, projs] = await Promise.all([
       api("/api/settlements?limit=" + SETTLE.limit + "&offset=" + ((SETTLE.page - 1) * SETTLE.limit)),
-      api("/api/dramas?limit=200&offset=0&sort=title"),
+      api("/api/dramas?limit=200&offset=0&sort=title&fields=brief"),
     ]);
     SETTLE.items = d.items || [];
     SETTLE.total = d.total || 0;
@@ -4024,7 +4034,7 @@ const MKT = { projects: [], project_id: "", kit: null };
 let _mktRecording = false;
 async function viewMarketing() {
   try {
-    const d = await api("/api/dramas?limit=200&offset=0&sort=title");
+    const d = await api("/api/dramas?limit=200&offset=0&sort=title&fields=brief");
     MKT.projects = d.items || [];
     MKT.projects_total = d.total || 0;
   }
@@ -5173,30 +5183,39 @@ async function attachParams(st) {
   if (!st) return;
   const el = $("#stagedetail"); if (!el) return;
   const mod = (st.stage.match(/^M\d+/) || [""])[0];
-  let d; try { d = await api("/api/dramas/" + CUR.id + "/module-params"); } catch (e) { return; }
-  const spec = d.modules[mod]; if (!spec) return;
+  if (!mod) return;
+  const detail = el.querySelector(".detail") || el;
   const panel = document.createElement("details");
   panel.className = "params"; panel.open = false;
-  panel.innerHTML = `<summary>参数设置 <span class="muted">· ${esc(spec.title)} · 未填用推荐默认值</span></summary>
-    <div class="grid3" style="margin-top:12px">${spec.fields.map(f => fieldHtml(f, spec.values[f.key])).join("")}</div>
-    <div class="form-actions"><button class="btn sm" id="pmsave">保存参数</button>
-      <span class="muted" style="font-size:var(--fs-meta)">参数参与该模块生成；留空使用推荐值</span></div>`;
-  const detail = el.querySelector(".detail") || el;
+  panel.innerHTML = `<summary>参数设置 <span class="muted">· ${esc(mod)} · 点击展开加载（未填用推荐默认值）</span></summary>
+    <div class="pm-inner" style="margin-top:12px"><div class="muted" style="font-size:var(--fs-sm)">加载参数配置中…</div></div>`;
   detail.appendChild(panel);
-  panel.querySelector("#pmsave").onclick = async () => {
-    const values = {};
-    panel.querySelectorAll("[data-pk]").forEach(inp => {
-      const k = inp.dataset.pk; let v = inp.value;
-      const f = spec.fields.find(x => x.key === k);
-      if (f && f.type === "number") v = Number(v);
-      else if (f && f.type === "bool") v = (v === "true");
-      values[k] = v;
-    });
-    try { await api("/api/dramas/" + CUR.id + "/module-params/" + mod, { method: "PUT",
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values }) });
-      toast("参数已保存");
-    } catch (e) { toast("保存失败：" + e.message); }
-  };
+  panel.addEventListener("toggle", async () => {
+    if (!panel.open || panel.dataset.loaded) return;
+    panel.dataset.loaded = "1";
+    const inner = panel.querySelector(".pm-inner");
+    let d; try { d = await api("/api/dramas/" + CUR.id + "/module-params"); } catch (e) { inner.innerHTML = `<div class="muted">加载失败</div>`; return; }
+    const spec = (d.modules || {})[mod];
+    if (!spec) { inner.innerHTML = `<div class="muted">该模块无额外可调参数</div>`; return; }
+    panel.querySelector("summary").innerHTML = `参数设置 <span class="muted">· ${esc(spec.title)} · 未填用推荐默认值</span>`;
+    inner.innerHTML = `<div class="grid3">${spec.fields.map(f => fieldHtml(f, spec.values[f.key])).join("")}</div>
+      <div class="form-actions"><button class="btn sm" id="pmsave">保存参数</button>
+        <span class="muted" style="font-size:var(--fs-meta)">参数参与该模块生成；留空使用推荐值</span></div>`;
+    inner.querySelector("#pmsave").onclick = async () => {
+      const values = {};
+      panel.querySelectorAll("[data-pk]").forEach(inp => {
+        const k = inp.dataset.pk; let v = inp.value;
+        const f = spec.fields.find(x => x.key === k);
+        if (f && f.type === "number") v = Number(v);
+        else if (f && f.type === "bool") v = (v === "true");
+        values[k] = v;
+      });
+      try { await api("/api/dramas/" + CUR.id + "/module-params/" + mod, { method: "PUT",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values }) });
+        toast("参数已保存");
+      } catch (e) { toast("保存失败：" + e.message); }
+    };
+  });
 }
 
 /* ── 开源工具 ── */
@@ -5489,7 +5508,7 @@ async function seedDemo() {
 let _cmdData = null, _cmdIdx = 0, _cmdItems = [];
 async function openCommand() {
   let projs = [], assets = null, loadErr = "";
-  try { projs = (await api("/api/dramas?limit=200&offset=0&sort=title")).items || []; } catch (e) { loadErr = e.message; }
+  try { projs = (await api("/api/dramas?limit=200&offset=0&sort=title&fields=brief")).items || []; } catch (e) { loadErr = e.message; }
   try { assets = await api("/api/assets/summary?limit=60"); } catch (e) { loadErr = loadErr || e.message; }
   const cmds = [
     { label: "概览", kind: "页面", act: () => go("overview") },
