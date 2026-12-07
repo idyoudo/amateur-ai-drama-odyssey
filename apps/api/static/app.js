@@ -89,20 +89,28 @@ function toggleTheme() {
 }
 document.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && (e.key === "k" || e.key === "K")) { e.preventDefault(); openCommand(); return; }
-  if (e.key === "Escape") { const m = document.querySelector(".modal"); if (m) m.remove(); }
+  if (e.key === "Escape") { const ms = $$(".modal"); if (ms.length) ms[ms.length - 1].remove(); }
   if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || "")) {
     const s = $("#psearch"); if (s) { e.preventDefault(); s.focus(); }
   }
 });
-function confirmDialog(title, desc, onOk, okLabel) {
-  const m = document.createElement("div"); m.className = "modal"; m.id = "cfm";
-  m.innerHTML = `<div class="box" style="max-width:420px">
-    <div class="mhead"><h2>${esc(title)}</h2></div>
-    <div class="mbody"><div class="muted" style="margin-bottom:16px">${esc(desc)}</div>
-      <div style="display:flex;gap:10px"><button class="btn" id="cfm_ok">${esc(okLabel || "确认")}</button>
-        <button class="btn ghost" onclick="closeModal()">取消</button></div></div></div>`;
+function confirmDialog(title, desc, onOk, okLabel, bullets) {
+  const m = document.createElement("div"); m.className = "modal"; m.id = "cfm_" + Date.now();
+  const list = Array.isArray(bullets) && bullets.length
+    ? `<ul style="margin:0 0 16px;padding-left:18px;font-size:var(--fs-sm);line-height:1.75;color:var(--ink-2)">${bullets.map(b => `<li>${b}</li>`).join("")}</ul>`
+    : "";
+  m.innerHTML = `<div class="box" style="max-width:480px">
+    <div class="mhead"><h2>${esc(title)}</h2><button class="btn ghost sm" id="cfm_x">取消</button></div>
+    <div class="mbody">${desc ? `<div class="muted" style="margin-bottom:12px;line-height:1.7">${esc(desc)}</div>` : ""}${list}
+      <div style="display:flex;gap:10px;justify-content:flex-end">
+        <button class="btn ghost" id="cfm_cancel">取消</button>
+        <button class="btn" id="cfm_ok">${esc(okLabel || "确认执行")}</button></div></div></div>`;
   document.body.appendChild(m);
-  m.querySelector("#cfm_ok").onclick = () => { closeModal(); onOk(); };
+  const closeSelf = () => m.remove();
+  m.querySelector("#cfm_x").onclick = closeSelf;
+  m.querySelector("#cfm_cancel").onclick = closeSelf;
+  m.onclick = (e) => { if (e.target === m) closeSelf(); };
+  m.querySelector("#cfm_ok").onclick = () => { closeSelf(); onOk(); };
 }
 function toast(msg) {
   let t = $("#toast"); if (t) t.remove();
@@ -197,11 +205,7 @@ function setMain(html, wide) {
   if (!m) return;
   let top = String(html.top || "");
   const helpBtn = `<button class="help-btn bell-btn" title="待办与通知" id="bell" onclick="openNotifications()">${ico("pulse")}<span class="bell-count hide" id="bellcount"></span></button>` +
-    `<button class="help-btn" title="设置指南" onclick="go('model-guide')">${ico("sliders")}</button>` +
-    `<button class="help-btn" title="短剧制作课程" onclick="go('academy')">${ico("cap")}</button>` +
-    `<button class="help-btn" title="视频课" onclick="go('videos')">${ico("play")}</button>` +
-    `<button class="help-btn" title="新手指南" onclick="go('guide')">${ico("doc")}</button>` +
-    `<button class="help-btn" title="使用指南" onclick="openHelp()">?</button>`;
+    `<button class="btn ghost sm" title="查看操作教程、模型配置与字段说明" onclick="openLearnMenu()">${ico("doc")} 教程与帮助</button>`;
   if (top.includes("</div>")) {
     const i = top.lastIndexOf("</div>");
     top = top.slice(0, i) + helpBtn + top.slice(i);
@@ -237,6 +241,38 @@ async function openNotifications() {
         : `<div class="empty">${ico("check")}<div>没有待办，一切正常</div></div>`}
     </div></div>`;
   document.body.appendChild(modal);
+}
+function openLearnMenu() {
+  const modal = document.createElement("div"); modal.className = "modal"; modal.id = "learnmodal";
+  const items = [
+    ["guide", "doc", "新手 5 步落地指南", "从导入小说到导出剪映成片，按业务顺序一步步上手"],
+    ["model-guide", "sliders", "模型与百炼 API 设置指南", "一个百炼 Key 跑通剧本、生图、视频与配音的方法"],
+    ["academy", "cap", "短剧制作课程", "黄金 3 秒钩子、中点反转、镜头语言与人物弧光技巧"],
+    ["videos", "play", "实操视频课", "分步骤界面演示与成片剪辑示范"],
+  ];
+  modal.innerHTML = `<div class="box" style="max-width:560px">
+    <div class="mhead"><h2>教程与帮助</h2><button class="btn ghost sm" id="lm_close">关闭</button></div>
+    <div class="mbody">
+      <div class="muted" style="font-size:var(--fs-sm);margin-bottom:14px">不熟悉按钮或制作流程？挑一个对应指南查看，不会影响当前项目数据。</div>
+      <div class="stack" style="gap:10px">
+        ${items.map(([r, ic, t, d]) => `<div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px" data-lgo="${r}">
+          <div><b style="font-size:var(--fs-table)">${ico(ic)} ${esc(t)}</b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">${esc(d)}</div></div>
+          <span class="pill">打开</span></div>`).join("")}
+        <div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px" id="lm_help">
+          <div><b style="font-size:var(--fs-table)">${ico("list")} 专业模块字段手册（M1–M19）</b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">查看每个影视模块、参数与质量门禁的详细含义</div></div>
+          <span class="pill">查看</span></div>
+      </div>
+    </div></div>`;
+  document.body.appendChild(modal);
+  const closeSelf = () => modal.remove();
+  modal.querySelector("#lm_close").onclick = closeSelf;
+  modal.onclick = (e) => { if (e.target === modal) closeSelf(); };
+  modal.querySelectorAll("[data-lgo]").forEach(el => {
+    el.onclick = () => { closeSelf(); go(el.dataset.lgo); };
+  });
+  modal.querySelector("#lm_help").onclick = () => { closeSelf(); openHelp(); };
 }
 /* E1：hash 深链（#/project/12/M4%20%E5%88%86%E9%95%9C），刷新/分享/前进后退不丢视图 */
 const ROUTE_NAMES = new Set(["guide", "overview", "projects", "project", "new-project", "hits", "hit-analyze", "assets", "subtitles", "templates", "playground", "distribution", "reviews", "settlements", "marketing", "jobs", "tools", "team", "models", "model-add", "model-guide", "academy", "videos", "help", "settings"]);
@@ -1004,7 +1040,7 @@ async function viewProject(id) {
   CUR.spec = p.delivery_spec || {};
   const stages = (run && run.stages) || [];
   const byName = {}; stages.forEach(s => byName[s.stage] = s);
-  if (!CUR.stage || !STAGES.some(s => s[0] === CUR.stage)) CUR.stage = STAGES[0][0];
+  if (!CUR.stage || !STAGES.some(s => s[0] === CUR.stage)) CUR.stage = "M2 剧本";
 
   const stepCard = (name) => {
     const meta = STAGES.find(x => x[0] === name) || ["", name, ""];
@@ -1031,68 +1067,105 @@ async function viewProject(id) {
     sm.author ? " · " + esc(sm.author) : ""}${sm.words_wan ? " · 原作 " + esc(sm.words_wan) + " 万字" : ""}${
     sm.chapters ? " / " + esc(sm.chapters) + " 章" : ""}${sm.filename ? " · " + esc(sm.filename) : ""}</div>`
     : `<div class="k">创作来源</div><div>原创剧本</div>`;
+  const bizSteps = [
+    { key: "script", no: "①", title: "剧本定稿", stage: "M2 剧本", tip: "审阅/改写本集场次，或点 AI 结合原著精写" },
+    { key: "casting", no: "②", title: "角色定妆", stage: "M3 选角", tip: "锁定外貌与服装并出真实定妆照，防分镜换脸" },
+    { key: "keyframes", no: "③", title: "分镜关键帧", stage: "M4 分镜", tip: "先低成本抽卡选定静态关键帧，满意再做视频" },
+    { key: "media", no: "④", title: "视频与配音", stage: "M4 分镜", tip: "点分镜卡进「导演单镜台」生视频与台词配音" },
+    { key: "deliver", no: "⑤", title: "导出与查账", stage: "M14 成本", tip: "下载剪映 ZIP 素材包成片，查看百炼实测消耗" },
+  ];
+  const stByKey = {};
+  pStages.forEach(s => { stByKey[s.key] = s; });
+  const firstTodo = bizSteps.find(bs => ((stByKey[bs.key] || {}).pct || 0) < 100);
+  const coreStages = new Set(["M2 剧本", "M3 选角", "M4 分镜", "M14 成本"]);
+  const openAllStages = !coreStages.has(CUR.stage);
   setMain({
     title: esc(p.title),
     top: `<div class="right">
-        <span class="pill">${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</span>
-        <span class="pill gold">${esc(p.rating || "")} · ${esc(p.genre || "")}</span>
-        <button class="btn ghost sm" id="hitbtn">${ico("pulse")} 结构体检</button>
-        <button class="btn ghost sm" id="mktbtn">${ico("sparkle")} 营销素材</button>
-        <button class="btn ghost sm" id="setbtn">${ico("gear")} 设置</button>
-        <button class="btn ghost" id="runbtn">${ico("play")} 运行流水线</button>
-        <button class="btn" id="prodbtn">${ico("sparkle")} 一键全流程</button></div>`,
+        <button class="btn ghost sm" id="runbtn" title="校验 19 项门禁并同步剧本与分镜（点击后先弹出确认说明）">${ico("play")} 运行流水线</button>
+        <button class="btn sm" id="kitbtn" title="免费打包下载当前集剧本、SRT 字幕、已生成图片/视频/配音清单">${ico("download")} 导出剪辑包</button>
+        <button class="btn ghost sm" id="morebtn" title="项目基础设置、爆款结构体检、营销素材与高级操作">${ico("gear")} 设置与工具</button></div>`,
     body: `
     <div class="card" style="margin-bottom:14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
-        <div><b style="font-size:var(--fs-table)">项目综合制作进度</b>
-          <span class="pill ${pct >= 80 ? "ok" : "gold"}" style="margin-left:8px">${pct}%</span>
-          <span class="muted" style="font-size:var(--fs-sm);margin-left:10px">${esc(p.next_step || "")}</span></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b style="font-size:var(--fs-table)">项目综合制作进度</b>
+          <span class="pill ${pct >= 80 ? "ok" : "gold"}">${pct}%</span>
+          <span class="pill">${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</span>
+          <span class="pill gold">${esc(p.rating || "")} · ${esc(p.genre || "")}</span>
+        </div>
         <span class="muted" style="font-size:var(--fs-micro)">创建 ${fmtTime(p.created_at)} · 更新 ${fmtTime(p.updated_at)}${p.last_run_at ? " · 最近运行 " + fmtTime(p.last_run_at) : ""}</span>
       </div>
-      <div class="progress" style="height:8px;margin-bottom:12px"><i style="width:${Math.min(100, pct)}%"></i></div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
-        ${pStages.map(st => `<div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px">
-          <div style="display:flex;justify-content:space-between;font-size:var(--fs-micro);margin-bottom:4px">
-            <b>${esc(st.label)}</b><span>${st.pct}%</span></div>
-          <div class="progress" style="margin-bottom:4px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
-          <div class="muted" style="font-size:11px">${esc(st.detail)}</div>
-        </div>`).join("")}
+      <div class="progress" style="height:8px;margin-bottom:10px"><i style="width:${Math.min(100, pct)}%"></i></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <span style="font-size:var(--fs-sm);color:var(--ink-2)"><b>当前建议：</b>${esc(p.next_step || "按下方 5 步顺序推进制作")}</span>
+        <span class="muted" style="font-size:var(--fs-micro)">百炼已用 ${fmtTokens(u.total_tokens || 0)} Token · 生图 ${u.image_count || 0} 张 · 视频 ${u.video_seconds || 0}s · 配音 ${u.audio_chars || 0} 字</span>
+      </div>
+      <div style="font-size:var(--fs-meta);color:var(--dim);margin-bottom:8px">业务制作 5 步导航（推荐按 ①→⑤ 顺序点卡片操作，所有花额度/覆盖操作都会先弹窗确认）</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px">
+        ${bizSteps.map(bs => {
+          const st = stByKey[bs.key] || { pct: 0, detail: "待开始" };
+          const isCur = CUR.stage === bs.stage && !(bs.key === "media" && CUR.stage === "M4 分镜");
+          const isNext = firstTodo && firstTodo.key === bs.key;
+          return `<div class="card click" style="padding:10px 12px;${isCur ? "border-color:var(--accent);background:var(--surface-3)" : ""}" onclick="pickStage('${bs.stage}')">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+              <b style="font-size:var(--fs-sm)">${bs.no} ${bs.title}</b>
+              ${isNext ? `<span class="pill gold" style="font-size:10px">下一步</span>` : `<span style="font-size:var(--fs-micro);color:var(--dim)">${st.pct}%</span>`}
+            </div>
+            <div class="progress" style="margin-bottom:6px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
+            <div style="font-size:11px;color:var(--ink-2);margin-bottom:3px">${esc(st.detail)}</div>
+            <div class="muted" style="font-size:11px;line-height:1.45">${esc(bs.tip)}</div>
+          </div>`;
+        }).join("")}
       </div>
     </div>
     <div id="epbar" style="margin-bottom:12px"></div>
     <div class="stats" id="projstats" style="margin-bottom:14px"></div>
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">${fmtTokens(u.total_tokens || 0)}</div><div class="l">百炼实测总 Token（入 ${fmtTokens(u.prompt_tokens || 0)} / 出 ${fmtTokens(u.completion_tokens || 0)}）</div></div>
-      <div class="stat"><div class="k">${u.cache_hit_rate || 0}%</div><div class="l">提示词缓存命中（省 ${fmtTokens(u.cached_tokens || 0)}）</div></div>
-      <div class="stat"><div class="k">${u.image_count || 0} 张 / ${u.video_seconds || 0}s</div><div class="l">真实生图张数 / 视频秒数</div></div>
-      <div class="stat"><div class="k">${u.calls || 0} 次</div><div class="l">实调次数 · 配音 ${u.audio_chars || 0} 字 · 耗时 ${((u.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
-    </div>
-    <div class="card">
-      <div class="kv">
-        <div class="k">Logline</div><div>${esc(p.logline)}</div>
-        <div class="k">目标平台与分级</div><div>${esc(p.platform || "—")} · ${esc(p.genre || "—")} · ${esc(p.rating || "—")}${p.hit_formula ? " · 推荐配方：" + esc(p.hit_formula) : ""}</div>
-        <div class="k">分集与总时长</div><div>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}（预计全剧 ${totalDur} · 剧本 ${p.scripts_total || 0} 集 / ${p.scenes_total || 0} 场 · 角色 ${p.characters_locked || 0}/${p.characters_total || 0} 已定妆）</div>
-        ${srcRow}
-        <div class="k">交付规格</div><div>${(p.delivery_spec && p.delivery_spec.master) ? `主母版 ${p.delivery_spec.master} · 平台版 ${p.delivery_spec.platform} · 衍生 ${p.delivery_spec.derived}` : "—"}</div>
-        <div class="k">时间轴</div><div>创建于 ${fmtTime(p.created_at)} · 更新于 ${fmtTime(p.updated_at)} · 最近运行 ${fmtTime(p.last_run_at)}</div>
-        <div class="k">流水线门禁</div><div>${run ? `<span class="pill ${run.summary.deliverable ? "ok" : "bad"}">${passed}/${total} 阶段通过 ${run.summary.deliverable ? "· 可交付" : ""}</span>` : `<span class="pill">尚未运行</span>`}</div>
+    <div id="stagedetail" style="margin-bottom:18px"></div>
+    <details class="params" id="projinfo" style="margin:14px 0">
+      <summary>项目概览、百炼实测消耗与交付规格 <span class="muted">· 点击展开详情（Token ${fmtTokens(u.total_tokens || 0)} · 门禁 ${passed}/${total}）</span></summary>
+      <div style="margin-top:12px">
+        <div class="stats" style="margin-bottom:14px">
+          <div class="stat"><div class="k">${fmtTokens(u.total_tokens || 0)}</div><div class="l">百炼实测总 Token（入 ${fmtTokens(u.prompt_tokens || 0)} / 出 ${fmtTokens(u.completion_tokens || 0)}）</div></div>
+          <div class="stat"><div class="k">${u.cache_hit_rate || 0}%</div><div class="l">提示词缓存命中（省 ${fmtTokens(u.cached_tokens || 0)}）</div></div>
+          <div class="stat"><div class="k">${u.image_count || 0} 张 / ${u.video_seconds || 0}s</div><div class="l">真实生图张数 / 视频秒数</div></div>
+          <div class="stat"><div class="k">${u.calls || 0} 次</div><div class="l">实调次数 · 配音 ${u.audio_chars || 0} 字 · 耗时 ${((u.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
+        </div>
+        <div class="card">
+          <div class="kv">
+            <div class="k">Logline</div><div>${esc(p.logline)}</div>
+            <div class="k">目标平台与分级</div><div>${esc(p.platform || "—")} · ${esc(p.genre || "—")} · ${esc(p.rating || "—")}${p.hit_formula ? " · 推荐配方：" + esc(p.hit_formula) : ""}</div>
+            <div class="k">分集与总时长</div><div>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}（预计全剧 ${totalDur} · 剧本 ${p.scripts_total || 0} 集 / ${p.scenes_total || 0} 场 · 角色 ${p.characters_locked || 0}/${p.characters_total || 0} 已定妆）</div>
+            ${srcRow}
+            <div class="k">交付规格</div><div>${(p.delivery_spec && p.delivery_spec.master) ? `主母版 ${p.delivery_spec.master} · 平台版 ${p.delivery_spec.platform} · 衍生 ${p.delivery_spec.derived}` : "—"}</div>
+            <div class="k">时间轴</div><div>创建于 ${fmtTime(p.created_at)} · 更新于 ${fmtTime(p.updated_at)} · 最近运行 ${fmtTime(p.last_run_at)}</div>
+            <div class="k">流水线门禁</div><div>${run ? `<span class="pill ${run.summary.deliverable ? "ok" : "bad"}">${passed}/${total} 阶段通过 ${run.summary.deliverable ? "· 可交付" : ""}</span>` : `<span class="pill">尚未运行</span>`}</div>
+          </div>
+        </div>
       </div>
-    </div>
-    <details class="params" id="modelrouting" style="margin:16px 0">
-      <summary>项目模型路由 <span class="muted">· 默认继承全局配置</span></summary>
+    </details>
+    <details class="params" id="modelrouting" style="margin:14px 0">
+      <summary>项目专属模型路由（可选 · 高级） <span class="muted">· 默认已继承你配置的百炼最强模型，一般无需修改</span></summary>
       <div id="mroutebody" style="margin-top:12px">加载中…</div>
     </details>
-    <h2>制作流程 <span class="hint">点击阶段查看成果</span></h2>
-    ${stepper}
-    <div id="stagedetail"></div>`,
+    <details class="params" id="allstages" style="margin:14px 0" ${openAllStages ? "open" : ""}>
+      <summary>专业治理与全部 19 个影视模块（M1–M19） <span class="muted">· 已通过 ${passed}/${total} · 审核/合规/时间线/VFX 按需展开</span></summary>
+      <div style="margin-top:12px">${stepper}</div>
+    </details>`,
   }, true);
-  $("#runbtn").onclick = () => runPipeline(id);
-  $("#prodbtn").onclick = () => confirmDialog("运行全流程？",
-    "将执行：19 阶段流水线 → 派生分镜 → 每镜 4 候选抽卡 → 成片组装。会覆盖现有分镜与候选。",
-    () => produceAll(id), "开始制作");
-  $("#setbtn").onclick = () => editProject(p);
-  $("#mktbtn").onclick = () => { window._MKT_PROJECT = String(id); go("marketing"); };
-  $("#hitbtn").onclick = () => { window._HIT_PROJECT = String(id); go("hits"); };
+  $("#runbtn").onclick = () => confirmDialog(
+    "确认运行流水线？",
+    "此操作会校验全部 19 项影视交付门禁，并初始化/刷新第 1 集剧本与分镜表。",
+    () => runPipeline(id),
+    "确认运行",
+    [
+      "<b>模型消耗：</b>若关联小说且需要重写第 1 集，将调用 <code>qwen4-max</code>（约耗时 35–45 秒，消耗约 3k–5k Token）。",
+      "<b>安全保护：</b>不会自动生视频或烧生图额度，已锁定的真实角色定妆照会自动保留。",
+      "<b>提示：</b>若你只需精写某一集，建议直接在下方「① 剧本定稿」里点单集 AI 精写。",
+    ]
+  );
+  $("#kitbtn").onclick = () => downloadProductionKit();
+  $("#morebtn").onclick = () => openProjectTools(p, id);
   renderStageDetail(byName[CUR.stage]);
   renderModelRouting(id);
   // 分集看板（每集卡片：镜数 + 集内剧本场数；分集多时按页展示）
@@ -1143,7 +1216,7 @@ async function loadEpisodeBoard(id) {
       <div class="muted" style="font-size:var(--fs-meta);margin-top:6px">${cnt} 镜 · ${sc} 场 · ${ep.minutes} 分</div></div>`);
   }
   bar.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:8px">
-      <div style="font-size:var(--fs-sm);color:var(--accent)">分集看板 <span class="muted">· 共 ${EPBOARD.episodes} 集</span></div>
+      <div style="font-size:var(--fs-sm);color:var(--accent)">分集切换 <span class="muted">· 共 ${EPBOARD.episodes} 集 · 当前正在编辑 <b>第 ${CUR_EP} 集</b>（点击任意一集切换）</span></div>
       ${pages > 1 ? `<span class="muted" style="font-size:var(--fs-sm)">第 ${start}–${end} 集</span>` : ""}
     </div>
     <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">${cards.join("")}</div>
@@ -1184,11 +1257,21 @@ async function saveModelRouting(projectId) {
       enabled: tr.querySelector(".mr-enabled").checked,
     };
   });
-  try {
-    await api("/api/dramas/" + projectId + "/model-routing", { method: "PUT",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ routes }) });
-    toast("模型路由已保存"); renderModelRouting(projectId);
-  } catch (e) { toast("保存失败：" + e.message); }
+  confirmDialog(
+    "确认保存项目专属模型路由？",
+    "此设置仅覆盖当前项目的模型路由，留空项将继续沿用全局模型设置。",
+    async () => {
+      try {
+        await api("/api/dramas/" + projectId + "/model-routing", { method: "PUT",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ routes }) });
+        toast("项目模型路由已保存"); renderModelRouting(projectId);
+      } catch (e) { toast("保存失败：" + e.message); }
+    },
+    "确认保存",
+    [
+      "<b>提示：</b>如果你已配置全局百炼最强模型，所有输入框保持留空即可自动继承，无需手动填写。",
+    ]
+  );
 }
 async function renderStageDetail(st) {
   await _renderStageDetail(st);
@@ -1274,6 +1357,7 @@ async function renderStoryboard() {
     return;
   }
   box.innerHTML = `
+    <div class="muted" style="font-size:var(--fs-sm);margin-bottom:10px">操作提示：先勾选镜头点「批量生成所选」出静态关键帧；再点击任意镜头卡片进入「导演单镜台」挑选关键帧、生视频与配音。</div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
       <div class="muted">第 ${CUR_EP} 集 · 共 <b>${shots.length}</b> 镜 · 有图 ${shots.filter(x => x.status === "已生成" || x.status === "已选定").length} · 有视频 ${shots.filter(x => (x.continuity || {}).video_status === "已完成").length}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1334,16 +1418,41 @@ async function sbSelect(mode) {
   renderStoryboard();
 }
 async function sbBatch() {
-  if (!SBSEL.size) return toast("先选择镜头");
-  try { const r = await api("/api/dramas/" + CUR.id + "/shots/batch", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ shot_ids: Array.from(SBSEL).map(Number) }) });
-    toast("生成 " + r.generated + " 镜"); renderStoryboard();
-  } catch (e) { toast("" + e.message); }
+  if (!SBSEL.size) return toast("请先勾选需要生成关键帧的镜头");
+  const n = SBSEL.size;
+  confirmDialog(
+    `确认批量生成 ${n} 个镜头的关键帧？`,
+    "将调用百炼万相生图模型为所选镜头生成静态关键帧，用于后续挑图和图生视频。",
+    async () => {
+      try {
+        toast(`正在批量生成 ${n} 镜关键帧，请稍候…`);
+        const r = await api("/api/dramas/" + CUR.id + "/shots/batch", { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ shot_ids: Array.from(SBSEL).map(Number) }) });
+        toast("已生成 " + r.generated + " 镜关键帧"); renderStoryboard();
+      } catch (e) { toast("" + e.message); }
+    },
+    `确认生成（${n} 张）`,
+    [
+      `<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗约 <b>${n} 次</b>生图额度，预计约 ${Math.max(15, n * 18)} 秒）。`,
+      "<b>人物一致：</b>会自动挂载本镜出场角色的已锁定定妆照作为参考图。",
+      "<b>省钱建议：</b>首次试风格可先只勾选 1–2 镜测试，满意后再批量全选。",
+    ]
+  );
 }
 async function genShots() {
-  try { const r = await api("/api/dramas/" + CUR.id + "/shots/generate", { method: "POST" });
-    toast("派生 " + r.count + " 镜"); renderStoryboard();
-  } catch (e) { toast("" + e.message); }
+  confirmDialog(
+    "确认从当前剧本派生分镜表？",
+    "将根据本集场次自动拆分为镜头表（含景别、运镜、时长与出镜角色）。",
+    async () => {
+      try { const r = await api("/api/dramas/" + CUR.id + "/shots/generate", { method: "POST" });
+        toast("已派生 " + r.count + " 镜"); renderStoryboard();
+      } catch (e) { toast("" + e.message); }
+    },
+    "生成分镜表",
+    [
+      "<b>费用说明：</b>本地结构化拆镜，<b>不消耗</b>百炼生图/视频额度。",
+    ]
+  );
 }
 
 /* 镜头详情弹窗：导演单镜工作台（编辑参数 + 关键帧抽卡 + 图生视频 + 台词配音） */
@@ -1365,22 +1474,22 @@ async function sbOpen(shotId, shotNo) {
       <button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
     <div class="mbody">
       <div class="prov-form-grid" style="margin-bottom:10px">
-        <label class="fld"><small>景别</small><select id="sh_size">${["WS","LS","MLS","MS","MCU","CU","ECU"].map(o => `<option${o===sh.size?" selected":""}>${o}</option>`).join("")}</select></label>
-        <label class="fld"><small>角度</small><select id="sh_angle">${["eye_level","low","high","over_shoulder","dutch"].map(o => `<option${o===sh.angle?" selected":""}>${o}</option>`).join("")}</select></label>
-        <label class="fld"><small>运镜</small><select id="sh_move">${["固定","推","拉","摇","移","跟","升降","环绕"].map(o => `<option${o===sh.move?" selected":""}>${o}</option>`).join("")}</select></label>
-        <label class="fld"><small>时长（秒）</small><input id="sh_dur" type="number" min="1" max="30" value="${sh.duration || 3}"></label>
+        <label class="fld"><small>景别（画面远近）</small><select id="sh_size">${[["WS","WS 全景"],["LS","LS 远景"],["MLS","MLS 中远景"],["MS","MS 中景"],["MCU","MCU 中近景"],["CU","CU 特写"],["ECU","ECU 大特写"]].map(([v,l]) => `<option value="${v}"${v===sh.size?" selected":""}>${l}</option>`).join("")}</select></label>
+        <label class="fld"><small>拍摄角度</small><select id="sh_angle">${[["eye_level","平视 (eye_level)"],["low","仰拍 (low)"],["high","俯拍 (high)"],["over_shoulder","过肩 (over_shoulder)"],["dutch","倾斜 (dutch)"]].map(([v,l]) => `<option value="${v}"${v===sh.angle?" selected":""}>${l}</option>`).join("")}</select></label>
+        <label class="fld"><small>运镜方式</small><select id="sh_move">${["固定","推","拉","摇","移","跟","升降","环绕"].map(o => `<option${o===sh.move?" selected":""}>${o}</option>`).join("")}</select></label>
+        <label class="fld"><small>时长（秒，建议 3–10）</small><input id="sh_dur" type="number" min="1" max="30" value="${sh.duration || 3}"></label>
       </div>
       <div class="stack" style="margin-bottom:14px">
-        <label class="fld"><small>画面提示词（角色：${(sh.characters || []).map(esc).join("、") || "空镜"}）</small>
+        <label class="fld"><small>画面提示词（出场角色：${(sh.characters || []).map(esc).join("、") || "空镜"}）</small>
           <textarea id="sh_prompt" rows="3">${esc(sh.prompt || "")}</textarea></label>
-        <label class="fld"><small>本镜台词（用于配音与 SRT 字幕导出）</small>
+        <label class="fld"><small>本镜台词（用于 AI 配音与剪映 SRT 字幕导出）</small>
           <input id="sh_dial" value="${esc(sh.dialogue || "")}" placeholder="填写本镜角色台词或旁白"></label>
         <div><button class="btn ghost sm" onclick="saveShotEdit('${shotId}')">保存镜头参数</button></div>
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 10px">
         <b style="font-size:var(--fs-table)">① 关键帧候选（抽卡，自动带角色定妆图参考）</b>
-        <button class="btn sm" id="btn_cands" onclick="genCands('${shotId}')">${ico("sparkle")} 生成关键帧候选</button></div>
+        <button class="btn sm" id="btn_cands" onclick="genCands('${shotId}', ${sh.shot_no})">${ico("sparkle")} 生成关键帧候选</button></div>
       <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">
         ${cands.length ? cands.map(c => {
           const isUrl = /^https?:\/\//i.test(c.image_key || "");
@@ -1395,7 +1504,7 @@ async function sbOpen(shotId, shotNo) {
         <b style="font-size:var(--fs-table)">② 图生视频（Wan 3.0 · 原生音频） <span class="pill ${vSt==="已完成"?"ok":(vSt==="生成中"?"gold":"")}">${esc(vSt)}</span></b>
         <div style="display:flex;gap:8px">
           ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${shotId}')">刷新视频状态</button>` : ""}
-          <button class="btn sm" id="btn_svid" onclick="genShotVideo('${shotId}')">${ico("film")} 用当前关键帧生视频</button>
+          <button class="btn sm" id="btn_svid" onclick="genShotVideo('${shotId}', ${sh.shot_no})">${ico("film")} 用当前关键帧生视频</button>
         </div>
       </div>
       ${vIsUrl ? `<div style="margin-bottom:12px"><video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:320px;border-radius:8px;background:#000"></video>
@@ -1404,7 +1513,7 @@ async function sbOpen(shotId, shotNo) {
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 10px;flex-wrap:wrap;gap:8px">
         <b style="font-size:var(--fs-table)">③ 台词配音（Qwen 3.0 TTS Plus）</b>
-        <button class="btn ghost sm" id="btn_svoice" onclick="genShotVoice('${shotId}')">${ico("wave")} 生成本镜配音</button>
+        <button class="btn ghost sm" id="btn_svoice" onclick="genShotVoice('${shotId}', ${sh.shot_no})">${ico("wave")} 生成本镜配音</button>
       </div>
       ${aIsUrl ? `<div><audio src="${esc(aUrl)}" controls style="width:100%"></audio>
         <div style="margin-top:6px"><a class="btn ghost sm" href="${esc(aUrl)}" target="_blank">下载配音 MP3</a></div></div>`
@@ -1427,22 +1536,46 @@ async function saveShotEdit(shotId) {
     renderStoryboard();
   } catch (e) { toast("保存失败：" + e.message); }
 }
-async function genCands(shotId) {
-  const b = $("#btn_cands"); if (b) { b.disabled = true; b.textContent = "生图中…"; }
-  try { await api("/api/shots/" + shotId + "/candidates", { method: "POST" }); closeModal(); renderStoryboard(); await sbOpen(shotId); }
-  catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成关键帧候选"; } }
+async function genCands(shotId, shotNo) {
+  confirmDialog(
+    `确认为镜 ${shotNo || shotId} 生成关键帧候选？`,
+    "将根据本镜提示词与出场角色定妆照生成静态候选图，方便你挑选最满意的一张。",
+    async () => {
+      const b = $("#btn_cands"); if (b) { b.disabled = true; b.textContent = "生图中…"; }
+      try { await api("/api/shots/" + shotId + "/candidates", { method: "POST" }); closeModal(); renderStoryboard(); await sbOpen(shotId, shotNo); }
+      catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成关键帧候选"; } }
+    },
+    "确认生图",
+    [
+      "<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗生图额度，预计约 30–45 秒）。",
+      "<b>自动防换脸：</b>若角色已在「② 角色定妆」锁定定妆照，本次生图会自动带入参考。",
+    ]
+  );
 }
-async function genShotVideo(shotId) {
-  const b = $("#btn_svid"); if (b) { b.disabled = true; b.textContent = "提交中…"; }
-  try {
-    const prompt = ($("#sh_prompt") || {}).value || "";
-    const r = await api("/api/shots/" + shotId + "/video", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt }),
-    });
-    toast(r.status === "生成中" ? "已提交 Wan 3.0 视频任务，约 1–2 分钟后刷新查看" : "视频已生成");
-    closeModal(); renderStoryboard(); await sbOpen(shotId);
-  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "用当前关键帧生视频"; } }
+async function genShotVideo(shotId, shotNo) {
+  const dur = Number(($("#sh_dur") || {}).value || 5);
+  confirmDialog(
+    `确认提交镜 ${shotNo || shotId} 的图生视频任务？`,
+    "将基于当前已选定的静态关键帧，调用百炼视频模型生成动态画面与原生环境音。",
+    async () => {
+      const b = $("#btn_svid"); if (b) { b.disabled = true; b.textContent = "提交中…"; }
+      try {
+        const prompt = ($("#sh_prompt") || {}).value || "";
+        const r = await api("/api/shots/" + shotId + "/video", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+        toast(r.status === "生成中" ? "已提交 Wan 3.0 视频任务，约 2–4 分钟后刷新查看" : "视频已生成");
+        closeModal(); renderStoryboard(); await sbOpen(shotId, shotNo);
+      } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "用当前关键帧生视频"; } }
+    },
+    "确认生视频",
+    [
+      `<b>调用模型：</b><code>wan3.0-video</code>（消耗约 ${Math.max(5, Math.min(10, dur))} 秒视频额度）。`,
+      "<b>异步不卡顿：</b>提交后任务在云端渲染约 2–4 分钟，你可以先关弹窗继续操作，稍后点「刷新视频状态」。",
+      "<b>提示：</b>请确保上方①已选定满意的关键帧，避免浪费视频额度。",
+    ]
+  );
 }
 async function refreshShotVideo(shotId) {
   try {
@@ -1451,18 +1584,28 @@ async function refreshShotVideo(shotId) {
     closeModal(); renderStoryboard(); await sbOpen(shotId);
   } catch (e) { toast("查询失败：" + e.message); }
 }
-async function genShotVoice(shotId) {
+async function genShotVoice(shotId, shotNo) {
   const text = (($("#sh_dial") || {}).value || "").trim();
   if (!text) return toast("请先在上方填写本镜台词");
-  const b = $("#btn_svoice"); if (b) { b.disabled = true; b.textContent = "配音中…"; }
-  try {
-    await api("/api/shots/" + shotId + "/voice", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-    toast("配音已生成");
-    closeModal(); renderStoryboard(); await sbOpen(shotId);
-  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成本镜配音"; } }
+  confirmDialog(
+    `确认为镜 ${shotNo || shotId} 生成台词配音？`,
+    `台词预览：「${text.slice(0, 60)}${text.length > 60 ? "…" : ""}」`,
+    async () => {
+      const b = $("#btn_svoice"); if (b) { b.disabled = true; b.textContent = "配音中…"; }
+      try {
+        await api("/api/shots/" + shotId + "/voice", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        toast("配音已生成");
+        closeModal(); renderStoryboard(); await sbOpen(shotId, shotNo);
+      } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成本镜配音"; } }
+    },
+    "确认配音",
+    [
+      `<b>调用模型：</b><code>qwen-audio-3.0-tts-plus</code>（约 ${text.length} 字，耗时约 3–6 秒，生成 MP3）。`,
+    ]
+  );
 }
 /* 供应商三段式追踪（M17.5-F02） */
 async function costPreview() {
@@ -1600,7 +1743,7 @@ async function renderCast() {
             <span class="muted" style="font-size:var(--fs-sm);margin-left:8px">音色：${esc(c.voice_key || "longanlingxin")}</span></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn ghost sm" onclick="editCharBible(${c.id})">编辑角色圣经</button>
-            <button class="btn sm" id="cport_${c.id}" onclick="genCharPortrait(${c.id})">${ico("sparkle")} 生成真实定妆照</button>
+            <button class="btn sm" id="cport_${c.id}" onclick="genCharPortrait(${c.id}, '${esc(c.name).replace(/'/g, "\\'")}')">${ico("sparkle")} 生成真实定妆照</button>
           </div>
         </div>
         <div style="display:grid;grid-template-columns:180px 1fr;gap:16px;align-items:start">
@@ -1624,15 +1767,26 @@ async function renderCast() {
         <div class="k">二元清单</div><div>三视图齐备 · 五官一致 · 无真人相似风险 · 嵌入已入库</div>
       </div></div>`;
 }
-async function genCharPortrait(charId) {
-  const b = $("#cport_" + charId); if (b) { b.disabled = true; b.textContent = "定妆生成中…"; }
-  try {
-    await api(`/api/dramas/${CUR.id}/characters/${charId}/portrait`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: "sheet" }),
-    });
-    toast("已生成并锁定角色定妆照（后续分镜将自动参考此图）");
-    renderCast();
-  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成真实定妆照"; } }
+async function genCharPortrait(charId, charName) {
+  confirmDialog(
+    `确认为「${charName || "该角色"}」生成真实定妆照？`,
+    "将根据角色圣经的外貌与服装锁定词生成基准定妆图，作为全剧跨镜头不换脸的唯一视觉锚点。",
+    async () => {
+      const b = $("#cport_" + charId); if (b) { b.disabled = true; b.textContent = "定妆生成中…"; }
+      try {
+        await api(`/api/dramas/${CUR.id}/characters/${charId}/portrait`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: "sheet" }),
+        });
+        toast("已生成并锁定角色定妆照（后续分镜将自动参考此图）");
+        renderCast();
+      } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成真实定妆照"; } }
+    },
+    "确认生成定妆照",
+    [
+      "<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗 1 次生图额度，预计约 30–50 秒）。",
+      "<b>建议：</b>如果不满意默认外貌描述，可先点「编辑角色圣经」改好再生成。",
+    ]
+  );
 }
 async function editCharBible(charId) {
   const chars = await api("/api/dramas/" + CUR.id + "/characters");
@@ -1722,15 +1876,26 @@ async function showScreenplay() {
   } catch (e) { toast("" + e.message); }
 }
 async function aiRewriteEpisode() {
-  const b = $("#btn_rewrite_ep"); if (b) { b.disabled = true; b.textContent = "AI 精写中…"; }
-  try {
-    const r = await api(`/api/dramas/${CUR.id}/script/rewrite`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ episode: CUR_EP, sync_shots: true }),
-    });
-    toast(`第 ${CUR_EP} 集剧本已精写（${r.scenes} 场 · 同步派生 ${r.shots} 镜）`);
-    renderScript();
-  } catch (e) { toast("精写失败：" + e.message); if (b) { b.disabled = false; b.textContent = "AI 精写第 " + CUR_EP + " 集剧本"; } }
+  confirmDialog(
+    `确认用 AI 精写第 ${CUR_EP} 集剧本？`,
+    "将自动截取对应原著章节（或项目梗概），重写更有钩子与冲突的本集场次，并同步更新分镜表。",
+    async () => {
+      const b = $("#btn_rewrite_ep"); if (b) { b.disabled = true; b.textContent = "AI 精写中…"; }
+      try {
+        const r = await api(`/api/dramas/${CUR.id}/script/rewrite`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ episode: CUR_EP, sync_shots: true }),
+        });
+        toast(`第 ${CUR_EP} 集剧本已精写（${r.scenes} 场 · 同步派生 ${r.shots} 镜）`);
+        renderScript();
+      } catch (e) { toast("精写失败：" + e.message); if (b) { b.disabled = false; b.textContent = "AI 精写第 " + CUR_EP + " 集剧本"; } }
+    },
+    `确认精写第 ${CUR_EP} 集`,
+    [
+      "<b>调用模型：</b><code>qwen4-max</code>（预计耗时 35–45 秒，消耗约 3k–5k Token）。",
+      `<b>覆盖提醒：</b>会用新内容替换第 ${CUR_EP} 集现有场次与未定稿分镜；若只想微调某一场，直接点击下方场次卡片手动改即可（免费）。`,
+    ]
+  );
 }
 async function renderMemory() {
   const box = $("#memview"); if (!box) return;
@@ -2001,53 +2166,116 @@ function stageBody(stage, art) {
   }
   return `<div class="muted">无附加产物。</div>`;
 }
+function openProjectTools(p, id) {
+  const modal = document.createElement("div"); modal.className = "modal"; modal.id = "ptoolsmodal";
+  modal.innerHTML = `<div class="box" style="max-width:580px">
+    <div class="mhead"><h2>项目设置与工具</h2><button class="btn ghost sm" id="pt_close">关闭</button></div>
+    <div class="mbody">
+      <div class="muted" style="font-size:var(--fs-sm);margin-bottom:14px">这里收纳了项目参数修改、体检、营销与批量初始化工具；每项均标明了用途和是否消耗额度。</div>
+      <div class="stack" style="gap:10px">
+        <div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px" id="pt_edit">
+          <div><b style="font-size:var(--fs-table)">${ico("gear")} 项目基础设置</b> <span class="pill ok" style="font-size:10px;margin-left:6px">免费</span>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">修改片名、梗概（Logline）、目标平台、题材、分级与单集时长，仅保存配置，不会自动重跑</div></div>
+          <span class="pill">修改</span></div>
+        <div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px" id="pt_hit">
+          <div><b style="font-size:var(--fs-table)">${ico("pulse")} 爆款结构体检</b> <span class="pill ok" style="font-size:10px;margin-left:6px">免费</span>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">检测当前剧本的黄金 3 秒钩子、中点反转、爽点密度与卡点位置，找出拖沓场次</div></div>
+          <span class="pill">进入</span></div>
+        <div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px" id="pt_mkt">
+          <div><b style="font-size:var(--fs-table)">${ico("sparkle")} 营销宣发素材</b> <span class="pill ok" style="font-size:10px;margin-left:6px">免费</span>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">基于本剧信息生成抖音/红果/快手发布标题、钩子文案与宣发排期</div></div>
+          <span class="pill">进入</span></div>
+        <div class="card click" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-color:var(--line-strong)" id="pt_prod">
+          <div><b style="font-size:var(--fs-table)">${ico("film")} 一键全流程（批量/演示）</b> <span class="pill gold" style="font-size:10px;margin-left:6px">会覆盖分镜</span>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:4px">一口气跑完 19 阶段 + 重建分镜 + 批量抽卡 + 组装时间线；<b>日常精修推荐按页面「5 步导航」逐步操作</b></div></div>
+          <span class="pill gold">执行</span></div>
+      </div>
+    </div></div>`;
+  document.body.appendChild(modal);
+  const closeSelf = () => modal.remove();
+  modal.querySelector("#pt_close").onclick = closeSelf;
+  modal.onclick = (e) => { if (e.target === modal) closeSelf(); };
+  modal.querySelector("#pt_edit").onclick = () => { closeSelf(); editProject(p); };
+  modal.querySelector("#pt_hit").onclick = () => { closeSelf(); window._HIT_PROJECT = String(id); go("hits"); };
+  modal.querySelector("#pt_mkt").onclick = () => { closeSelf(); window._MKT_PROJECT = String(id); go("marketing"); };
+  modal.querySelector("#pt_prod").onclick = () => {
+    closeSelf();
+    confirmDialog(
+      "确认执行「一键全流程」？",
+      "这是一键批量初始化/演示操作，会连续执行多个阶段并覆盖已有分镜和候选图。",
+      () => produceAll(id),
+      "仍然执行全流程",
+      [
+        "<b>执行步骤：</b>19 阶段流水线 → 重建分镜表 → 批量抽卡候选 → 时间线组装。",
+        "<b>覆盖警告：</b>当前已手动调整过的镜头参数和候选选图会被覆盖。",
+        "<b>推荐做法：</b>如果你正在精修真实短剧，点「取消」并按页面 ①→⑤ 五步逐项操作更可控、更省额度。",
+      ]
+    );
+  };
+}
 function editProject(p) {
+  const curMin = Number(p.minutes || 2);
+  const minOpts = Array.from(new Set([1, 2, 3, 5, 10, 22, 30, 45, curMin])).sort((a, b) => a - b);
   const modal = document.createElement("div"); modal.className = "modal"; modal.id = "pmmodal";
-  modal.innerHTML = `<div class="box" style="max-width:560px">
-    <div class="mhead"><h2>项目设置</h2><button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
-    <div class="mbody"><div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">已产出阶段修改会提示重跑影响（M1.4-F03）。</div>
+  modal.innerHTML = `<div class="box" style="max-width:580px">
+    <div class="mhead"><h2>项目基础设置</h2><button class="btn ghost sm" id="pm_close">关闭</button></div>
+    <div class="mbody"><div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">这里仅保存项目基础信息，<b>不会自动重跑</b>或消耗模型额度；如需让修改生效到剧本，保存后可按需点「AI 精写」。</div>
     <div class="stack">
       <label class="muted" style="font-size:var(--fs-meta)">片名</label><input id="e_title" value="${esc(p.title)}">
-      <label class="muted" style="font-size:var(--fs-meta)">Logline</label><input id="e_logline" value="${esc(p.logline)}">
+      <label class="muted" style="font-size:var(--fs-meta)">一句话梗概（Logline，建议 ≤120 字，决定剧本主线与门禁校验）</label><input id="e_logline" value="${esc(p.logline)}">
       <div class="row2">
-        <div><label class="muted" style="font-size:var(--fs-meta)">目标平台</label><input id="e_platform" value="${esc(p.platform || "")}"></div>
-        <div><label class="muted" style="font-size:var(--fs-meta)">题材</label><input id="e_genre" value="${esc(p.genre || "")}"></div></div>
+        <div><label class="muted" style="font-size:var(--fs-meta)">目标发布平台（如 红果短剧 / 抖音 / 优酷）</label><input id="e_platform" value="${esc(p.platform || "")}"></div>
+        <div><label class="muted" style="font-size:var(--fs-meta)">题材类型（影响爆款结构体检配方）</label><input id="e_genre" value="${esc(p.genre || "")}"></div></div>
       <div class="row2">
-        <div><label class="muted" style="font-size:var(--fs-meta)">分级</label><select id="e_rating">
+        <div><label class="muted" style="font-size:var(--fs-meta)">内容分级（决定合规审核口径）</label><select id="e_rating">
           ${["全龄","12+","16+"].map(r => `<option ${r === p.rating ? "selected" : ""}>${r}</option>`).join("")}</select></div>
-        <div><label class="muted" style="font-size:var(--fs-meta)">单集时长</label><select id="e_minutes">
-          ${[22,30,45].map(m => `<option value="${m}" ${m === p.minutes ? "selected" : ""}>${m} 分钟/集</option>`).join("")}</select></div></div>
-      <button class="btn" onclick="saveProject(${p.id})">保存</button>
+        <div><label class="muted" style="font-size:var(--fs-meta)">单集目标时长（微短剧常用 1–3 分钟）</label><select id="e_minutes" data-orig="${curMin}">
+          ${minOpts.map(m => `<option value="${m}" ${m === curMin ? "selected" : ""}>${m} 分钟/集</option>`).join("")}</select></div></div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:6px">
+        <button class="btn ghost" id="pm_cancel">取消</button>
+        <button class="btn" onclick="saveProject(${p.id})">保存设置</button></div>
     </div></div></div>`;
   document.body.appendChild(modal);
+  const closeSelf = () => modal.remove();
+  modal.querySelector("#pm_close").onclick = closeSelf;
+  modal.querySelector("#pm_cancel").onclick = closeSelf;
+  modal.onclick = (e) => { if (e.target === modal) closeSelf(); };
 }
 async function saveProject(id) {
+  const minEl = $("#e_minutes");
+  const newMin = parseInt(minEl.value, 10);
+  const origMin = parseInt(minEl.dataset.orig || "0", 10);
   const body = { title: $("#e_title").value, logline: $("#e_logline").value,
     platform: $("#e_platform").value, genre: $("#e_genre").value,
-    rating: $("#e_rating").value, minutes: parseInt($("#e_minutes").value, 10) };
+    rating: $("#e_rating").value };
+  if (newMin && newMin !== origMin) body.minutes = newMin;
   try { await api("/api/dramas/" + id, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    closeModal(); toast("已保存"); viewProject(id);
+    closeModal(); toast("项目设置已保存"); viewProject(id);
   } catch (e) { toast("" + e.message); }
 }
 function pickEp(id, n) { CUR_EP = n; viewProject(id); }
 async function produceAll(id) {
-  const b = $("#prodbtn"); b.disabled = true;
+  const b = $("#prodbtn") || $("#runbtn");
+  const orig = b ? b.innerHTML : "";
+  if (b) b.disabled = true;
   const t0 = Date.now();
-  const tick = setInterval(() => { b.textContent = "制作中… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
+  toast("一键全流程已启动，请稍候…");
+  const tick = setInterval(() => { if (b) b.textContent = "全流程制作中… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
   try { const r = await api("/api/dramas/" + id + "/produce", { method: "POST" });
     toast("完成：" + r.stages_passed + "/" + r.stages_total + " 阶段 · " + r.shots + " 镜 · 成片 " + r.total_duration + "s");
-    CUR.stage = null; viewProject(id);
+    CUR.stage = "M4 分镜"; viewProject(id);
   } catch (e) { toast("" + e.message); }
   clearInterval(tick);
-  b.disabled = false; b.innerHTML = ico("sparkle") + " 一键全流程";
+  if (b) { b.disabled = false; b.innerHTML = orig || (ico("play") + " 运行流水线"); }
 }
 async function runPipeline(id) {
-  const b = $("#runbtn"); b.disabled = true;
+  const b = $("#runbtn");
+  if (b) b.disabled = true;
   const t0 = Date.now();
-  const tick = setInterval(() => { b.textContent = "运行中… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
+  const tick = setInterval(() => { if (b) b.textContent = "运行中… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
   try { const r = await api("/api/dramas/" + id + "/run", { method: "POST" });
-    toast("流水线完成 " + r.summary.passed + "/" + r.summary.total); CUR.stage = null; viewProject(id);
-  } catch (e) { toast("" + e.message); b.disabled = false; b.innerHTML = ico("play") + " 运行流水线"; }
+    toast("流水线完成 " + r.summary.passed + "/" + r.summary.total); viewProject(id);
+  } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.innerHTML = ico("play") + " 运行流水线"; } }
   finally { clearInterval(tick); }
 }
 
