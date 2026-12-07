@@ -386,6 +386,24 @@ class ModelProvider(Base):
     updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
 
 
+class ModelProfile(Base):
+    """统一模型配置方案：1 条记录管 1 套 Key + Base URL + 配套模型；全局同时仅 1 套 active。"""
+    __tablename__ = "model_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    billing_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="payg")
+    vendor: Mapped[str] = mapped_column(String(64), nullable=False, default="dashscope")
+    base_url: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    api_key: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    models: Mapped[dict] = mapped_column(JSON, default=dict)
+    url_overrides: Mapped[dict] = mapped_column(JSON, default=dict)
+    note: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    active: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
 class Run(Base):
     """流水线运行记录（每次 run_pipeline 落一行，供工作台回看）。"""
     __tablename__ = "runs"

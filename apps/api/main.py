@@ -110,6 +110,46 @@ def _seed_model_providers_from_legacy():
 
 _seed_model_providers_from_legacy()
 
+
+def _seed_model_profile_from_existing():
+    """首次升级时把既有激活的同 Key ModelProvider 自动归并为 1 条 ModelProfile，避免老用户丢配置。"""
+    with Session() as s:
+        if s.query(jobs_db.ModelProfile).count():
+            return
+        rows = s.scalars(select(jobs_db.ModelProvider).where(
+            jobs_db.ModelProvider.active.is_(True)).order_by(jobs_db.ModelProvider.id)).all()
+        keyed = [r for r in rows if (r.api_key or "").strip()]
+        if not keyed:
+            return
+        # 以 text 优先选主 Key，把同 Key 的各 kind 归并为 1 条配置方案
+        primary = next((r for r in keyed if r.kind == "text"), keyed[0])
+        pk = (primary.api_key or "").strip()
+        grouped = [r for r in keyed if (r.api_key or "").strip() == pk]
+        models = {r.kind: (r.model or "").strip() for r in grouped if (r.model or "").strip()}
+        if not models:
+            return
+        base_url = (primary.api_url or "").strip() or next(
+            ((r.api_url or "").strip() for r in grouped if (r.api_url or "").strip()), "")
+        bm = sup_config.detect_billing_mode(pk, base_url)
+        if "aliyuncs.com" in base_url.lower():
+            vendor = "dashscope"
+            name = "阿里云百炼 · Token Plan 套餐" if bm == "token_plan" else "阿里云百炼 · 按量通用"
+            note = (sup_config.PROFILE_BILLING_MODES.get(bm) or {}).get("hint", "")
+        elif "volces.com" in base_url.lower():
+            vendor, name, note = "volcengine", "火山方舟 · 现有配置", ""
+        elif "302.ai" in base_url.lower():
+            vendor, name, note = "302ai", "302.AI · 现有配置", ""
+        else:
+            vendor, name, note = "custom", "现有默认配置方案", ""
+        s.add(jobs_db.ModelProfile(
+            name=name, billing_mode=bm, vendor=vendor, base_url=base_url,
+            api_key=pk, models=models, url_overrides={}, note=note, active=True,
+        ))
+        s.commit()
+
+
+_seed_model_profile_from_existing()
+
 app = FastAPI(title="AADO API", version="0.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -245,17 +285,33 @@ class UpdateProject(BaseModel):
     minutes: Optional[int] = None
 
 
-# 模型参数配置（env 为默认；每个 kind 可配置多个提供商，仅 active 生效；API 永不回传明文）
+# 模型参数配置（env 为默认；叠加分项 ModelProvider；激活的 ModelProfile 整体优先级最高；API 永不回传明文）
 def _load_model_config():
     cfg = sup_config.load_from_env()
     with Session() as s:
         rows = s.scalars(select(jobs_db.ModelProvider).where(
             jobs_db.ModelProvider.active.is_(True))).all()
+        active_prof = s.scalars(select(jobs_db.ModelProfile).where(
+            jobs_db.ModelProfile.active.is_(True)).order_by(
+            jobs_db.ModelProfile.id.desc())).first()
     for r in rows:
         if r.kind in sup_config.MODEL_KINDS:
             cfg[r.kind] = {"model": r.model or "", "api_key": r.api_key or "",
                            "api_url": r.api_url or "",
                            "provider_id": r.id, "provider_name": r.name}
+    if active_prof is not None:
+        resolved = sup_config.resolve_profile_config({
+            "id": active_prof.id,
+            "name": active_prof.name,
+            "billing_mode": active_prof.billing_mode,
+            "vendor": active_prof.vendor,
+            "base_url": active_prof.base_url,
+            "api_key": active_prof.api_key,
+            "models": active_prof.models or {},
+            "url_overrides": active_prof.url_overrides or {},
+        })
+        for kind, spec in resolved.items():
+            cfg[kind] = spec
     return cfg
 
 
@@ -292,13 +348,50 @@ def _providers_by_kind():
     return out
 
 
+def _profile_json(p):
+    key = str(p.api_key or "")
+    models = {k: str(v).strip() for k, v in (p.models or {}).items()
+              if k in sup_config.MODEL_KINDS and str(v or "").strip()}
+    overrides = {k: str(v).strip() for k, v in (p.url_overrides or {}).items()
+                 if k in sup_config.MODEL_KINDS and str(v or "").strip()}
+    bm = p.billing_mode or "custom"
+    bm_meta = sup_config.PROFILE_BILLING_MODES.get(bm) or sup_config.PROFILE_BILLING_MODES["custom"]
+    derived = {k: sup_config.derive_kind_url(p.base_url or "", k, overrides) for k in models}
+    return {
+        "id": p.id,
+        "name": p.name,
+        "billing_mode": bm,
+        "billing_label": bm_meta["label"],
+        "vendor": p.vendor or "custom",
+        "base_url": p.base_url or "",
+        "api_key": "",
+        "api_key_set": bool(key),
+        "api_key_hint": _key_hint(key),
+        "models": models,
+        "url_overrides": overrides,
+        "derived_urls": derived,
+        "note": p.note or "",
+        "active": bool(p.active),
+        "created_at": p.created_at.isoformat() if p.created_at else "",
+        "updated_at": p.updated_at.isoformat() if p.updated_at else "",
+    }
+
+
+def _all_profiles():
+    with Session() as s:
+        rows = s.scalars(select(jobs_db.ModelProfile).order_by(
+            jobs_db.ModelProfile.active.desc(), jobs_db.ModelProfile.id.asc())).all()
+    return [_profile_json(r) for r in rows]
+
+
 def _public_model_config(cfg):
     out = {}
     for kind in sup_config.MODEL_KINDS:
         c = cfg.get(kind, {})
         key = str(c.get("api_key") or "")
-        source = "provider" if c.get("provider_id") else (
-            "env" if (c.get("model") or c.get("api_url") or key) else "none")
+        source = "profile" if c.get("profile_id") else (
+            "provider" if c.get("provider_id") else (
+                "env" if (c.get("model") or c.get("api_url") or key) else "none"))
         out[kind] = {
             "model": c.get("model") or "",
             "api_url": c.get("api_url") or "",
@@ -306,7 +399,10 @@ def _public_model_config(cfg):
             "api_key_set": bool(key),
             "api_key_hint": _key_hint(key),
             "provider_id": c.get("provider_id"),
-            "provider_name": c.get("provider_name") or ("环境变量" if source == "env" else ""),
+            "provider_name": c.get("provider_name") or c.get("profile_name") or ("环境变量" if source == "env" else ""),
+            "profile_id": c.get("profile_id"),
+            "profile_name": c.get("profile_name") or "",
+            "billing_mode": c.get("billing_mode") or "",
             "source": source,
         }
     return out
@@ -581,8 +677,13 @@ def models_page():
 
 
 def _models_payload():
+    profiles = _all_profiles()
+    active_prof = next((p for p in profiles if p["active"]), None)
     return {"config": _public_model_config(_model_config),
             "providers": _providers_by_kind(),
+            "profiles": profiles,
+            "active_profile_id": active_prof["id"] if active_prof else None,
+            "core_ready": sup_config.core_ready(_model_config),
             "available": sup_config.available_kinds(_model_config)}
 
 
@@ -627,7 +728,8 @@ def get_model_config():
                 optional_kinds=list(sup_config.OPTIONAL_KINDS),
                 optional_skip_reasons=dict(sup_config.OPTIONAL_SKIP_REASONS),
                 starter_bundles=list(sup_config.STARTER_BUNDLES),
-                core_ready=sup_config.core_ready(_model_config),
+                profile_templates=list(sup_config.PROFILE_TEMPLATES),
+                billing_modes=dict(sup_config.PROFILE_BILLING_MODES),
                 capabilities=list(sup_config.CAPABILITY_FIELDS),
                 presets=sup_config.PRESETS,
                 provider_groups=list(sup_config.PROVIDER_GROUPS),
@@ -636,13 +738,220 @@ def get_model_config():
                           "non_commercial": ["InsightFace", "ArcFace"]})
 
 
+def _profile_values(body, current=None):
+    """校验并合并 ModelProfile 字段；空 API Key 或掩码保留原值，api_key_clear=True 清除。"""
+    name = str(body.get("name", current.name if current else "") or "").strip()
+    vendor = str(body.get("vendor", current.vendor if current else "custom") or "custom").strip()[:64]
+    base_url = str(body.get("base_url", current.base_url if current else "") or "").strip()
+    note = str(body.get("note", current.note if current else "") or "").strip()[:256]
+    api_key = (current.api_key or "") if current else ""
+    if body.get("api_key_clear") is True:
+        api_key = ""
+    elif "api_key" in body:
+        val = str(body.get("api_key") or "").strip()
+        if val and not _looks_like_mask(val):
+            api_key = val
+    raw_models = body.get("models") if "models" in body else (dict(current.models or {}) if current else {})
+    models = {}
+    if isinstance(raw_models, dict):
+        for k, v in raw_models.items():
+            if k in sup_config.MODEL_KINDS and str(v or "").strip():
+                models[k] = str(v).strip()
+    raw_ov = body.get("url_overrides") if "url_overrides" in body else (
+        dict(current.url_overrides or {}) if current else {})
+    overrides = {}
+    if isinstance(raw_ov, dict):
+        for k, v in raw_ov.items():
+            if k in sup_config.MODEL_KINDS and str(v or "").strip():
+                overrides[k] = str(v).strip()
+    bm_in = body.get("billing_mode") if "billing_mode" in body else (current.billing_mode if current else "")
+    billing_mode = sup_config.detect_billing_mode(api_key, base_url, explicit=bm_in or "")
+    errs = sup_config.validate_profile({
+        "name": name, "base_url": base_url, "api_key": api_key,
+        "billing_mode": billing_mode, "models": models, "url_overrides": overrides,
+    })
+    if errs:
+        raise HTTPException(status_code=422, detail="；".join(errs))
+    return {
+        "name": name, "vendor": vendor, "billing_mode": billing_mode,
+        "base_url": base_url, "api_key": api_key, "models": models,
+        "url_overrides": overrides, "note": note,
+    }
+
+
+@app.get("/api/models/profiles")
+def list_model_profiles():
+    return {"profiles": _all_profiles()}
+
+
+@app.post("/api/models/profiles")
+def create_model_profile(body: dict):
+    """创建 1 条统一模型配置方案（1 套 Key + Base URL + 配套模型），可选立即切换生效。"""
+    vals = _profile_values(body or {})
+    activate = body.get("activate")
+    with Session() as s:
+        dup = s.scalars(select(jobs_db.ModelProfile).where(
+            jobs_db.ModelProfile.name == vals["name"])).first()
+        if dup is not None:
+            raise HTTPException(status_code=409, detail="已存在同名配置方案：%s" % vals["name"])
+        has_active = s.scalars(select(jobs_db.ModelProfile).where(
+            jobs_db.ModelProfile.active.is_(True))).first() is not None
+        should_activate = bool(activate) if activate is not None else (not has_active)
+        if should_activate:
+            for other in s.scalars(select(jobs_db.ModelProfile).where(
+                    jobs_db.ModelProfile.active.is_(True))).all():
+                other.active = False
+        row = jobs_db.ModelProfile(active=should_activate, **vals)
+        s.add(row)
+        s.commit()
+        s.refresh(row)
+        prof = _profile_json(row)
+    return dict(_reload_models(), profile=prof, persistence=_persistence_info())
+
+
+@app.put("/api/models/profiles/{profile_id}")
+def update_model_profile(profile_id: int, body: dict):
+    """编辑单条配置方案；留空 Key 保持原值；传 activate=True 可保存并立即切换生效。"""
+    body = body or {}
+    with Session() as s:
+        row = s.get(jobs_db.ModelProfile, profile_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="配置方案不存在")
+        vals = _profile_values(body, current=row)
+        dup = s.scalars(select(jobs_db.ModelProfile).where(
+            jobs_db.ModelProfile.name == vals["name"],
+            jobs_db.ModelProfile.id != profile_id)).first()
+        if dup is not None:
+            raise HTTPException(status_code=409, detail="已存在同名配置方案：%s" % vals["name"])
+        for k, v in vals.items():
+            setattr(row, k, v)
+        if body.get("activate") is True:
+            for other in s.scalars(select(jobs_db.ModelProfile).where(
+                    jobs_db.ModelProfile.id != profile_id,
+                    jobs_db.ModelProfile.active.is_(True))).all():
+                other.active = False
+            row.active = True
+        elif body.get("activate") is False:
+            row.active = False
+        s.commit()
+        s.refresh(row)
+        prof = _profile_json(row)
+    return dict(_reload_models(), profile=prof, persistence=_persistence_info())
+
+
+@app.post("/api/models/profiles/{profile_id}/activate")
+def activate_model_profile(profile_id: int):
+    """一键切换：将该配置方案设为全局唯一生效方案，其余自动停用。"""
+    with Session() as s:
+        row = s.get(jobs_db.ModelProfile, profile_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="配置方案不存在")
+        for other in s.scalars(select(jobs_db.ModelProfile)).all():
+            other.active = (other.id == profile_id)
+        s.commit()
+        prof = _profile_json(row)
+    return dict(_reload_models(), profile=prof)
+
+
+@app.post("/api/models/profiles/{profile_id}/deactivate")
+def deactivate_model_profile(profile_id: int):
+    """停用该配置方案（回退到下方高级分项或环境变量默认）。"""
+    with Session() as s:
+        row = s.get(jobs_db.ModelProfile, profile_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="配置方案不存在")
+        row.active = False
+        s.commit()
+        prof = _profile_json(row)
+    return dict(_reload_models(), profile=prof)
+
+
+@app.delete("/api/models/profiles/{profile_id}")
+def delete_model_profile(profile_id: int):
+    """删除配置方案；若删除的是当前生效方案，自动接续最近一条备用方案。"""
+    with Session() as s:
+        row = s.get(jobs_db.ModelProfile, profile_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="配置方案不存在")
+        was_active = bool(row.active)
+        s.delete(row)
+        s.flush()
+        if was_active:
+            nxt = s.scalars(select(jobs_db.ModelProfile).order_by(
+                jobs_db.ModelProfile.id.desc())).first()
+            if nxt is not None:
+                nxt.active = True
+        s.commit()
+    return dict(_reload_models(), deleted=True)
+
+
+@app.post("/api/models/profiles/{profile_id}/test")
+def test_model_profile(profile_id: int):
+    """轻量连通测试（免费 GET /models 探测，不扣视频/生图费用，10s 超时）。"""
+    import time as _time
+    import httpx as _httpx
+    with Session() as s:
+        row = s.get(jobs_db.ModelProfile, profile_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="配置方案不存在")
+        prof = _profile_json(row)
+        key = (row.api_key or "").strip()
+        base_url = (row.base_url or "").strip()
+        models = dict(row.models or {})
+        overrides = dict(row.url_overrides or {})
+    if not key:
+        return {"ok": False, "detail": "该方案未设置 API Key", "profile_id": profile_id}
+    probe_base = sup_config.derive_kind_url(base_url, "text", overrides)
+    if not probe_base:
+        return {"ok": False, "detail": "该方案未设置 Base URL", "profile_id": profile_id}
+    probe_url = probe_base.rstrip("/") + "/models"
+    t0 = _time.time()
+    try:
+        r = _httpx.get(probe_url, headers={"Authorization": "Bearer " + key}, timeout=10.0)
+        ms = int((_time.time() - t0) * 1000)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "status_code": 0, "elapsed_ms": int((_time.time() - t0) * 1000),
+                "probe_url": probe_url, "detail": "网络不可达：%s" % str(e)[:180]}
+    if r.status_code == 200:
+        avail_ids = set()
+        try:
+            body = r.json()
+            for item in (body.get("data") or []):
+                if isinstance(item, dict) and item.get("id"):
+                    avail_ids.add(str(item["id"]))
+        except Exception:  # noqa: BLE001
+            pass
+        checked = {}
+        for k, m in models.items():
+            if m:
+                checked[k] = {"model": m, "listed": (m in avail_ids) if avail_ids else None}
+        return {
+            "ok": True,
+            "status_code": 200,
+            "elapsed_ms": ms,
+            "probe_url": probe_url,
+            "listed_count": len(avail_ids),
+            "models_check": checked,
+            "detail": "连通成功（%dms，服务端返回 %d 个可用模型）" % (ms, len(avail_ids))
+            if avail_ids else ("连通成功（%dms）" % ms),
+        }
+    return {
+        "ok": False,
+        "status_code": r.status_code,
+        "elapsed_ms": ms,
+        "probe_url": probe_url,
+        "detail": "端点返回 HTTP %d：%s" % (r.status_code, (r.text or "")[:180]),
+    }
+
+
 @app.post("/api/models/quick-setup")
 def quick_setup_models(body: dict):
-    """极简一键配置：用 1 个主流平台 Key 一次配齐核心 3 类（文本/图像/视频），可选同步配语音。"""
+    """极简一键配置：用 1 个主流平台 Key 生成 1 条统一配置方案（不再拆散成多条）并立即生效。"""
     bundle_id = str(body.get("bundle_id") or "").strip()
     api_key = str(body.get("api_key") or "").strip()
     include_tts = bool(body.get("include_tts", False))
     custom_url = str(body.get("api_url") or "").strip()
+    custom_name = str(body.get("name") or "").strip()
     if not bundle_id:
         raise HTTPException(status_code=422, detail="请选择一个主流套餐")
     if not api_key:
@@ -654,30 +963,44 @@ def quick_setup_models(body: dict):
     expanded = sup_config.expand_starter_bundle(bundle_id, api_key, include_tts=include_tts, custom_url=custom_url)
     if expanded is None:
         raise HTTPException(status_code=422, detail="未知的一键套餐：%s" % bundle_id)
-    configured_kinds = []
+    bundle = sup_config.get_starter_bundle(bundle_id) or {}
+    base_url = custom_url or (expanded.get("text") or {}).get("api_url") or bundle.get("api_url") or ""
+    bm = sup_config.detect_billing_mode(api_key, base_url)
+    if custom_name:
+        prof_name = custom_name[:80]
+    elif bundle_id == "dashscope_onekey":
+        prof_name = "阿里云百炼 · Token Plan 套餐" if bm == "token_plan" else "阿里云百炼 · 按量通用"
+    else:
+        prof_name = (bundle.get("name") or bundle_id).split("（")[0].strip()[:80]
+    models = {k: spec["model"] for k, spec in expanded.items() if spec.get("model")}
+    configured_kinds = list(models.keys())
+    note = (sup_config.PROFILE_BILLING_MODES.get(bm) or {}).get("hint", "")
     with Session() as s:
-        for kind, spec in expanded.items():
-            row = s.scalars(select(jobs_db.ModelProvider).where(
-                jobs_db.ModelProvider.kind == kind,
-                jobs_db.ModelProvider.name == spec["name"])).first()
-            if row is None:
-                row = jobs_db.ModelProvider(kind=kind, name=spec["name"])
-                s.add(row)
-                s.flush()
-            for other in s.scalars(select(jobs_db.ModelProvider).where(
-                    jobs_db.ModelProvider.kind == kind,
-                    jobs_db.ModelProvider.id != row.id)).all():
-                other.active = False
-            row.model = spec["model"]
-            row.api_url = spec["api_url"]
-            row.api_key = spec["api_key"]
-            row.active = True
-            configured_kinds.append(kind)
+        row = s.scalars(select(jobs_db.ModelProfile).where(
+            jobs_db.ModelProfile.name == prof_name)).first()
+        if row is None:
+            row = jobs_db.ModelProfile(name=prof_name)
+            s.add(row)
+            s.flush()
+        for other in s.scalars(select(jobs_db.ModelProfile).where(
+                jobs_db.ModelProfile.id != row.id,
+                jobs_db.ModelProfile.active.is_(True))).all():
+            other.active = False
+        row.billing_mode = bm
+        row.vendor = bundle_id.replace("_onekey", "")
+        row.base_url = base_url
+        row.api_key = api_key
+        row.models = models
+        row.url_overrides = {}
+        row.note = note
+        row.active = True
         s.commit()
+        s.refresh(row)
+        prof = _profile_json(row)
     payload = _reload_models()
     return dict(payload,
+                profile=prof,
                 configured_kinds=configured_kinds,
-                core_ready=sup_config.core_ready(_model_config),
                 persistence=_persistence_info())
 
 
@@ -727,6 +1050,19 @@ def update_model_config(body: dict):
                 if val and not _looks_like_mask(val):
                     api_key = val
             row.api_key = str(api_key or "")
+        # 兼容清理：若通过旧版 PUT /api/models/config 显式清除 Key，同步从当前激活方案移除对应 kind
+        cleared_kinds = [k for k, c in updates.items() if c.get("api_key_clear") is True]
+        if cleared_kinds:
+            act_prof = s.scalars(select(jobs_db.ModelProfile).where(
+                jobs_db.ModelProfile.active.is_(True))).first()
+            if act_prof is not None:
+                pm = dict(act_prof.models or {})
+                for ck in cleared_kinds:
+                    pm.pop(ck, None)
+                act_prof.models = pm
+                if not pm:
+                    act_prof.api_key = ""
+                    act_prof.active = False
         s.commit()
     payload = _reload_models()
     return dict(payload, warnings=sup_config.validate_config(_model_config),

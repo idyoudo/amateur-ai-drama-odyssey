@@ -93,6 +93,40 @@ exp4 = sup_config.expand_starter_bundle("dashscope_onekey", "sk-demo", include_t
 check("一键套餐勾选 TTS 展开 4 类", exp4 is not None and set(exp4.keys()) == {"text", "image", "video", "tts"})
 check("未知套餐返回 None", sup_config.expand_starter_bundle("unknown_bundle", "sk-demo") is None)
 
+# 统一配置方案（ModelProfile）：单条 Base URL 双端点派生 + 计费识别 + 校验
+check("TokenPlan 自动识别 billing_mode",
+      sup_config.detect_billing_mode("sk-sp-demo", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") == "token_plan")
+check("按量业务空间自动识别 payg",
+      sup_config.detect_billing_mode("sk-ws-demo", "https://llm-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") == "payg")
+check("百炼 TokenPlan 文本派生 compatible-mode",
+      sup_config.derive_kind_url("https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic", "text")
+      == "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+check("百炼 TokenPlan 视频派生 /api/v1",
+      sup_config.derive_kind_url("https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "video")
+      == "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1")
+check("百炼业务空间图像派生 /api/v1",
+      sup_config.derive_kind_url("https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "image")
+      == "https://llm-demo.cn-beijing.maas.aliyuncs.com/api/v1")
+_prof_res = sup_config.resolve_profile_config({
+    "id": 1, "name": "百炼 TokenPlan", "billing_mode": "token_plan",
+    "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "api_key": "sk-sp-xyz",
+    "models": {"text": "qwen4-max", "image": "wan2.7-image-pro", "video": "wan3.0-video", "tts": "qwen-audio-3.0-tts-plus"},
+})
+check("Profile 展开 4 类且双端点正确",
+      set(_prof_res.keys()) == {"text", "image", "video", "tts"}
+      and _prof_res["text"]["api_url"].endswith("/compatible-mode/v1")
+      and _prof_res["video"]["api_url"].endswith("/api/v1")
+      and _prof_res["image"]["api_url"].endswith("/api/v1"))
+check("Profile 校验：缺名报错", len(sup_config.validate_profile({"name": "", "models": {"text": "qwen4-max"}})) > 0)
+check("Profile 校验：非法 URL 报错",
+      len(sup_config.validate_profile({"name": "p1", "base_url": "ftp://bad", "models": {"text": "q"}})) > 0)
+check("Profile 校验：全空模型报错",
+      len(sup_config.validate_profile({"name": "p1", "base_url": "https://a.com", "models": {}})) > 0)
+check("Profile 校验：合法配置通过",
+      sup_config.validate_profile({"name": "p1", "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                                   "models": {"text": "qwen4-max", "video": "wan3.0-video"}}) == [])
+
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)

@@ -279,6 +279,62 @@ client.put("/api/models/config", headers=H, json={"config": {
     "video": {"api_key_clear": True},
 }})
 
+# 统一单条配置方案（ModelProfile）：新建 / 防重名 / 一键整体切换 / 编辑保留 Key / 删除接续
+_p_payg = client.post("/api/models/profiles", headers=H, json={
+    "name": "阿里云百炼 · 按量通用测试",
+    "vendor": "dashscope",
+    "base_url": "https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "api_key": "sk-ws-demo-payg1111",
+    "models": {"text": "qwen4-max", "image": "wan2.7-image-pro", "video": "wan3.0-video", "tts": "qwen-audio-3.0-tts-plus"},
+    "activate": True,
+})
+_d1 = _p_payg.json()
+check("新建按量方案成功且生效",
+      _p_payg.status_code == 200 and _d1["profile"]["active"] is True
+      and _d1["profile"]["billing_mode"] == "payg"
+      and _d1["config"]["text"]["source"] == "profile"
+      and _d1["config"]["video"]["api_url"] == "https://llm-demo.cn-beijing.maas.aliyuncs.com/api/v1")
+check("新建方案不泄露明文 Key",
+      "sk-ws-demo-payg1111" not in _p_payg.text and _d1["profile"]["api_key_hint"].endswith("1111"))
+check("重名方案 409",
+      client.post("/api/models/profiles", headers=H, json={
+          "name": "阿里云百炼 · 按量通用测试",
+          "base_url": "https://example.com/v1",
+          "models": {"text": "qwen4-max"},
+      }).status_code == 409)
+_p_tp = client.post("/api/models/profiles", headers=H, json={
+    "name": "阿里云百炼 · TokenPlan 测试",
+    "vendor": "dashscope",
+    "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "api_key": "sk-sp-demo-tp2222",
+    "models": {"text": "qwen4-max", "image": "wan2.7-image-pro", "video": "wan3.0-video"},
+    "activate": False,
+})
+_d2 = _p_tp.json()
+check("新建备用 TokenPlan 方案不打断当前生效",
+      _p_tp.status_code == 200 and _d2["profile"]["active"] is False
+      and _d2["profile"]["billing_mode"] == "token_plan"
+      and _d2["active_profile_id"] == _d1["profile"]["id"])
+_sw = client.post("/api/models/profiles/%d/activate" % _d2["profile"]["id"], headers=H)
+_dsw = _sw.json()
+check("一键切换 TokenPlan 方案生效（文本+视频同步切换）",
+      _sw.status_code == 200 and _dsw["active_profile_id"] == _d2["profile"]["id"]
+      and _dsw["config"]["text"]["api_url"] == "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+      and _dsw["config"]["video"]["api_url"] == "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1"
+      and _dsw["config"]["video"]["api_key_hint"].endswith("2222")
+      and sum(1 for x in _dsw["profiles"] if x["active"]) == 1)
+_ed = client.put("/api/models/profiles/%d" % _d2["profile"]["id"], headers=H, json={
+    "note": "仅限交互调试", "api_key": "",
+})
+check("编辑方案留空保留原 Key",
+      _ed.status_code == 200 and _ed.json()["profile"]["api_key_set"] is True
+      and _ed.json()["profile"]["note"] == "仅限交互调试")
+# 清理测试方案，确保后续流水线继续走离线 Mock
+client.delete("/api/models/profiles/%d" % _d2["profile"]["id"], headers=H)
+client.delete("/api/models/profiles/%d" % _d1["profile"]["id"], headers=H)
+for _left in list(client.get("/api/models/profiles", headers=H).json().get("profiles") or []):
+    client.delete("/api/models/profiles/%d" % _left["id"], headers=H)
+
 # 项目详情 + 静态资源
 r = client.get("/api/dramas/%d" % pid, headers=H)
 check("项目详情 200", r.status_code == 200 and r.json()["title"] == "回声")

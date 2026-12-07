@@ -5361,15 +5361,254 @@ function modelQuickBundleChange() {
   if (urlEl && b) urlEl.placeholder = b.api_url || "留空使用官方默认地址";
   if (ttsWrap) ttsWrap.style.display = (b && b.models && b.models.tts) ? "" : "none";
 }
+function modelProfileById(id) {
+  return ((MODELS.data || {}).profiles || []).find(p => p.id === id) || null;
+}
+function profileDerivePreview(baseUrl) {
+  const u = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!u) return "填写后自动推导调用端点";
+  const low = u.toLowerCase();
+  if (low.includes("aliyuncs.com")) {
+    let root = u;
+    for (const suf of ["/compatible-mode/v1", "/api/v1", "/apps/anthropic", "/v1"]) {
+      if (low.endsWith(suf)) { root = u.slice(0, -suf.length); break; }
+    }
+    return `百炼自动双端点：文本 → ${root}/compatible-mode/v1 ｜ 图像/视频/语音 → ${root}/api/v1`;
+  }
+  if (low.includes("generativelanguage.googleapis.com")) {
+    const root = low.endsWith("/openai") ? u.slice(0, -"/openai".length) : u;
+    return `Gemini 自动双端点：文本/图像 → ${root}/openai ｜ 视频 → ${root}`;
+  }
+  return `统一端点：${u}`;
+}
+function profileUpdatePreview() {
+  const el = $("#pf_url_preview");
+  if (el) el.textContent = profileDerivePreview(($("#pf_url") || {}).value || "");
+  const key = (($("#pf_key") || {}).value || "").trim().toLowerCase();
+  const url = (($("#pf_url") || {}).value || "").trim().toLowerCase();
+  const bm = $("#pf_billing");
+  if (bm && !bm.dataset.touched) {
+    if (key.startsWith("sk-sp-") || url.includes("token-plan.")) bm.value = "token_plan";
+    else if (url.includes("302.ai") || url.includes("openrouter.ai")) bm.value = "gateway";
+    else if (key.startsWith("sk-ws-") || url.includes("aliyuncs.com") || url.includes("volces.com")) bm.value = "payg";
+  }
+}
+function profileApplyTemplate(tplId) {
+  const t = ((MODELS.data || {}).profile_templates || []).find(x => x.id === tplId);
+  if (!t) return;
+  const set = (sel, v) => { const el = $(sel); if (el) el.value = v || ""; };
+  set("#pf_name", t.name);
+  set("#pf_vendor", t.vendor || "custom");
+  const bm = $("#pf_billing");
+  if (bm) { bm.value = t.billing_mode || "payg"; bm.dataset.touched = ""; }
+  set("#pf_url", t.base_url || "");
+  const m = t.models || {};
+  set("#pf_m_text", m.text || "");
+  set("#pf_m_image", m.image || "");
+  set("#pf_m_video", m.video || "");
+  set("#pf_m_tts", m.tts || "");
+  set("#pf_note", t.note || "");
+  profileUpdatePreview();
+}
+function openProfileModal(id, isCopy) {
+  const existing = id ? modelProfileById(id) : null;
+  const editing = existing && !isCopy;
+  const templates = (MODELS.data || {}).profile_templates || [];
+  const modes = (MODELS.data || {}).billing_modes || {};
+  const hasActive = ((MODELS.data || {}).profiles || []).some(p => p.active);
+  const init = existing ? {
+    name: isCopy ? (existing.name + "（副本）") : existing.name,
+    vendor: existing.vendor || "dashscope",
+    billing_mode: existing.billing_mode || "payg",
+    base_url: existing.base_url || "",
+    models: existing.models || {},
+    note: existing.note || "",
+    api_key_set: editing ? existing.api_key_set : false,
+    api_key_hint: editing ? existing.api_key_hint : "",
+  } : (templates[0] ? {
+    name: templates[0].name,
+    vendor: templates[0].vendor,
+    billing_mode: templates[0].billing_mode,
+    base_url: templates[0].base_url,
+    models: templates[0].models || {},
+    note: templates[0].note || "",
+    api_key_set: false, api_key_hint: "",
+  } : { name: "", vendor: "custom", billing_mode: "payg", base_url: "", models: {}, note: "", api_key_set: false, api_key_hint: "" });
+  const modal = document.createElement("div");
+  modal.className = "modal"; modal.id = "profilemodal";
+  modal.innerHTML = `<div class="box" style="max-width:740px">
+    <div class="mhead">
+      <h2>${editing ? "编辑配置方案 · " + esc(existing.name) : (isCopy ? "复制新建配置方案" : "新建模型配置方案")}</h2>
+      <button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
+    <div class="mbody"><div class="stack">
+      ${!editing && templates.length ? `<div>
+        <small class="muted" style="display:block;margin-bottom:6px">快速套用平台模板（自动带出推荐 Base URL 与模型名，再填 Key 即可）</small>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${templates.map(t => `<button type="button" class="btn ghost sm" onclick="profileApplyTemplate('${esc(t.id)}')">${esc(t.name)}</button>`).join("")}
+        </div></div>` : ""}
+      <input type="hidden" id="pf_vendor" value="${esc(init.vendor)}">
+      <div class="prov-form-grid">
+        <label class="fld"><small>方案名称（每条方案只生成 1 条记录）</small>
+          <input id="pf_name" value="${esc(init.name)}" placeholder="例如：阿里云百炼 · 按量通用 / Token Plan 套餐"></label>
+        <label class="fld"><small>计费通道 / 用途</small>
+          <select id="pf_billing" onchange="this.dataset.touched='1'">
+            ${Object.entries(modes).map(([k, v]) => `<option value="${esc(k)}" ${init.billing_mode === k ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
+          </select></label>
+      </div>
+      <div class="prov-form-grid">
+        <label class="fld"><small>API Key（本方案下所有模型共用，永不回传明文）</small>
+          <input id="pf_key" type="password" autocomplete="new-password" value="" oninput="profileUpdatePreview()"
+            placeholder="${init.api_key_set ? "已保存 " + esc(init.api_key_hint) + "（留空不修改）" : "粘贴该通道的 API Key（sk-ws-... 或 sk-sp-...）"}"></label>
+        <label class="fld"><small>Base URL（只填 1 条主地址，百炼自动拆分文本与视频端点）</small>
+          <input id="pf_url" value="${esc(init.base_url)}" oninput="profileUpdatePreview()" placeholder="https://.../compatible-mode/v1"></label>
+      </div>
+      <div id="pf_url_preview" class="muted" style="font-size:var(--fs-meta);padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-2);overflow-wrap:anywhere">
+        ${esc(profileDerivePreview(init.base_url))}</div>
+      <div>
+        <small class="muted" style="display:block;margin-bottom:6px">配套模型（同一方案内统一管理，留空则该项不启用）</small>
+        <div class="prov-form-grid">
+          <label class="fld"><small>文本 / 剧本模型（text）</small>
+            <input id="pf_m_text" value="${esc((init.models || {}).text || "")}" placeholder="如 qwen4-max"></label>
+          <label class="fld"><small>图像 / 定妆与关键帧模型（image）</small>
+            <input id="pf_m_image" value="${esc((init.models || {}).image || "")}" placeholder="如 wan2.7-image-pro"></label>
+          <label class="fld"><small>视频生成模型（video）</small>
+            <input id="pf_m_video" value="${esc((init.models || {}).video || "")}" placeholder="如 wan3.0-video"></label>
+          <label class="fld"><small>语音配音模型（tts，可选）</small>
+            <input id="pf_m_tts" value="${esc((init.models || {}).tts || "")}" placeholder="如 qwen-audio-3.0-tts-plus"></label>
+        </div>
+      </div>
+      <label class="fld"><small>备注 / 合规提醒（可选）</small>
+        <input id="pf_note" value="${esc(init.note)}" placeholder="如：生产按量计费通道 / Token Plan 套餐限交互调试"></label>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center">
+        ${!editing ? `<label class="muted" style="display:flex;gap:8px;align-items:center;font-size:var(--fs-sm)">
+          <input type="checkbox" id="pf_activate" ${!hasActive ? "checked" : ""} style="width:auto"> 保存后立即切换为当前生效方案</label>` : ""}
+        ${init.api_key_set ? `<label class="muted" style="display:flex;gap:8px;align-items:center;font-size:var(--fs-sm)">
+          <input type="checkbox" id="pf_clear_key" style="width:auto"> 清除已保存 Key</label>` : ""}
+      </div>
+      <div class="form-actions">
+        <button class="btn" onclick="profileSave(${editing ? existing.id : "null"})">${editing ? "保存修改" : "保存配置方案"}</button>
+        <button class="btn ghost" onclick="closeModal()">取消</button>
+      </div>
+    </div></div></div>`;
+  document.body.appendChild(modal);
+}
+async function profileSave(id) {
+  const val = sel => (($(sel) || {}).value || "").trim();
+  const models = {};
+  [["text", "#pf_m_text"], ["image", "#pf_m_image"], ["video", "#pf_m_video"], ["tts", "#pf_m_tts"]].forEach(([k, sel]) => {
+    const v = val(sel); if (v) models[k] = v;
+  });
+  const body = {
+    name: val("#pf_name"),
+    vendor: val("#pf_vendor") || "custom",
+    billing_mode: val("#pf_billing") || "payg",
+    base_url: val("#pf_url"),
+    models,
+    note: val("#pf_note"),
+  };
+  const key = val("#pf_key");
+  if (key) body.api_key = key;
+  if ($("#pf_clear_key") && $("#pf_clear_key").checked) body.api_key_clear = true;
+  if (!id && $("#pf_activate")) body.activate = !!$("#pf_activate").checked;
+  if (!body.name) return toast("先填写方案名称");
+  if (!Object.keys(models).length) return toast("至少填写 1 个模型名");
+  try {
+    if (id) {
+      await api("/api/models/profiles/" + id, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      toast("配置方案已保存");
+    } else {
+      await api("/api/models/profiles", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      toast(body.activate ? "已新建并切换生效" : "已新增备用配置方案");
+    }
+    closeModal();
+    await reloadModels();
+  } catch (e) { toast("保存失败：" + e.message); }
+}
+async function profileActivate(id) {
+  const p = modelProfileById(id);
+  try {
+    await api("/api/models/profiles/" + id + "/activate", { method: "POST" });
+    toast("已切换到「" + (p ? p.name : id) + "」");
+    await reloadModels();
+  } catch (e) { toast("切换失败：" + e.message); }
+}
+function profileDelete(id) {
+  const p = modelProfileById(id);
+  confirmDialog("删除配置方案？", `将删除「${p ? p.name : id}」；若它是当前生效方案，系统会自动接续最近一条备用方案。`,
+    async () => {
+      try {
+        await api("/api/models/profiles/" + id, { method: "DELETE" });
+        toast("已删除配置方案");
+        await reloadModels();
+      } catch (e) { toast("删除失败：" + e.message); }
+    }, "确认删除");
+}
+async function profileTest(id) {
+  const box = $("#prof-test-" + id);
+  if (box) box.innerHTML = `<span class="muted" style="font-size:var(--fs-meta)">正在探测连通性（免费 GET /models，不消耗生成额度）…</span>`;
+  try {
+    const r = await api("/api/models/profiles/" + id + "/test", { method: "POST" });
+    const checks = Object.entries(r.models_check || {}).map(([k, info]) => {
+      const lbl = (MODEL_KIND_META[k] && MODEL_KIND_META[k][0]) || k;
+      const mark = info.listed === true ? "✓" : (info.listed === false ? "!" : "·");
+      return `${mark} ${lbl}:${info.model}`;
+    }).join(" ｜ ");
+    if (box) {
+      box.innerHTML = `<div style="margin-top:6px;font-size:var(--fs-meta);color:${r.ok ? "var(--ok)" : "var(--bad)"}">
+        ${r.ok ? "✓ " : "✗ "}${esc(r.detail || "")}${checks ? `<div class="muted" style="margin-top:2px">${esc(checks)}</div>` : ""}</div>`;
+    }
+    toast(r.ok ? "连通测试通过" : ("连通失败：" + (r.detail || "")));
+  } catch (e) {
+    if (box) box.innerHTML = `<div style="margin-top:6px;font-size:var(--fs-meta);color:var(--bad)">✗ 测试异常：${esc(e.message)}</div>`;
+    toast("测试失败：" + e.message);
+  }
+}
+function modelProfileRow(p, canEdit) {
+  const bmCls = p.billing_mode === "token_plan" ? "gold" : (p.billing_mode === "payg" ? "ok" : "");
+  const modelTags = Object.entries(p.models || {}).map(([k, m]) => {
+    const lbl = (MODEL_KIND_META[k] && MODEL_KIND_META[k][0]) || k;
+    return `<span class="pill" style="font-size:var(--fs-micro)">${esc(lbl)} · ${esc(m)}</span>`;
+  }).join(" ");
+  const derivedText = (p.derived_urls && p.derived_urls.video && p.derived_urls.text && p.derived_urls.video !== p.derived_urls.text)
+    ? `文本 ${p.derived_urls.text} ｜ 视频/图 ${p.derived_urls.video}`
+    : (p.base_url || "默认端点");
+  return `<div class="model-provider ${p.active ? "on" : ""}" style="align-items:flex-start">
+    <div class="mp-main">
+      <div class="mp-name">
+        <b>${esc(p.name)}</b>
+        ${p.active ? '<span class="pill ok">当前生效</span>' : '<span class="pill">备用</span>'}
+        <span class="pill ${bmCls}">${esc(p.billing_label || p.billing_mode || "自定义")}</span>
+      </div>
+      <div class="mp-meta">
+        <span>${p.api_key_set ? "Key " + esc(p.api_key_hint) : "未设 Key"}</span>
+        <span>${esc(derivedText)}</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${modelTags || '<span class="muted" style="font-size:var(--fs-meta)">未配置模型</span>'}</div>
+      ${p.note ? `<div class="muted" style="font-size:var(--fs-meta);margin-top:6px;line-height:1.6">${esc(p.note)}</div>` : ""}
+      <div id="prof-test-${p.id}"></div>
+    </div>
+    ${canEdit ? `<div class="mp-actions">
+      ${p.active ? "" : `<button class="btn sm" onclick="profileActivate(${p.id})">切换生效</button>`}
+      <button class="btn ghost sm" onclick="profileTest(${p.id})">测试连通</button>
+      <button class="btn ghost sm" onclick="openProfileModal(${p.id}, false)">编辑</button>
+      <button class="btn ghost sm" onclick="openProfileModal(${p.id}, true)">复制</button>
+      <button class="btn ghost sm" onclick="profileDelete(${p.id})">删除</button>
+    </div>` : ""}
+  </div>`;
+}
 function renderModels() {
   const d = MODELS.data || {};
-  const config = d.config || {}, providers = d.providers || {};
+  const config = d.config || {}, providers = d.providers || {}, profiles = d.profiles || [];
+  const activeProfile = profiles.find(p => p.active) || null;
   const canEdit = MODELS.me.role === "admin";
   const available = d.available || [];
   const coreKinds = d.core_kinds || ["text", "image", "video"];
   const optKinds = d.optional_kinds || ["tts", "music", "lipsync"];
   const skipReasons = d.optional_skip_reasons || {};
-  const bundles = d.starter_bundles || [];
   const coreCount = coreKinds.filter(k => available.includes(k)).length;
   const optCount = optKinds.filter(k => available.includes(k)).length;
   const makeKindCard = kind => {
@@ -5379,14 +5618,16 @@ function renderModels() {
     const list = providers[kind] || [];
     const active = list.find(p => p.active);
     const isOpt = optKinds.includes(kind);
-    const status = active
-      ? (active.api_key_set ? "生效中" : "生效中 · 缺 Key")
-      : (c.source === "env" ? "环境变量默认" : (isOpt ? "可跳过" : "待配置"));
-    const pillClass = active && active.api_key_set ? "ok" : active ? "gold" : "";
+    const byProfile = c.source === "profile";
+    const status = byProfile
+      ? ("方案接管 · " + (c.profile_name || ""))
+      : (active ? (active.api_key_set ? "生效中" : "生效中 · 缺 Key")
+        : (c.source === "env" ? "环境变量默认" : (isOpt ? "可跳过" : "待配置")));
+    const pillClass = (byProfile && c.api_key_set) || (active && active.api_key_set) ? "ok" : (byProfile || active) ? "gold" : "";
     const rows = list.map(p => modelProviderRow(p, canEdit)).join("")
-      || `<div class="model-prov-empty">${isOpt ? esc(skipReasons[kind] || "进阶可选，默认可跳过。") : "还没有提供商；添加后同类只能有一个生效。"}</div>`;
+      || `<div class="model-prov-empty">${byProfile ? `当前由「${esc(c.profile_name)}」统一接管（模型：${esc(c.model)}）。` : (isOpt ? esc(skipReasons[kind] || "进阶可选，默认可跳过。") : "还没有独立提供商。")}</div>`;
     const add = canEdit ? `<button class="btn ghost model-add-btn" onclick="go('model-add:${kind}')">
-      ${ico("plus")} 添加提供商</button>` : "";
+      ${ico("plus")} 添加独立提供商</button>` : "";
     return `<div class="card model-kind" id="mk-${kind}">
       <div class="model-kind-head">
         <div class="mk-title">${ico(meta[2])}<div><b>${esc(meta[0])}</b><span>${esc(kind)} · ${esc(meta[1])}</span></div></div>
@@ -5398,51 +5639,46 @@ function renderModels() {
   };
   const coreCards = coreKinds.map(makeKindCard).join("");
   const optCards = optKinds.map(makeKindCard).join("");
-  const firstB = bundles[0] || null;
-  const quickCard = (canEdit && bundles.length) ? `<div class="card" style="margin-bottom:16px">
+  const profileNotice = activeProfile && activeProfile.billing_mode === "token_plan"
+    ? `<div style="margin-top:10px;padding:10px 12px;border:1px solid var(--warn-line);background:var(--warn-soft);border-radius:var(--radius-md);font-size:var(--fs-sm);color:var(--warn);line-height:1.7">
+        <b>当前正使用 Token Plan 套餐通道</b>：抵扣套餐 Credits，额度用尽即阻断不自动转按量；按阿里云条款限定在编程/智能体工具中交互式使用，正式批量跑剧建议点下方按量通用方案一键切换。</div>`
+    : "";
+  const profilesSection = `<div class="card" style="margin-bottom:16px">
     <div class="model-kind-head">
-      <div class="mk-title">${ico("sparkles")}<div><b>新手极简起步：1 个 Key 配齐核心 3 模型</b>
-        <span>现代主流视频模型已自带原生音频与口型，不需要折腾 6 类模型；先用 1 家平台跑通第 1 集</span></div></div>
-      <span class="pill ${coreCount === coreKinds.length ? "ok" : "gold"}">核心 ${coreCount}/${coreKinds.length}</span>
+      <div class="mk-title">${ico("sparkles")}<div><b>密钥与配置方案（1 条管 1 套 Key · 一键整体切换）</b>
+        <span>每次新建只生成 1 条方案（集中管理 Key、Base URL 与文本/图像/视频/语音模型），不再拆成 4 处分散修改；全局单选生效</span></div></div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="pill ${coreCount === coreKinds.length ? "ok" : "gold"}">核心 ${coreCount}/${coreKinds.length}</span>
+        ${canEdit ? `<button class="btn sm" onclick="openProfileModal(null, false)">${ico("plus")} 新建配置方案</button>` : ""}
+      </div>
     </div>
-    <div class="prov-form-grid" style="margin-top:12px">
-      <label class="fld"><small>选择主流一键套餐</small>
-        <select id="qs_bundle" onchange="modelQuickBundleChange()">
-          ${bundles.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("")}
-        </select></label>
-      <label class="fld"><small>填入 1 个 API Key（同时用于文本 / 图像 / 视频）</small>
-        <input id="qs_key" type="password" autocomplete="new-password" placeholder="粘贴该平台的 API Key"></label>
-      <label class="fld"><small>自定义网关地址（可选，留空用官方默认）</small>
-        <input id="qs_url" placeholder="${esc((firstB && firstB.api_url) || "留空使用官方默认地址")}"></label>
-      <label class="fld" id="qs_tts_wrap" style="justify-content:flex-end;${(firstB && firstB.models && firstB.models.tts) ? "" : "display:none"}">
-        <small>漫剧/旁白增强</small>
-        <span style="display:flex;align-items:center;gap:8px;padding:8px 0;font-size:var(--fs-sm)">
-          <input id="qs_tts" type="checkbox" style="width:auto"> 同步配置同平台语音（TTS）
-        </span></label>
+    ${profileNotice}
+    <div class="model-providers" style="margin-top:12px">
+      ${profiles.length
+        ? profiles.map(p => modelProfileRow(p, canEdit)).join("")
+        : `<div class="model-prov-empty" style="padding:14px 4px">
+            还没有统一配置方案。点右上角「新建配置方案」，选择「阿里云百炼 · 按量通用」或「阿里云百炼 · Token Plan 套餐」并粘贴 1 个 Key 即可；可存多套方案随时切换。</div>`}
     </div>
-    <div id="qs_desc" class="muted" style="font-size:var(--fs-sm);line-height:1.7;margin:10px 0 12px">
-      ${firstB ? `<b>${esc(firstB.summary)}</b><br>推荐理由：${esc(firstB.why)}` : ""}</div>
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <button class="btn" onclick="modelQuickSetup()">一键配置并生效</button>
-      <span class="muted" style="font-size:var(--fs-sm)">只配文本 + 图像 + 视频即可开工；口型与配乐默认跳过。</span>
+    <div class="muted" style="font-size:var(--fs-meta);margin-top:12px;line-height:1.7">
+      Key 只显示末四位、永不回传明文；${esc((d.persistence || {}).note || "配置写入数据库")}。
+      阿里云百炼按量通用（<code>sk-ws-</code>）与 Token Plan（<code>sk-sp-</code>）属于独立计费体系，可各自建 1 条方案按需切换。
+      ${canEdit ? "" : "当前角色只读，只有管理员可以修改。"}
     </div>
-  </div>` : "";
+  </div>`;
   setMain({
     title: "模型配置",
     left: "<button class=\"btn ghost sm\" onclick=\"go('model-guide')\">设置指南</button>",
-    top: `<div class="right"><span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
+    top: `<div class="right">
+      ${activeProfile ? `<span class="pill ${activeProfile.billing_mode === "token_plan" ? "gold" : "ok"}">当前方案：${esc(activeProfile.name)}</span>` : ""}
+      <span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
       <span class="pill">总计 ${available.length}/6 类</span></div>`,
-    body: `${quickCard}
-    <div class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin-bottom:14px">
-      <b style="color:var(--ink-2)">核心 3 类（必配）</b>负责剧本、定妆关键帧与带原生音频的视频；每类可配置多个提供商，同一时间只有一个生效。
-      Key 只显示末四位、永不回传明文；${esc((d.persistence || {}).note || "配置写入数据库")}。
-      ${canEdit ? "" : "当前角色只读，只有管理员可以修改。"}</div>
-    <div class="model-kind-grid">${coreCards}</div>
-    <details style="margin:18px 0" ${optCount > 0 ? "open" : ""}>
-      <summary style="cursor:pointer;font-weight:600;padding:8px 0">进阶可选模型（语音 / 配乐 / 口型 · 当前已配 ${optCount}/3，新手可全部跳过）</summary>
+    body: `${profilesSection}
+    <details style="margin:18px 0" ${profiles.length ? "" : "open"}>
+      <summary style="cursor:pointer;font-weight:600;padding:8px 0">高级：按单类独立配置与混搭（核心 ${coreCount}/3 · 进阶 ${optCount}/3 · 由上方方案统一接管时无需展开）</summary>
       <p class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin:6px 0 12px">
-        Wan 3.0 / Seedance 2.5 / Veo 3.1 已具备原生音频与开口同步，音乐建议用剪映/平台商用免版权曲库；只有在做长旁白漫剧或极端特写精修时，才需要展开这里按需配置。</p>
-      <div class="model-kind-grid">${optCards}</div>
+        当上方有「当前生效」配置方案时，该方案包含的类别会自动由方案统一接管；如需为配乐/口型或某一类单独混搭其他厂商，可在此按单类添加。</p>
+      <div class="model-kind-grid">${coreCards}</div>
+      <div class="model-kind-grid" style="margin-top:16px">${optCards}</div>
     </details>
     <h2>电影参数能力矩阵 <span class="hint">M17.1-F04：参数缺失不得默认「支持」</span></h2>
     <div class="card" style="padding:0"><table>

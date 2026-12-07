@@ -385,3 +385,209 @@ def validate_config(cfg):
         elif c.get("model") or c.get("api_key"):
             v.append("%s 配置不完整（model/api_key 需同时填）" % kind)
     return v
+
+
+# 统一配置方案（ModelProfile）：每次新建只生成 1 条记录，管理 1 套 Key + Base URL + 配套模型，全局单选一键切换
+PROFILE_BILLING_MODES = {
+    "payg": {"label": "按量通用", "hint": "走按量计费通道，支持正式 API 与批量生产调用"},
+    "token_plan": {"label": "Token Plan 套餐", "hint": "抵扣套餐 Credits，用尽即阻断不自动转按量；百炼条款限定编程/智能体交互式使用"},
+    "gateway": {"label": "聚合中转", "hint": "第三方聚合网关按次/余额扣费"},
+    "custom": {"label": "自定义", "hint": "自托管或自定义兼容端点"},
+}
+
+PROFILE_TEMPLATES = [
+    {
+        "id": "dashscope_payg",
+        "name": "阿里云百炼 · 按量通用（推荐生产）",
+        "vendor": "dashscope",
+        "billing_mode": "payg",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "models": {
+            "text": "qwen4-max",
+            "image": "wan2.7-image-pro",
+            "video": "wan3.0-video",
+            "tts": "qwen-audio-3.0-tts-plus",
+        },
+        "note": "填普通/业务空间 Key（sk- 或 sk-ws-）；若使用业务空间专属域名（llm-xxx.cn-beijing.maas.aliyuncs.com），直接粘贴即可自动拆分文本与视频端点。",
+    },
+    {
+        "id": "dashscope_token_plan",
+        "name": "阿里云百炼 · Token Plan 套餐",
+        "vendor": "dashscope",
+        "billing_mode": "token_plan",
+        "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "models": {
+            "text": "qwen4-max",
+            "image": "wan2.7-image-pro",
+            "video": "wan3.0-video",
+            "tts": "qwen-audio-3.0-tts-plus",
+        },
+        "note": "填套餐专属 Key（sk-sp-）；文本自动走 /compatible-mode/v1，图像/视频/语音自动走 /api/v1 异步接口。注意：用尽阻断，阿里云条款限定交互式工具使用。",
+    },
+    {
+        "id": "volcengine",
+        "name": "火山方舟 · 字节短剧套件",
+        "vendor": "volcengine",
+        "billing_mode": "payg",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "models": {
+            "text": "doubao-seed-1-6",
+            "image": "doubao-seedream-5-0-flash-260915",
+            "video": "doubao-seedance-2-5-260628",
+            "tts": "seed-tts",
+        },
+        "note": "火山方舟统一接入点，适合红果/漫剧长线连载。",
+    },
+    {
+        "id": "gateway_302",
+        "name": "302.AI 聚合网关",
+        "vendor": "302ai",
+        "billing_mode": "gateway",
+        "base_url": "https://api.302.ai/v1",
+        "models": {
+            "text": "gpt-6-astra",
+            "image": "gpt-image-2.5-sunburst",
+            "video": "wan3.0-video",
+            "tts": "tts-1",
+        },
+        "note": "1 个聚合 Key 混搭多家顶流模型，适合样片快速验证。",
+    },
+    {
+        "id": "google_gemini",
+        "name": "Google Gemini 全家桶",
+        "vendor": "google",
+        "billing_mode": "payg",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "models": {
+            "text": "gemini-3.1-pro",
+            "image": "gemini-nano-banana-2.1",
+            "video": "veo-3.1-generate-001",
+        },
+        "note": "适合海外出海英文短剧；文本/图像自动走 /v1beta/openai，视频走 /v1beta。",
+    },
+    {
+        "id": "custom",
+        "name": "自定义配置方案",
+        "vendor": "custom",
+        "billing_mode": "custom",
+        "base_url": "",
+        "models": {"text": "", "image": "", "video": "", "tts": ""},
+        "note": "任意 OpenAI 兼容或自托管端点。",
+    },
+]
+
+
+def detect_billing_mode(api_key="", base_url="", explicit=""):
+    """按显式值或 Key/URL 特征识别计费模式（payg / token_plan / gateway / custom）。"""
+    ex = str(explicit or "").strip()
+    if ex in PROFILE_BILLING_MODES:
+        return ex
+    k = str(api_key or "").strip().lower()
+    u = str(base_url or "").strip().lower()
+    if k.startswith("sk-sp-") or "token-plan." in u:
+        return "token_plan"
+    if "302.ai" in u or "openrouter.ai" in u:
+        return "gateway"
+    if k.startswith("sk-ws-") or "aliyuncs.com" in u or "volces.com" in u or "googleapis.com" in u:
+        return "payg"
+    return "custom"
+
+
+def _dashscope_root(base_url):
+    """提取百炼主域名根路径（兼容 /compatible-mode/v1、/api/v1、/apps/anthropic 或裸域名）。"""
+    u = str(base_url or "").strip().rstrip("/")
+    if not u or "aliyuncs.com" not in u.lower():
+        return ""
+    low = u.lower()
+    for suf in ("/compatible-mode/v1", "/api/v1", "/apps/anthropic", "/v1"):
+        if low.endswith(suf):
+            return u[:-len(suf)]
+    return u
+
+
+def derive_kind_url(base_url, kind, url_overrides=None):
+    """从单条主 Base URL 自动派生各模型类型所需的实际调用端点。"""
+    ov = (url_overrides or {}).get(kind) if isinstance(url_overrides, dict) else ""
+    if ov and str(ov).strip():
+        return str(ov).strip().rstrip("/")
+    u = str(base_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    ds_root = _dashscope_root(u)
+    if ds_root:
+        return ds_root + ("/compatible-mode/v1" if kind == "text" else "/api/v1")
+    low = u.lower()
+    if "generativelanguage.googleapis.com" in low:
+        root = u[:-len("/openai")] if low.endswith("/openai") else u
+        if kind == "video":
+            return root
+        return root + "/openai" if not low.endswith("/openai") else u
+    return u
+
+
+def resolve_profile_config(profile):
+    """把 1 条 ModelProfile 展开为运行时 {kind: {model, api_key, api_url, ...}} 映射。"""
+    if not isinstance(profile, dict):
+        return {}
+    models = profile.get("models") if isinstance(profile.get("models"), dict) else {}
+    overrides = profile.get("url_overrides") if isinstance(profile.get("url_overrides"), dict) else {}
+    base_url = str(profile.get("base_url") or "").strip()
+    api_key = str(profile.get("api_key") or "").strip()
+    out = {}
+    for kind in MODEL_KINDS:
+        m = str(models.get(kind) or "").strip()
+        if not m:
+            continue
+        out[kind] = {
+            "model": m,
+            "api_key": api_key,
+            "api_url": derive_kind_url(base_url, kind, overrides),
+            "profile_id": profile.get("id"),
+            "profile_name": profile.get("name") or "",
+            "billing_mode": profile.get("billing_mode") or "custom",
+        }
+    return out
+
+
+def validate_profile(data):
+    """校验单条配置方案字段，返回违规列表（空列表表示合法）。"""
+    errs = []
+    name = str(data.get("name") or "").strip()
+    if not name:
+        errs.append("请填写配置方案名称")
+    elif len(name) > 80:
+        errs.append("方案名称超长（上限 80 字）")
+    base_url = str(data.get("base_url") or "").strip()
+    if len(base_url) > 256:
+        errs.append("Base URL 超长（上限 256）")
+    elif base_url and not base_url.startswith(("http://", "https://")):
+        errs.append("Base URL 必须以 http:// 或 https:// 开头")
+    api_key = str(data.get("api_key") or "")
+    if len(api_key) > 512:
+        errs.append("API Key 超长（上限 512）")
+    bm = str(data.get("billing_mode") or "").strip()
+    if bm and bm not in PROFILE_BILLING_MODES:
+        errs.append("计费模式非法：%s" % bm)
+    models = data.get("models")
+    if models is not None:
+        if not isinstance(models, dict):
+            errs.append("models 必须是对象")
+        else:
+            for k, v in models.items():
+                if k not in MODEL_KINDS:
+                    errs.append("未知模型类型：%s" % k)
+                elif v and len(str(v)) > 128:
+                    errs.append("%s 模型名超长（上限 128）" % k)
+            if not any(str(v or "").strip() for v in models.values()):
+                errs.append("至少填写 1 个模型名（如文本或视频模型）")
+    overrides = data.get("url_overrides")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            errs.append("url_overrides 必须是对象")
+        else:
+            for k, v in overrides.items():
+                if k not in MODEL_KINDS:
+                    errs.append("url_overrides 含未知类型：%s" % k)
+                elif v and not str(v).strip().startswith(("http://", "https://")):
+                    errs.append("%s 的覆盖 URL 必须以 http(s):// 开头" % k)
+    return errs
