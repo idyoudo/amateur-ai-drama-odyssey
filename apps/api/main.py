@@ -1514,7 +1514,9 @@ def batch_shots(project_id: int, body: dict):
             if real_mode:
                 refs = [portraits[cn] for cn in (r.characters or []) if portraits.get(cn)]
                 try:
-                    sub = img_ad.submit({"prompt": r.prompt or ("镜头 %d" % r.shot_no),
+                    base_prompt = r.prompt or ("镜头 %d" % r.shot_no)
+                    safe_prompt = base_prompt + "，原创虚构面孔，非真人明星或知名影视演员肖像"
+                    sub = img_ad.submit({"prompt": safe_prompt,
                                          "reference_images": refs, "n": 1})
                     url = sub.get("url")
                     r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
@@ -1523,12 +1525,13 @@ def batch_shots(project_id: int, body: dict):
                                   project_id=project_id, episode_id=r.episode_id,
                                   usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
                                   elapsed_ms=sub.get("elapsed_ms") or 0)
+                    s.commit()
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(status_code=502, detail="镜头 %d 生图失败：%s" % (r.shot_no, e))
             else:
                 r.status = "已生成"
                 r.image_key = "mock/shot_%d.png" % r.shot_no
-        s.commit()
+                s.commit()
     return {"generated": len(rows), "real": real_mode}
 
 
@@ -1620,6 +1623,7 @@ def refresh_shot_video(shot_id: int):
             raise HTTPException(status_code=502, detail="查询单镜视频状态失败：%s" % e)
         if q.get("status") == "done":
             cont["video_status"] = "已完成"
+            cont.pop("video_error", None)
             if q.get("url"):
                 cont["video_url"] = q["url"]
             if not cont.get("usage_logged"):
@@ -1630,9 +1634,19 @@ def refresh_shot_video(shot_id: int):
                               video_seconds=(q.get("usage") or {}).get("video_duration") or (sh.duration or 5))
         elif q.get("status") == "failed":
             cont["video_status"] = "失败"
+            raw = q.get("raw") or {}
+            code = str(raw.get("code") or "")
+            msg = str(raw.get("message") or "")
+            if code == "FaceDetectionSuspect":
+                cont["video_error"] = (
+                    "FaceDetectionSuspect：画面疑似触发知名影视/公众人物肖像风控，建议在「角色圣经」中强调原创虚构面孔或国漫/电影风格，重抽该镜关键帧后再生成视频。"
+                )
+            elif code or msg:
+                cont["video_error"] = ("%s：%s" % (code, msg)).strip("：")
         sh.continuity = cont
         s.commit()
-    return {"shot_id": shot_id, "status": cont.get("video_status"), "video_url": cont.get("video_url")}
+    return {"shot_id": shot_id, "status": cont.get("video_status"),
+            "video_url": cont.get("video_url"), "error": cont.get("video_error")}
 
 
 @app.post("/api/shots/{shot_id}/voice")

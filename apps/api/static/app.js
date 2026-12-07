@@ -1475,12 +1475,14 @@ async function renderMediaGallery() {
           const cont = s.continuity || {};
           const hasImg = /^https?:\/\//i.test(s.image_key || "");
           const vSt = cont.video_status || "未生成";
+          const vErr = cont.video_error || "";
           const hasV = /^https?:\/\//i.test(cont.video_url || "");
           const hasA = /^https?:\/\//i.test(cont.voice_url || "");
           return `<tr>
             <td><b>镜 ${s.shot_no}</b> <span class="muted">场 ${s.scene_no} · ${s.duration}s</span></td>
             <td><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有关键帧" : "0 · 待出图"}</span></td>
-            <td><span class="pill ${hasV ? "ok" : (vSt === "生成中" ? "gold" : "")}" style="font-size:11px">${hasV ? "已完成" : (vSt === "生成中" ? "云端渲染中" : "0 · 待生视频")}</span></td>
+            <td><span class="pill ${hasV ? "ok" : (vSt === "生成中" ? "gold" : (vSt === "失败" ? "bad" : ""))}" style="font-size:11px">${hasV ? "已完成" : (vSt === "生成中" ? "云端渲染中" : (vSt === "失败" ? "生成失败" : "0 · 待生视频"))}</span>
+              ${vErr ? `<div style="color:var(--bad);font-size:11px;margin-top:4px;max-width:220px;line-height:1.45">${esc(vErr)}</div>` : ""}</td>
             <td><span class="pill ${hasA ? "ok" : ""}" style="font-size:11px">${hasA ? "已配音" : "0 · 待配音"}</span></td>
             <td class="muted" style="max-width:260px;font-size:12px">${esc((s.dialogue || s.prompt || "—").slice(0, 48))}</td>
             <td style="white-space:nowrap">
@@ -1626,23 +1628,38 @@ async function sbSelect(mode) {
 }
 async function sbBatch() {
   if (!SBSEL.size) return toast("请先勾选需要生成关键帧的镜头");
-  const n = SBSEL.size;
+  const ids = Array.from(SBSEL).map(Number);
+  const n = ids.length;
   confirmDialog(
-    `确认批量生成 ${n} 个镜头的关键帧？`,
-    "将调用百炼万相生图模型为所选镜头生成静态关键帧，用于后续挑图和图生视频。",
+    `确认批量并发生成 ${n} 个镜头的关键帧？`,
+    "将调用百炼万相生图模型为所选镜头生成静态关键帧，每完成 1 镜立即入库保存，不会因单镜波动丢失进度。",
     async () => {
-      try {
-        toast(`正在批量生成 ${n} 镜关键帧，请稍候…`);
-        const r = await api("/api/dramas/" + CUR.id + "/shots/batch", { method: "POST",
-          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ shot_ids: Array.from(SBSEL).map(Number) }) });
-        toast("已生成 " + r.generated + " 镜关键帧"); renderStoryboard();
-      } catch (e) { toast("" + e.message); }
+      const concurrency = Math.min(3, n);
+      let idx = 0, ok = 0, fail = 0;
+      const t0 = Date.now();
+      toast(`已启动 3 路并发生成 ${n} 镜关键帧，请稍候…`);
+      const worker = async () => {
+        while (idx < ids.length) {
+          const sid = ids[idx++];
+          try {
+            await api("/api/dramas/" + CUR.id + "/shots/batch", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ shot_ids: [sid] }), timeoutMs: 240000,
+            });
+            ok += 1;
+          } catch (e) { fail += 1; }
+          toast(`关键帧进度：${ok + fail}/${n}（成功 ${ok}${fail ? " · 失败 " + fail : ""} · ${Math.round((Date.now() - t0) / 1000)}s）`);
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      toast(fail ? `批量完成：成功 ${ok} 镜，失败 ${fail} 镜（可对失败镜头重试）` : `全部 ${ok} 镜关键帧已生成！`);
+      viewProject(CUR.id);
     },
-    `确认生成（${n} 张）`,
+    `确认并发生成（${n} 张）`,
     [
-      `<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗约 <b>${n} 次</b>生图额度，预计约 ${Math.max(15, n * 18)} 秒）。`,
+      `<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗约 <b>${n} 次</b>生图额度，3 路并发预计约 ${Math.max(30, Math.ceil(n / 3) * 40)} 秒）。`,
+      "<b>断电保护：</b>每完成 1 镜立即保存，单镜重试不影响已生成结果。",
       "<b>人物一致：</b>会自动挂载本镜出场角色的已锁定定妆照作为参考图。",
-      "<b>省钱建议：</b>首次试风格可先只勾选 1–2 镜测试，满意后再批量全选。",
     ]
   );
 }
@@ -1708,12 +1725,13 @@ async function sbOpen(shotId, shotNo) {
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px;flex-wrap:wrap;gap:8px">
-        <b style="font-size:var(--fs-table)">② 图生视频（Wan 3.0 · 原生音频） <span class="pill ${vSt==="已完成"?"ok":(vSt==="生成中"?"gold":"")}">${esc(vSt)}</span></b>
+        <b style="font-size:var(--fs-table)">② 图生视频（Wan 3.0 · 原生音频） <span class="pill ${vSt==="已完成"?"ok":(vSt==="生成中"?"gold":(vSt==="失败"?"bad":""))}">${esc(vSt)}</span></b>
         <div style="display:flex;gap:8px">
           ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${shotId}')">刷新视频状态</button>` : ""}
           <button class="btn sm" id="btn_svid" onclick="genShotVideo('${shotId}', ${sh.shot_no})">${ico("film")} 用当前关键帧生视频</button>
         </div>
       </div>
+      ${cont.video_error ? `<div style="color:var(--bad);font-size:var(--fs-sm);margin-bottom:10px;padding:8px 10px;border:1px solid var(--bad);border-radius:8px">${esc(cont.video_error)}</div>` : ""}
       ${vIsUrl ? `<div style="margin-bottom:12px"><video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:320px;border-radius:8px;background:#000"></video>
         <div style="margin-top:6px"><a class="btn ghost sm" href="${esc(vUrl)}" target="_blank">下载本镜视频 MP4</a></div></div>`
         : `<div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">${vSt === "生成中" ? "视频正在云端渲染（约 1–2 分钟），稍后点「刷新视频状态」。" : "选好关键帧后，点击「用当前关键帧生视频」即可直出动态视频。"}</div>`}
