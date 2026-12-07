@@ -11,7 +11,7 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors
 # 依赖：后端（SQLAlchemy/FastAPI/uvicorn）+ 媒体核心（numpy/Pillow）
 COPY requirements.txt ./
 COPY demo/requirements.txt ./demo-requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt -r demo-requirements.txt
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r requirements.txt -r demo-requirements.txt
 
 # 代码
 COPY film/ ./film/
