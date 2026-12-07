@@ -192,18 +192,33 @@ const NAV = [
   ["系统", [["team","团队","users"],["models","模型","sliders"],["settings","设置","gear"]]],
 ];
 function shell(active) {
-  document.body.innerHTML = `<aside class="sidebar" id="sidebar">
-      <div class="brand"><div class="mark">${ico("film")}</div>
-        <div><div class="name">AADO</div><div class="sub">Drama Odyssey</div></div></div>
-      <nav class="nav">${NAV.map(([sec, items]) => `<div class="nav-sec">
-        <div class="nav-label">${sec}</div>
-        ${items.map(([id, l, ic]) => `<div class="nav-item ${id === active ? "on" : ""}" data-go="${id}">${ico(ic)}<span>${l}</span></div>`).join("")}
-      </div>`).join("")}</nav>
-      <div class="side-foot"><div class="dotline"><i class="dot ok"></i>服务运行中</div>
-        <div>好莱坞级 AI 短剧流水线</div></div>
-    </aside>
-    <div class="main" id="main"></div>`;
-  $$("[data-go]").forEach(el => el.onclick = () => go(el.dataset.go));
+  let sb = $("#sidebar");
+  let main = $("#main");
+  if (!sb || !main) {
+    document.body.innerHTML = `<aside class="sidebar" id="sidebar">
+        <div class="brand"><div class="mark">${ico("film")}</div>
+          <div><div class="name">AADO</div><div class="sub">Drama Odyssey</div></div></div>
+        <nav class="nav">${NAV.map(([sec, items]) => `<div class="nav-sec">
+          <div class="nav-label">${sec}</div>
+          ${items.map(([id, l, ic]) => `<div class="nav-item ${id === active ? "on" : ""}" data-go="${id}">${ico(ic)}<span>${l}</span></div>`).join("")}
+        </div>`).join("")}</nav>
+        <div class="side-foot"><div class="dotline"><i class="dot ok"></i>服务运行中</div>
+          <div>好莱坞级 AI 短剧流水线</div></div>
+      </aside>
+      <div class="main" id="main"></div>`;
+    sb = $("#sidebar");
+    main = $("#main");
+    $$("#sidebar [data-go]").forEach(el => el.onclick = () => go(el.dataset.go));
+  } else {
+    $$(".modal").forEach(m => m.remove());
+    sb.classList.remove("open");
+    $$("#sidebar [data-go]").forEach(el => el.classList.toggle("on", el.dataset.go === active));
+    main.scrollTop = 0;
+  }
+  const onEl = sb && sb.querySelector(".nav-item.on");
+  if (onEl && typeof onEl.scrollIntoView === "function") {
+    onEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 function setMain(html, wide) {
   const m = $("#main");
