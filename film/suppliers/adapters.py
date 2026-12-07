@@ -432,9 +432,9 @@ class DashScopeTTSProvider:
         }
         t0 = time.time()
 
-        def _do():
+        def _do(req_body):
             try:
-                r = httpx.post(url, json=body, timeout=self.timeout,
+                r = httpx.post(url, json=req_body, timeout=self.timeout,
                                headers={"Authorization": "Bearer " + self.api_key})
             except Exception as e:  # noqa: BLE001
                 raise ProviderError("百炼语音请求失败：%s" % e, retryable=_is_connect_only_exc(e))
@@ -444,7 +444,16 @@ class DashScopeTTSProvider:
                 raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
-        data = _with_retry(_do, retries=2)
+        try:
+            data = _with_retry(lambda: _do(body), retries=2)
+        except ProviderError as e:
+            # 若角色指定音色不被当前模型支持，自动回退默认音色重试一次（避免整镜配音失败）
+            if "400" in str(e) and body["parameters"]["voice"] != self.voice:
+                fallback_body = dict(body)
+                fallback_body["parameters"] = dict(body["parameters"], voice=self.voice)
+                data = _with_retry(lambda: _do(fallback_body), retries=1)
+            else:
+                raise
         elapsed_ms = int((time.time() - t0) * 1000)
         audio = ((data.get("output") or {}).get("audio") or {})
         usage = data.get("usage") or {}

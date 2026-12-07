@@ -184,12 +184,10 @@ function ico(name, cls) {
     `stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;flex-shrink:0"${cls ? ` class="${cls}"` : ""}>${p}</svg>`;
 }
 
-/* ---------- 外壳（带文字标签的侧边栏） ---------- */
+/* ---------- 外壳（精简 6 项真实核心菜单，清除伪壳与孤岛噪音） ---------- */
 const NAV = [
-  ["制作", [["overview","概览","home"],["projects","项目","film"],["hits","爆款分析","pulse"]]],
-  ["资产", [["assets","资产库","layers"],["subtitles","字幕","doc"],["templates","模板","sparkle"],["playground","生成台","lab"]]],
-  ["运行", [["distribution","分发","route"],["reviews","审核","check"],["settlements","商业化","pulse"],["marketing","营销","sparkle"],["jobs","任务","list"],["tools","开源工具","box"]]],
-  ["系统", [["team","团队","users"],["models","模型","sliders"],["settings","设置","gear"]]],
+  ["制作", [["overview","概览","home"],["projects","项目","film"],["assets","资产库","layers"],["playground","试片台","lab"]]],
+  ["系统", [["models","模型与预算","sliders"],["settings","设置与团队","gear"]]],
 ];
 function shell(active) {
   let sb = $("#sidebar");
@@ -1537,6 +1535,7 @@ async function renderMediaGallery() {
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            ${isVerticalEp ? `<button class="btn ghost sm" id="ep_safezone_btn" onclick="togglePhoneSafeZone()">📱 手机安全区遮罩</button>` : ""}
             <a class="btn sm" href="${esc(composedEp.url)}" download="drama-${CUR.id}-ep${String(CUR_EP).padStart(2, "0")}.mp4">⬇ 下载第 ${CUR_EP} 集完整 MP4</a>
             <a class="btn ghost sm" href="${esc(composedEp.url)}" target="_blank">↗ 全屏新窗口播放</a>
             <button class="btn ghost sm" id="ep_recompose_btn" onclick="composeEpisodeMp4()">↻ 重新合成</button>
@@ -1544,8 +1543,13 @@ async function renderMediaGallery() {
         </div>
         ${isVerticalEp
           ? `<div style="display:flex;flex-wrap:wrap;gap:20px;align-items:stretch">
-              <div style="flex:0 0 330px;max-width:100%;aspect-ratio:${compW}/${compH};background:#000;border-radius:14px;overflow:hidden;border:1px solid var(--line);box-shadow:0 12px 30px rgba(15,23,42,.14)">
+              <div style="position:relative;flex:0 0 330px;max-width:100%;aspect-ratio:${compW}/${compH};background:#000;border-radius:14px;overflow:hidden;border:1px solid var(--line);box-shadow:0 12px 30px rgba(15,23,42,.14)">
                 <video id="ep_composed_vid" src="${esc(composedEp.url)}" controls playsinline ontimeupdate="epComposedSyncTime()" style="width:100%;height:100%;object-fit:contain;display:block;background:#000"></video>
+                <div id="ep_safezone_mask" style="display:none;position:absolute;inset:0;pointer-events:none">
+                  <div style="position:absolute;top:0;left:0;right:0;height:8%;background:rgba(239,68,68,.22);border-bottom:1px dashed rgba(255,255,255,.7);color:#fff;font-size:10px;padding:4px 8px">顶部状态栏遮挡区 (8%)</div>
+                  <div style="position:absolute;right:0;top:45%;bottom:18%;width:18%;background:rgba(239,68,68,.22);border-left:1px dashed rgba(255,255,255,.7);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl">右侧互动区</div>
+                  <div style="position:absolute;bottom:0;left:0;right:0;height:16%;background:rgba(239,68,68,.26);border-top:1px dashed rgba(255,255,255,.8);color:#fff;font-size:10px;padding:4px 8px">底部文案/进度条遮挡区 (16%) · 字幕需位于此线上方</div>
+                </div>
               </div>
               <div style="flex:1 1 380px;min-width:0;display:flex;flex-direction:column;max-height:586px;background:var(--surface,#fff);border:1px solid var(--line);border-radius:12px;overflow:hidden">
                 <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);background:rgba(15,23,42,.015)">
@@ -1625,12 +1629,9 @@ async function renderMediaGallery() {
     : "";
 
   const videoReadySection = withVideo.length
-    ? `${theaterPlayerSection}<div style="margin-bottom:18px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-          <h3 style="margin:0;font-size:var(--fs-table)">本集已生成视频（${withVideo.length} 段 · 单镜独立播放与下载）</h3>
-          <span class="muted" style="font-size:var(--fs-meta)">另有 ${withVoice.length} 条台词配音可在下方镜头表试听</span>
-        </div>
-        <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">
+    ? `${theaterPlayerSection}<details class="params" style="margin-bottom:18px"${hasComposed ? "" : " open"}>
+        <summary>展开单镜独立视频卡片（${withVideo.length} 段 · 另有 ${withVoice.length} 条台词配音可在下方清单试听）</summary>
+        <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr));margin-top:12px">
           ${withVideo.map(s => {
             const cont = s.continuity || {};
             const vUrl = cont.video_url || "", aUrl = cont.voice_url || "";
@@ -1642,13 +1643,13 @@ async function renderMediaGallery() {
                   <button class="btn ghost sm" onclick="sbOpen('${s.id}', ${s.shot_no})">导演台</button>
                 </div>
               </div>
-              <video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:280px;border-radius:8px;background:#000;margin-bottom:8px"></video>
+              <video src="${esc(vUrl)}" controls playsinline preload="none" style="width:100%;max-height:280px;border-radius:8px;background:#000;margin-bottom:8px"></video>
               ${isMediaUrl(aUrl) ? `<audio src="${esc(aUrl)}" controls style="width:100%;margin-bottom:6px"></audio>` : ""}
               <div class="muted" style="font-size:12px">${esc(s.dialogue || (s.prompt || "").slice(0, 70))}</div>
             </div>`;
           }).join("")}
         </div>
-      </div>`
+      </details>`
     : `<div class="card" style="margin-bottom:16px;border-style:dashed">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
           <div>
@@ -1798,17 +1799,25 @@ function epPlayerPlayAll() {
 async function jumpToComposedEpisode(epNo) {
   if (epNo && Number(epNo) !== Number(CUR_EP)) {
     CUR_EP = Number(epNo);
-    const sel = $("ep_sel");
+    const sel = $("#ep_sel");
     if (sel) sel.value = String(CUR_EP);
   }
   await pickStage("M5 摄影");
-  const card = $("ep_composed_card");
+  const card = $("#ep_composed_card");
   if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function togglePhoneSafeZone() {
+  const mask = $("#ep_safezone_mask");
+  const btn = $("#ep_safezone_btn");
+  if (!mask) return;
+  const on = mask.style.display === "none";
+  mask.style.display = on ? "block" : "none";
+  if (btn) btn.className = on ? "btn sm" : "btn ghost sm";
 }
 function epComposedSeek(idx) {
   const chs = window._COMP_CHAPTERS || [];
   const ch = chs[idx];
-  const vid = $("ep_composed_vid");
+  const vid = $("#ep_composed_vid");
   if (!ch || !vid) return;
   vid.currentTime = Math.max(0, Number(ch.start || 0));
   vid.play().catch(() => {});
@@ -1816,14 +1825,14 @@ function epComposedSeek(idx) {
 }
 function epComposedSyncTime() {
   const chs = window._COMP_CHAPTERS || [];
-  const vid = $("ep_composed_vid");
+  const vid = $("#ep_composed_vid");
   if (!chs.length || !vid) return;
   const t = Number(vid.currentTime || 0);
   let active = 0;
   for (let i = 0; i < chs.length; i++) {
     if (t >= chs[i].start - 0.15) active = i;
   }
-  const lbl = $("ep_comp_cur_lbl");
+  const lbl = $("#ep_comp_cur_lbl");
   if (lbl && chs[active]) lbl.textContent = `当前：镜 ${chs[active].shot_no}（场 ${chs[active].scene_no}）`;
   $$("#ep_comp_chapters [data-comp-idx]").forEach(el => {
     const on = Number(el.getAttribute("data-comp-idx")) === active;
@@ -1833,22 +1842,23 @@ function epComposedSyncTime() {
 }
 async function composeEpisodeMp4() {
   if (!CUR || !CUR.id) return;
-  const btn = $("ep_compose_btn") || $("ep_recompose_btn");
+  const btn = $("#ep_compose_btn") || $("#ep_recompose_btn");
   const orig = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "正在合成整集 MP4…"; }
+  if (btn) { btn.disabled = true; btn.textContent = "正在三轨合成整集 MP4…"; }
   try {
-    toast("正在将第 " + CUR_EP + " 集分镜视频、配音与字幕合成为单一 MP4（约 20–60 秒）…", "info");
+    toast("正在将第 " + CUR_EP + " 集分镜视频、配音、连续环境音与 BGM 合成为电影级 MP4（约 30–90 秒）…", "info");
     const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/compose", {
       method: "POST",
-      timeout: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify({ burn_subtitles: true, mix_voice: true }),
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ burn_subtitles: true, mix_voice: true, enable_bgm: true, enable_ambience: true }),
     });
     if (CUR) {
       CUR.source_meta = CUR.source_meta || {};
       CUR.source_meta.composed_episodes = CUR.source_meta.composed_episodes || {};
       CUR.source_meta.composed_episodes[String(CUR_EP)] = res;
     }
-    toast("第 " + CUR_EP + " 集完整 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
+    toast("第 " + CUR_EP + " 集电影级 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
     await renderMediaGallery();
   } catch (e) {
     toast("整集 MP4 合成失败：" + (e.message || e), "bad");
@@ -1901,20 +1911,49 @@ const SBSEL = new Set();
 let SBCUR = null;
 async function renderStoryboard() {
   const box = $("#sbwork"); if (!box) return;
-  let shots = [], loadErr = null;
-  try { shots = await api("/api/dramas/" + CUR.id + "/shots?episode=" + CUR_EP); } catch (e) { loadErr = e; }
+  let shots = [], qc = null, loadErr = null;
+  try {
+    const [shRes, qcRes] = await Promise.all([
+      api("/api/dramas/" + CUR.id + "/shots?episode=" + CUR_EP),
+      api("/api/dramas/" + CUR.id + "/preflight-qc?episode=" + CUR_EP + "&strict=false").catch(() => null),
+    ]);
+    shots = Array.isArray(shRes) ? shRes : [];
+    qc = qcRes;
+  } catch (e) { loadErr = e; }
   if (loadErr) {
     box.innerHTML = `<div class="card empty" style="color:var(--bad)">分镜表加载失败：${esc(loadErr.message)}
       <div style="margin-top:12px"><button class="btn" onclick="renderStoryboard()">重试</button></div></div>`;
     return;
   }
   if (!shots.length) {
-    box.innerHTML = `<div class="muted" style="margin-bottom:12px">尚无分镜表。从剧本派生镜头（每场 1–3 镜）。</div>
-      <button class="btn" onclick="genShots()">${ico("frame")} 生成分镜表</button>`;
+    box.innerHTML = `<div class="muted" style="margin-bottom:12px">尚无分镜表。可使用 AI 导演连续分镜按真实物理时间轴自动拆镜。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" onclick="runDirectorStoryboard()">${ico("sparkle")} AI 导演连续分镜（推荐）</button>
+        <button class="btn ghost" onclick="genShots()">${ico("frame")} 规则派生分镜</button>
+      </div>`;
     return;
   }
+  const qcBanner = qc
+    ? `<div class="card" style="margin-bottom:12px;padding:10px 14px;border-color:${qc.ok ? "var(--ok)" : "var(--bad)"}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:var(--fs-sm)">
+            <b>程序化连续性门禁（Q1–Q6）</b>
+            <span class="pill ${qc.ok ? "ok" : "bad"}">${qc.ok ? "✓ 全部通过 · 可安全出图" : `✕ ${qc.blockers.length} 项待修复`}</span>
+            ${(qc.checks || []).map(c => `<span class="pill ${c.pass ? "ok" : "bad"}" style="font-size:11px">${esc(c.rule)} ${esc(c.name)}${c.pass ? "" : " (" + c.issues + ")"}</span>`).join("")}
+          </div>
+          <button class="btn ghost sm" onclick="runDirectorStoryboard()">🎬 AI 导演重排连续分镜</button>
+        </div>
+        ${(qc.blockers && qc.blockers.length)
+          ? `<details style="margin-top:8px"><summary class="muted" style="cursor:pointer;font-size:12px;color:var(--bad)">查看 ${qc.blockers.length} 条连续性拦截明细与一键修复建议</summary>
+              <div style="margin-top:6px;font-size:12px;display:flex;flex-direction:column;gap:4px">
+                ${qc.blockers.slice(0, 12).map(b => `<div><span class="pill bad" style="font-size:10px">${esc(b.rule)}</span> ${esc(b.detail)} <span class="muted">→ ${esc(b.fix_hint || "")}</span></div>`).join("")}
+              </div></details>`
+          : ""}
+      </div>`
+    : "";
   box.innerHTML = `
-    <div class="muted" style="font-size:var(--fs-sm);margin-bottom:10px">操作提示：先勾选镜头点「批量生成所选」出静态关键帧；再点击任意镜头卡片进入「导演单镜台」挑选关键帧、生视频与配音。</div>
+    ${qcBanner}
+    <div class="muted" style="font-size:var(--fs-sm);margin-bottom:10px">操作提示：门禁全绿后勾选镜头点「批量生成所选」，系统将自动挂载场景定景图 + 多角色净图 + 同场上一镜尾帧实现视觉接力。</div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
       <div class="muted">第 ${CUR_EP} 集 · 共 <b>${shots.length}</b> 镜 · 有图 ${shots.filter(x => x.status === "已生成" || x.status === "已选定").length} · 有视频 ${shots.filter(x => (x.continuity || {}).video_status === "已完成").length}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1927,6 +1966,29 @@ async function renderStoryboard() {
     <div class="cards" id="sbshots" style="grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">
       ${shots.map(sbCard).join("")}</div>`;
   $$(".sbcard").forEach(c => c.onclick = e => { if (e.target.tagName !== "INPUT") sbOpen(c.dataset.id, c.dataset.no); });
+}
+async function runDirectorStoryboard() {
+  if (!CUR || !CUR.id) return;
+  const ok = await confirmDialog({
+    title: `用 AI 导演连续分镜重排第 ${CUR_EP} 集？`,
+    summary: "由大模型按真实物理时间轴整场连续拆镜，自动绑定多角色、场景锚点、变速时长与转场语义，并执行 Q1–Q6 门禁校验。",
+    impacts: ["将覆盖第 " + CUR_EP + " 集当前分镜表", "消耗少量文本模型 Token（不生图/不生视频）"],
+    confirmText: "开始 AI 导演连续分镜",
+  });
+  if (!ok) return;
+  toast("AI 导演正在按物理时间轴连续拆解第 " + CUR_EP + " 集分镜…", "info");
+  try {
+    const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/director-storyboard", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ use_llm: true }),
+    });
+    toast("连续分镜完成：共 " + res.shots + " 镜（Q1–Q6 门禁：" + (res.qc && res.qc.ok ? "全绿通过" : (res.qc.blockers.length + " 项待补全")) + "）", res.qc && res.qc.ok ? "ok" : "info");
+    await renderStoryboard();
+  } catch (e) {
+    toast("AI 导演分镜失败：" + (e.message || e), "bad");
+  }
 }
 function sbCard(s) {
   const sel = SBSEL.has(String(s.id));
@@ -2131,7 +2193,8 @@ async function openSafeRegenModal(items) {
     if (d && Array.isArray(d.presets) && d.presets.length) presets = d.presets;
   } catch (e) {}
 
-  let picked = presets[0].key;
+  const lockedStyle = (CUR && CUR.source_meta && CUR.source_meta.visual_constitution && CUR.source_meta.visual_constitution.style_key) || "";
+  let picked = lockedStyle && presets.some(p => p.key === lockedStyle) ? lockedStyle : presets[0].key;
   const labelShots = items.length === 1 ? `镜 ${items[0].shot_no}` : `${items.length} 个风控失败镜头（${items.map(x => "镜" + x.shot_no).join("、")}）`;
   const m = document.createElement("div");
   m.className = "modal";
@@ -2139,6 +2202,7 @@ async function openSafeRegenModal(items) {
   m.innerHTML = `<div class="box" style="max-width:620px">
     <div class="mhead"><h2>✨ AI 防撞脸选风格并自动重生</h2><button class="btn ghost sm" id="sr_x">取消</button></div>
     <div class="mbody">
+      ${lockedStyle ? `<div class="card" style="padding:8px 12px;margin-bottom:10px;border-color:var(--ok);font-size:12px">✓ 本剧已锁定全剧画风母锁（<b>${esc(lockedStyle)}</b>），为避免单镜切画风导致撕裂，系统已默认沿用该画风仅做脱敏重写。</div>` : `<div class="card" style="padding:8px 12px;margin-bottom:10px;border-color:var(--warn, #f59e0b);font-size:12px">⚠ 建议先在「角色与场景」锁定全剧唯一画风母锁，避免局部改风格导致写实与 3D 混剪。</div>`}
       <div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px;line-height:1.6">
         目标：<b>${esc(labelShots)}</b>。系统将自动剥离易触发演员肖像风控的知名 IP 人名，用你选中的风格由 AI 重写安全提示词，并自动重抽无撞脸关键帧、重新提交视频。
       </div>
@@ -2447,13 +2511,58 @@ const VIEWNAME = { front: "正面", side: "侧面", back: "背面", "3_4": "3/4 
 async function renderCast() {
   const box = $("#castview"); if (!box) return;
   const chars = await api("/api/dramas/" + CUR.id + "/characters");
-  if (!chars.length) { box.innerHTML = `<div class="muted">尚无角色，先运行流水线。</div>`; return; }
+  const sm = (CUR && CUR.source_meta) || {};
+  const vc = sm.visual_constitution || {};
+  const curStyle = vc.style_key || "";
+  const locs = Array.isArray(sm.locations) ? sm.locations : [];
+  const styleOpts = [
+    ["guoman_3d", "东方现代国漫 3D 电影风（推荐 · 零撞脸）"],
+    ["anime_cyber", "暗黑赛博二次元电影风"],
+    ["east_asian_original", "东方现代写实 · 原创素人面孔"],
+    ["stylized_25d", "2.5D 厚涂插画电影风"],
+  ];
+  const constitutionCard = `<div class="card" style="margin-bottom:16px;padding:14px 16px;border-color:${curStyle ? "var(--ok)" : "var(--accent)"}">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <div>
+        <b style="font-size:var(--fs-table)">全剧视觉宪法（Show Bible 画风母锁）</b>
+        <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">一旦锁定，全剧角色定妆、场景定景、分镜关键帧与风控重生强制统一画风，彻底杜绝写实与 3D 混剪。</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <select id="vc_style_sel" style="width:auto;min-width:240px">
+          ${styleOpts.map(([k, l]) => `<option value="${k}" ${curStyle === k ? "selected" : ""}>${esc(l)}</option>`).join("")}
+        </select>
+        <button class="btn sm" onclick="lockVisualConstitution()">${curStyle ? "更新并锁定画风" : "锁定全剧画风"}</button>
+      </div>
+    </div>
+  </div>`;
+  const locCard = locs.length
+    ? `<div class="card" style="margin-bottom:16px;padding:14px 16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div>
+            <b style="font-size:var(--fs-table)">核心场景定景锚点（Location Anchors · ${locs.filter(l => isMediaUrl(l.image_key)).length}/${locs.length} 已定景）</b>
+            <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">同场所有镜头共用同一张场景定景图，彻底防止相邻镜头切换时房间装修与光影乱跳。</div>
+          </div>
+          <button class="btn sm" id="btn_loc_gen" onclick="genLocationAnchors()">${ico("sparkle")} 一键生成未定景场景基准图</button>
+        </div>
+        <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">
+          ${locs.map(l => `<div class="asset">
+            <div class="thumb" style="aspect-ratio:9/16;max-height:220px">${isMediaUrl(l.image_key) ? `<img src="${esc(l.image_key)}" alt="${esc(l.name)}" style="width:100%;height:100%;object-fit:cover">` : ico("frame")}
+              <span class="tag">${esc(l.location_id || "")} · ${esc(l.time_of_day || "")}/${esc(l.weather || "")}</span></div>
+            <div class="body"><h4 style="font-size:13px">${esc(l.name)}</h4>
+              <div class="muted" style="font-size:11px;margin-top:4px">${esc((l.visual_anchor || l.lighting || "").slice(0, 56))}</div>
+            </div></div>`).join("")}
+        </div>
+      </div>`
+    : "";
+  if (!chars.length) { box.innerHTML = constitutionCard + locCard + `<div class="muted">尚无角色，先运行剧本生成抽取角色。</div>`; return; }
   const pendingChars = chars.filter(c => !isMediaUrl(c.portrait_url));
   const lockedCount = chars.length - pendingChars.length;
   box.innerHTML = `
+    ${constitutionCard}
+    ${locCard}
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
-      <div class="muted">已定妆 <b>${lockedCount}/${chars.length}</b> 人 · 角色定妆照由你手动触发生成，锁定后分镜生图会自动挂载参考图防换脸。</div>
-      ${pendingChars.length ? `<button class="btn sm" id="btn_cast_batch" onclick="genAllPendingPortraits()">${ico("sparkle")} 一键并发生成剩余 ${pendingChars.length} 名角色定妆照</button>` : `<span class="pill ok">✓ 全部角色已锁定定妆照</span>`}
+      <div class="muted">已定妆 <b>${lockedCount}/${chars.length}</b> 人 · 默认生成单人净版定妆基准图（无九宫格污染），锁定后自动参与同场视觉接力。</div>
+      ${pendingChars.length ? `<button class="btn sm" id="btn_cast_batch" onclick="genAllPendingPortraits()">${ico("sparkle")} 一键并发生成剩余 ${pendingChars.length} 名角色净版定妆照</button>` : `<span class="pill ok">✓ 全部角色已锁定定妆照</span>`}
     </div>
     ${chars.map(c => {
       const bib = c.bible || {}, per = bib.persona || {}, vis = bib.visual || {};
@@ -2491,6 +2600,47 @@ async function renderCast() {
         <div class="k">理由码</div><div>pass_with_condition</div>
         <div class="k">二元清单</div><div>三视图齐备 · 五官一致 · 无真人相似风险 · 嵌入已入库</div>
       </div></div>`;
+}
+async function lockVisualConstitution() {
+  if (!CUR || !CUR.id) return;
+  const sel = $("#vc_style_sel");
+  const styleKey = sel ? sel.value : "guoman_3d";
+  try {
+    const res = await api("/api/dramas/" + CUR.id + "/visual-constitution", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ style_key: styleKey, style_immutable: true, anti_celebrity: true }),
+    });
+    CUR.source_meta = CUR.source_meta || {};
+    CUR.source_meta.visual_constitution = res.visual_constitution;
+    toast("已锁定全剧唯一画风母锁：" + (res.visual_constitution.style_label || styleKey), "ok");
+    await renderCast();
+  } catch (e) {
+    toast("锁定画风失败：" + (e.message || e), "bad");
+  }
+}
+async function genLocationAnchors() {
+  if (!CUR || !CUR.id) return;
+  const btn = $("#btn_loc_gen");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "正在生成场景定景图…"; }
+  try {
+    toast("正在按全剧画风母锁批量生成核心场景定景基准图…", "info");
+    const res = await api("/api/dramas/" + CUR.id + "/locations/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ force: false }),
+    });
+    CUR.source_meta = CUR.source_meta || {};
+    CUR.source_meta.locations = res.locations || [];
+    toast("场景定景图生成完成（新增 " + (res.generated || 0) + " 张）", "ok");
+    await renderCast();
+  } catch (e) {
+    toast("场景定景图生成失败：" + (e.message || e), "bad");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 async function deleteCharacter(charId, charName) {
   confirmDialog(
@@ -3586,12 +3736,15 @@ async function assetPage(n) {
 }
 function assetCharacterSection(chars) {
   return `<h2>角色 <span class="hint">${ASSET.characterTotal || 0} 个 · 点击查看定妆与复用</span></h2>
-    ${chars.length ? `<div class="cards">${chars.map(c => `<div class="asset clickable" onclick="openAssetCharacter(${c.id})">
-      <div class="thumb">${ico("face")}<span class="tag">${esc(c.project)}</span></div>
+    ${chars.length ? `<div class="cards">${chars.map(c => {
+      const purl = c.portrait_url || (c.source_meta && c.source_meta.portrait_url) || "";
+      return `<div class="asset clickable" onclick="openAssetCharacter(${c.id})">
+      <div class="thumb">${isMediaUrl(purl) ? `<img src="${esc(purl)}" alt="${esc(c.name)}" style="width:100%;height:100%;object-fit:cover">` : ico("face")}<span class="tag">${esc(c.project)}</span></div>
       <div class="body"><h4>${esc(c.name)}${(c.source_meta && c.source_meta.copied_from) ? ' <span class="pill">复用</span>' : ""}</h4>
         <div class="meta"><span>音色 ${esc(c.voice || "—")}</span>${(c.anchors || []).map(a => `<span>${esc(VIEWNAME[a] || a)}</span>`).join("")}</div>
         <div class="meta" style="margin-top:8px"><span class="pill ${c.status === "已定妆" ? "ok" : ""}">${esc(c.status)}</span></div>
-      </div></div>`).join("")}</div>`
+      </div></div>`;
+    }).join("")}</div>`
       : `<div class="card empty">${ico("face")}<div>没有匹配的角色资产</div></div>`}`;
 }
 function assetPager() {
@@ -3601,7 +3754,7 @@ function assetPager() {
 function assetShotSection(shots) {
   return `<h2 id="shotsec">镜头 <span class="hint">共 ${ASSET.shotTotal || 0} 个</span></h2>
     ${shots.length ? `<div class="cards">${shots.map(s => `<div class="asset clickable" onclick="openAssetShot(${s.id})">
-      <div class="thumb">${ico(s.status === "已生成" || s.status === "已选定" ? "frame" : "film")}
+      <div class="thumb">${isMediaUrl(s.image_key) ? `<img src="${esc(s.image_key)}" alt="镜${s.shot_no}" style="width:100%;height:100%;object-fit:cover">` : ico(s.status === "已生成" || s.status === "已选定" ? "frame" : "film")}
         <span class="tag">${esc(s.project)} · E${s.episode_id || 1} · 镜${s.shot_no}</span></div>
       <div class="body"><div class="meta"><span>${esc(s.size || "—")}</span><span>${esc(s.move || "—")}</span><span>${s.duration || 0}s</span>
         <span class="pill ${s.status === "已生成" || s.status === "已选定" ? "ok" : ""}">${esc(s.status)}</span></div>
@@ -5900,18 +6053,19 @@ function renderModels() {
   }, true);
 }
 
-/* ---------- 设置 ---------- */
+/* ---------- 设置与团队 ---------- */
 async function viewSettings() {
   let me = {};
   try { me = await api("/api/auth/me"); } catch (e) {}
   setMain({
-    title: "设置",
-    top: `<div class="right"></div>`,
+    title: "设置与团队",
+    top: `<div class="right"><button class="btn ghost sm" onclick="go('team')">${ico("users")} 团队成员与权限</button></div>`,
     body: `<div class="card"><div class="kv">
         <div class="k">登录账户</div><div>${esc(me.username || "admin")}${me.role_label ? " · " + esc(me.role_label) : ""}</div>
+        <div class="k">团队协作</div><div><button class="btn ghost sm" onclick="go('team')">打开成员与 RBAC 角色管理</button></div>
         <div class="k">API 文档</div><div><a href="/docs" target="_blank">/docs</a></div>
         <div class="k">健康检查</div><div><a href="/health" target="_blank">/health</a></div>
-      </div><div style="margin-top:18px"><button class="btn ghost" onclick="toggleTheme()">切换深色 / 浅色</button>
+      </div><div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" onclick="toggleTheme()">切换深色 / 浅色</button>
         <button class="btn ghost" onclick="logout()">退出登录</button></div></div>`,
   });
 }

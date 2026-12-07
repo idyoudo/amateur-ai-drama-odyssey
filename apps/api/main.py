@@ -1737,17 +1737,28 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
         voice = str(ec.get("voice_key") or "longanlingxin").strip()
         if voice not in ("longanlingxin", "longanlufeng"):
             voice = "longanlingxin"
+        cur = by_name.get(name)
+        old_vis = ((cur.source_meta or {}).get("bible") or {}).get("visual") or {} if cur else {}
+        app_raw = str(ec.get("appearance") or "").strip()
+        cos_raw = str(ec.get("costume") or "").strip()
+        prop_raw = str(ec.get("signature_prop") or "").strip()
+        # 绝不注入空壳占位词（如"轮廓立体、极具辨识度"/"固定主色调服装"），有具体外貌才覆盖
+        if not app_raw or "轮廓立体" in app_raw:
+            app_raw = str(old_vis.get("appearance") or "").strip()
+        if not cos_raw or "固定主色调服装" in cos_raw:
+            cos_raw = str(old_vis.get("costume") or "").strip()
+        if not prop_raw or "标志性随身物件" in prop_raw:
+            prop_raw = str(old_vis.get("signature_prop") or "").strip()
         bib = m3ch.build_character_bible(
             name,
             archetype=str(ec.get("archetype") or "核心角色"),
             flaw_contrast=str(ec.get("flaw_contrast") or "外冷内热"),
             obsession=str(ec.get("obsession") or "突破困境"),
             speech_style=str(ec.get("speech_style") or "短句有锋芒"),
-            appearance=str(ec.get("appearance") or "轮廓立体、极具辨识度"),
-            costume=str(ec.get("costume") or "固定主色调服装"),
-            signature_prop=str(ec.get("signature_prop") or "标志性随身物件"),
+            appearance=app_raw,
+            costume=cos_raw,
+            signature_prop=prop_raw,
         )
-        cur = by_name.get(name)
         if cur is None:
             s.add(jobs_db.Character(
                 project_id=project_id, name=name, voice_key=voice,
@@ -1761,6 +1772,69 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
                 cur.voice_key = voice
     s.flush()
     return _project_character_maps(s, project_id)
+
+
+def _sync_extracted_locations(p, extracted_locs):
+    """合并剧本抽出的场景定景列表到 Project.source_meta['locations']（保留已生成的定景图）。"""
+    if not extracted_locs:
+        return (p.source_meta or {}).get("locations") or []
+    sm = dict(p.source_meta or {})
+    existing = list(sm.get("locations") or [])
+    by_key = {}
+    for loc in existing:
+        if isinstance(loc, dict):
+            if loc.get("location_id"):
+                by_key[str(loc["location_id"])] = loc
+            if loc.get("name"):
+                by_key[str(loc["name"])] = loc
+    merged = []
+    seen = set()
+    for loc in extracted_locs:
+        if not isinstance(loc, dict) or not loc.get("name"):
+            continue
+        lid = str(loc.get("location_id") or "").strip()
+        lname = str(loc.get("name") or "").strip()
+        old = by_key.get(lid) or by_key.get(lname) or {}
+        rec = dict(old)
+        rec.update({k: v for k, v in loc.items() if v not in (None, "")})
+        if old.get("image_key"):
+            rec["image_key"] = old["image_key"]
+        merged.append(rec)
+        seen.add(rec.get("location_id") or lname)
+    for loc in existing:
+        k = (loc.get("location_id") or loc.get("name")) if isinstance(loc, dict) else None
+        if k and k not in seen:
+            merged.append(loc)
+    sm["locations"] = merged
+    p.source_meta = sm
+    return merged
+
+
+def _project_location_image(p, location_id="", location_name=""):
+    """查找项目对应场景的已生成定景基准图 URL。"""
+    locs = (p.source_meta or {}).get("locations") or []
+    for loc in locs:
+        if not isinstance(loc, dict):
+            continue
+        if (location_id and loc.get("location_id") == location_id) or (location_name and loc.get("name") == location_name):
+            img = loc.get("image_key") or ""
+            if media_cache.is_media_url(img):
+                return img
+    return ""
+
+
+def _project_visual_constitution(p):
+    """返回项目视觉宪法（含全剧唯一画风锁 style_key）。"""
+    sm = p.source_meta or {}
+    vc = dict(sm.get("visual_constitution") or {})
+    if not vc.get("style_key") and p.style:
+        for pr in safety_mod.SAFE_STYLE_PRESETS:
+            if p.style == pr["key"] or p.style in pr["label"]:
+                vc["style_key"] = pr["key"]
+                break
+    vc.setdefault("anti_celebrity", True)
+    vc.setdefault("style_immutable", True)
+    return vc
 
 
 def _project_character_maps(s, project_id):
@@ -1973,11 +2047,13 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         if ol.get("extracted_characters"):
             bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
             char_names = list(bibles.keys()) or char_names
+        if ol.get("extracted_locations"):
+            _sync_extracted_locations(p, ol["extracted_locations"])
         if cp.get("usage") or cp.get("real_llm"):
             _record_usage(s, "text", "script_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
                           project_id=project_id, episode_id=ep,
                           usage=cp.get("usage"), elapsed_ms=cp.get("elapsed_ms") or 0)
-        viol = m2out.validate_outline(ol)
+        viol = [] if ol.get("form") == "short_drama" else m2out.validate_outline(ol)
         s.query(jobs_db.Script).filter(
             jobs_db.Script.project_id == project_id,
             jobs_db.Script.episode_id == ep).delete()
@@ -1985,7 +2061,9 @@ def rewrite_episode_script(project_id: int, body: dict = None):
                              scenes=ol["scenes"],
                              structure={"violations": viol, "beats_covered": 15,
                                         "truby": list(m2out.enums.TRUBY_NODES),
-                                        "ppi": ol["ppi"], "midpoint": ol["midpoint"], "ppii": ol["ppii"],
+                                        "ppi": ol.get("ppi", ol.get("act1_break", 0.22)),
+                                        "midpoint": ol.get("midpoint", 0.50),
+                                        "ppii": ol.get("ppii", ol.get("act2_break", 0.80)),
                                         "real_llm": bool(cp.get("real_llm")),
                                         "usage": cp.get("usage") or {},
                                         "elapsed_ms": cp.get("elapsed_ms") or 0}))
@@ -1993,7 +2071,18 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         if sync_shots:
             aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
             _delete_shots_cascade(s, project_id, episode_id=ep)
-            new_shots = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
+            if ol.get("form") == "short_drama":
+                from film import director_storyboard as dir_sb
+                vc = _project_visual_constitution(p)
+                use_dir_llm = bool(body.get("use_director_llm", False))
+                new_shots, dir_meta = dir_sb.generate_continuous_storyboard(
+                    ol["scenes"], vc, char_names, bibles,
+                    locations=(p.source_meta or {}).get("locations") or [],
+                    text_adapter=(text_ad if use_dir_llm else None),
+                    aspect=aspect,
+                )
+            else:
+                new_shots = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
             for sh in new_shots:
                 s.add(jobs_db.Shot(project_id=project_id, episode_id=ep,
                       **{k: sh[k] for k in
@@ -2002,6 +2091,7 @@ def rewrite_episode_script(project_id: int, body: dict = None):
             shot_count = len(new_shots)
         s.commit()
     return {"episode": ep, "scenes": len(ol["scenes"]), "shots": shot_count,
+            "locations": len((p.source_meta or {}).get("locations") or []),
             "real": bool(cp.get("real_llm")), "usage": cp.get("usage") or {},
             "elapsed_ms": cp.get("elapsed_ms") or 0, "violations": viol}
 
@@ -2097,21 +2187,55 @@ def batch_shots(project_id: int, body: dict):
     generated = 0
     failed = []
     with Session() as s:
-        _, portraits = _project_character_maps(s, project_id)
+        p = s.get(jobs_db.Project, project_id)
+        bibles, portraits = _project_character_maps(s, project_id)
         rows = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
-            jobs_db.Shot.id.in_(ids))).all()
+            jobs_db.Shot.id.in_(ids)).order_by(jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
+        # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 全部角色净图；镜 2..K 挂上一镜尾帧/关键帧 + 主角色 + 场景图）
+        scene_last_frame = {}
         for r in rows:
             if real_mode:
-                refs = [media_cache.resolve_for_provider(portraits[cn])
-                        for cn in (r.characters or []) if portraits.get(cn)]
+                cont = r.continuity or {}
+                loc_img = _project_location_image(p, cont.get("location_id") or "", cont.get("location") or "") if p else ""
+                char_refs = [portraits[cn] for cn in (r.characters or []) if portraits.get(cn)]
+                sc_key = (r.episode_id, r.scene_no)
+                prev_ref = scene_last_frame.get(sc_key)
+                if not prev_ref:
+                    # 也从数据库查询同场上一镜是否已有尾帧/关键帧
+                    prev_row = s.scalars(select(jobs_db.Shot).where(
+                        jobs_db.Shot.project_id == project_id,
+                        jobs_db.Shot.episode_id == r.episode_id,
+                        jobs_db.Shot.scene_no == r.scene_no,
+                        jobs_db.Shot.shot_no < r.shot_no,
+                    ).order_by(jobs_db.Shot.shot_no.desc())).first()
+                    if prev_row:
+                        pcont = prev_row.continuity or {}
+                        cand_ref = pcont.get("extracted_tail_frame") or prev_row.image_key or ""
+                        if media_cache.is_media_url(cand_ref):
+                            prev_ref = cand_ref
+                ordered_raw_refs = []
+                if prev_ref:
+                    ordered_raw_refs.append(prev_ref)
+                for cr in char_refs[:2]:
+                    if cr not in ordered_raw_refs:
+                        ordered_raw_refs.append(cr)
+                if loc_img and loc_img not in ordered_raw_refs:
+                    ordered_raw_refs.append(loc_img)
+                refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:3]]
                 try:
-                    safe_prompt = _apply_safety_prompt(r.prompt or ("镜头 %d" % r.shot_no))
+                    safe_prompt = _apply_safety_prompt(
+                        r.prompt or ("镜头 %d" % r.shot_no),
+                        characters=r.characters or [],
+                        character_bibles=bibles,
+                    )
                     sub = img_ad.submit({"prompt": safe_prompt,
                                          "reference_images": refs, "n": 1})
                     url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
                     r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
                     r.status = "已生成"
+                    if media_cache.is_media_url(r.image_key):
+                        scene_last_frame[sc_key] = r.image_key
                     _record_usage(s, "image", "shot_batch", img_cfg.get("model", ""),
                                   project_id=project_id, episode_id=r.episode_id,
                                   usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
@@ -2166,16 +2290,20 @@ def gen_shot_video(shot_id: int, body: dict = None):
         vid_cfg = _project_model_config(sh.project_id).get("video", {})
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
-        prompt = _apply_safety_prompt((body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip())
+        bibles_v, portraits_v = _project_character_maps(s, sh.project_id)
+        prompt = _apply_safety_prompt(
+            (body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip(),
+            characters=sh.characters or [],
+            character_bibles=bibles_v,
+        )
         refs = []
         if media_cache.is_media_url(sh.image_key):
             refs.append(media_cache.resolve_for_provider(sh.image_key))
         # 已有本镜真实关键帧时，I2V 仅以关键帧为首帧（不附带多格角色三视图，防止文字格子污染画面及放大 FaceDetectionSuspect）
         if (not refs) or bool(body.get("include_portrait_refs")):
-            _, portraits = _project_character_maps(s, sh.project_id)
             for cn in (sh.characters or []):
-                if portraits.get(cn):
-                    resolved = media_cache.resolve_for_provider(portraits[cn])
+                if portraits_v.get(cn):
+                    resolved = media_cache.resolve_for_provider(portraits_v[cn])
                     if resolved not in refs:
                         refs.append(resolved)
         cont = dict(sh.continuity or {})
@@ -2233,6 +2361,16 @@ def refresh_shot_video(shot_id: int):
             if q.get("url"):
                 cont.setdefault("source_video_url", q["url"])
                 cont["video_url"] = media_cache.persist_remote_media(q["url"], kind="video", default_ext=".mp4")
+                # 自动抽取清晰尾帧（避开末 0.35s 常见漂移），供同场下一镜做视觉接力
+                local_vid = media_cache.local_media_path(cont["video_url"])
+                if local_vid:
+                    from film.timeline import compose as _m9comp
+                    import tempfile as _tf_tail
+                    with _tf_tail.TemporaryDirectory(prefix="aado_tail_") as td_tail:
+                        tail_png = os.path.join(td_tail, "tail_%d.png" % sh.shot_no)
+                        if _m9comp.extract_tail_frame(local_vid, tail_png, offset_from_end=0.35):
+                            cont["extracted_tail_frame"] = media_cache.persist_local_media(
+                                tail_png, kind="image", default_ext=".png")
             if not cont.get("usage_logged"):
                 import time as _time
                 cont["usage_logged"] = True
@@ -2282,6 +2420,13 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
+        p_sr = s.get(jobs_db.Project, sh.project_id)
+        vc_sr = _project_visual_constitution(p_sr) if p_sr else {}
+        # 优先继承全剧不可变画风母锁，严禁单镜静默切画风造成混剪
+        eff_style_key = str(body.get("style_key") or vc_sr.get("style_key") or "guoman_3d").strip()
+        if vc_sr.get("style_key") and vc_sr.get("style_immutable") and not body.get("allow_style_override"):
+            eff_style_key = vc_sr["style_key"]
+        preset = safety_mod.get_style_preset(eff_style_key)
         proj_cfg = _project_model_config(sh.project_id)
         bibles, _ = _project_character_maps(s, sh.project_id)
 
@@ -2395,13 +2540,17 @@ def gen_shot_voice(shot_id: int, body: dict = None):
         tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
         real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
         voice = (body.get("voice") or "").strip()
-        if not voice and sh.characters:
-            c_row = s.scalars(select(jobs_db.Character).where(
-                jobs_db.Character.project_id == sh.project_id,
-                jobs_db.Character.name == sh.characters[0])).first()
-            if c_row and c_row.voice_key and c_row.voice_key != "v1":
-                voice = c_row.voice_key
         cont = dict(sh.continuity or {})
+        speaker_name = str(cont.get("speaker") or "").strip()
+        lookup_names = ([speaker_name] if speaker_name else []) + list(sh.characters or [])
+        if not voice and lookup_names:
+            for cand_name in lookup_names:
+                c_row = s.scalars(select(jobs_db.Character).where(
+                    jobs_db.Character.project_id == sh.project_id,
+                    jobs_db.Character.name == cand_name)).first()
+                if c_row and c_row.voice_key and c_row.voice_key != "v1":
+                    voice = c_row.voice_key
+                    break
         if real_mode:
             try:
                 sub = tts_ad.submit({"prompt": text, "voice": voice or "longanlingxin"})
@@ -2953,10 +3102,13 @@ def copy_character(char_id: int, body: dict):
         if existing:
             return {"created": False, "id": existing.id, "name": existing.name,
                     "project": tgt.title}
+        import copy as _copy
+        copied_meta = _copy.deepcopy(src.source_meta or {})
+        copied_meta["copied_from"] = src.id
+        copied_meta["source_project_id"] = src.project_id
         row = jobs_db.Character(project_id=target, name=src.name, voice_key=src.voice_key,
-                                anchors=src.anchors or [], status=src.status or "已定妆",
-                                source_meta={"copied_from": src.id,
-                                             "source_project_id": src.project_id})
+                                anchors=list(src.anchors or []), status=src.status or "已定妆",
+                                source_meta=copied_meta)
         s.add(row)
         s.commit()
         return {"created": True, "id": row.id, "name": row.name, "project": tgt.title}
@@ -4239,18 +4391,43 @@ def delete_character(project_id: int, char_id: int):
 
 @app.post("/api/dramas/{project_id}/characters/{char_id}/portrait")
 def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
-    """基于角色圣经调真实图像模型（如 Wan 2.7 Image Pro）生成三视图/定妆照并锁定。"""
+    """基于角色圣经与项目画风母锁调真实图像模型生成净版定妆照（clean）或三视图（sheet）并锁定。"""
     from film.casting import character as m3ch
     from film.suppliers import adapter as sup_adapter
     body = body or {}
-    view = str(body.get("view") or "sheet")
+    view = str(body.get("view") or "clean")
     with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
         c = s.get(jobs_db.Character, char_id)
         if c is None or c.project_id != project_id:
             raise HTTPException(status_code=404, detail="角色不存在")
         meta = dict(c.source_meta or {})
         bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(c.name)
-        prompt = _apply_safety_prompt((body.get("prompt") or m3ch.compile_anchor_prompt(bib, view=view)).strip())
+        vc = _project_visual_constitution(p) if p else {}
+        style_key = str(body.get("style_key") or vc.get("style_key") or "").strip()
+        style_clause = safety_mod.get_style_preset(style_key)["prompt_clause"] if style_key else ""
+        if body.get("prompt"):
+            raw_prompt = str(body["prompt"]).strip()
+        elif view == "clean":
+            vis = bib.get("visual") or {}
+            app_txt = str(vis.get("appearance") or "").strip()
+            cos_txt = str(vis.get("costume") or "").strip()
+            prop_txt = str(vis.get("signature_prop") or "").strip()
+            parts = [
+                style_clause or "电影级高质感人物定妆照",
+                "单人正面半身清晰定妆锚点照，纯色柔和影棚背景，无分格、无文字、无拼贴",
+                app_txt,
+                ("身穿" + cos_txt) if cos_txt else "",
+                ("随身道具：" + prop_txt) if prop_txt else "",
+                "柔和立体主光，五官清晰稳定，9:16 竖构图",
+            ]
+            raw_prompt = "，".join(x for x in parts if x)
+        else:
+            raw_prompt = m3ch.compile_anchor_prompt(bib, view=view)
+            if style_clause and style_clause not in raw_prompt:
+                raw_prompt = style_clause + "，" + raw_prompt
+        bibles_all, _ = _project_character_maps(s, project_id)
+        prompt = _apply_safety_prompt(raw_prompt, characters=[c.name], character_bibles=bibles_all)
         img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         if real_mode:
@@ -4270,11 +4447,13 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
             url = "mock/portrait_%d_%s.png" % (c.id, view)
         meta["bible"] = bib
         meta["portrait_url"] = url
+        meta["portrait_view"] = view
+        meta["portrait_style"] = style_key
         meta["anchor_prompt"] = prompt
         c.source_meta = meta
         c.status = "已定妆"
         s.commit()
-    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "status": "已定妆", "real": real_mode}
+    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "view": view, "status": "已定妆", "real": real_mode}
 
 
 @app.get("/api/dramas/{project_id}/production-kit.zip")
@@ -4363,11 +4542,14 @@ def export_production_kit(project_id: int, episode: int = 1):
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/compose")
 def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
-    """M9 单集短剧整集成片 MP4 合成：按镜序拼接分镜 MP4 + 混入独立配音 + 烧录中文字幕并持久化。"""
+    """M8/M9 电影级单集短剧成片 MP4 合成：满屏裁切 + 掐头去尾变速节奏 + 跨场转场 + 三轨连续音景 + 安全区字幕。"""
     from film.timeline import compose as m9comp
     body = body or {}
     burn_subtitles = bool(body.get("burn_subtitles", True))
     mix_voice = bool(body.get("mix_voice", True))
+    enable_bgm = bool(body.get("enable_bgm", True))
+    enable_ambience = bool(body.get("enable_ambience", True))
+    keep_raw_audio = bool(body.get("keep_raw_audio", False))
     if not m9comp.ffmpeg_available():
         raise HTTPException(status_code=501, detail="当前运行环境未安装 ffmpeg，无法服务端合成整集 MP4（可使用前端连播预览台或导出剪映剪辑包）。")
 
@@ -4401,9 +4583,14 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 apath = media_cache.local_media_path(cached_a)
             clips.append({
                 "shot_no": sh.shot_no,
+                "scene_no": sh.scene_no,
                 "video_path": vpath,
                 "voice_path": apath,
                 "dialogue": sh.dialogue or "",
+                "duration_target_ms": cont.get("duration_target_ms") or (int(sh.duration or 3) * 1000),
+                "transition_in": cont.get("transition_in") or "",
+                "ambient_sound": cont.get("ambient_sound") or "indoor_hum",
+                "bgm_mood": cont.get("bgm_mood") or "mystery_tension",
             })
         if not clips:
             raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)
@@ -4416,6 +4603,9 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                     clips, tmp_mp4,
                     burn_subtitles=burn_subtitles,
                     mix_voice=mix_voice,
+                    enable_bgm=enable_bgm,
+                    enable_ambience=enable_ambience,
+                    keep_raw_audio=keep_raw_audio,
                 )
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
@@ -4438,6 +4628,8 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "size_bytes": res["size_bytes"],
             "burn_subtitles": burn_subtitles,
             "mix_voice": mix_voice,
+            "audio_tracks": res.get("audio_tracks") or {},
+            "segment_durations": res.get("segment_durations") or [],
             "composed_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         composed[str(int(episode_no))] = meta
@@ -4445,6 +4637,192 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         p.source_meta = sm
         s.commit()
     return meta
+
+
+@app.put("/api/dramas/{project_id}/visual-constitution")
+def set_visual_constitution(project_id: int, body: dict = None):
+    """锁定全剧唯一不可变视觉宪法（Show Bible：画风锁、色调、防撞脸开关），杜绝跨镜画风分裂。"""
+    body = body or {}
+    style_key = str(body.get("style_key") or "guoman_3d").strip()
+    preset = safety_mod.get_style_preset(style_key)
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sm = dict(p.source_meta or {})
+        vc = dict(sm.get("visual_constitution") or {})
+        vc.update({
+            "style_key": preset["key"],
+            "style_label": preset["label"],
+            "render_directive": preset["prompt_clause"],
+            "style_immutable": bool(body.get("style_immutable", True)),
+            "anti_celebrity": bool(body.get("anti_celebrity", True)),
+            "color_palette": str(body.get("color_palette") or vc.get("color_palette") or "电影级冷暖光影对比").strip(),
+            "bgm_mood": str(body.get("bgm_mood") or vc.get("bgm_mood") or "mystery_cinematic").strip(),
+        })
+        sm["visual_constitution"] = vc
+        p.source_meta = sm
+        p.style = preset["key"]
+        s.commit()
+    return {"project_id": project_id, "visual_constitution": vc}
+
+
+@app.post("/api/dramas/{project_id}/locations/generate")
+def generate_location_anchors(project_id: int, body: dict = None):
+    """为项目核心场景批量生成统一的场景定景基准图（Location Establishing Anchor），锁死同场空间与灯光。"""
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    target_ids = set(body.get("location_ids") or [])
+    force = bool(body.get("force", False))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sm = dict(p.source_meta or {})
+        locs = list(sm.get("locations") or [])
+        if not locs:
+            raise HTTPException(status_code=422, detail="当前项目暂无场景圣经，请先运行 AI 生成短剧剧本提取核心场景。")
+        vc = _project_visual_constitution(p)
+        style_key = vc.get("style_key") or "guoman_3d"
+        preset = safety_mod.get_style_preset(style_key)
+        img_cfg = _project_model_config(project_id).get("image", {})
+        img_ad = sup_adapter.make_adapter("image", img_cfg)
+        real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        generated = 0
+        for loc in locs:
+            if not isinstance(loc, dict):
+                continue
+            lid = str(loc.get("location_id") or "")
+            if target_ids and lid not in target_ids:
+                continue
+            if not force and media_cache.is_media_url(loc.get("image_key")):
+                continue
+            prompt = (
+                "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），9:16 竖构图。"
+                "场景：%s。环境陈设：%s。光照与时段：%s，%s/%s。"
+            ) % (
+                preset["prompt_clause"],
+                loc.get("name") or "",
+                loc.get("visual_anchor") or loc.get("name") or "",
+                loc.get("lighting") or "电影级戏剧主光",
+                loc.get("time_of_day") or "日",
+                loc.get("weather") or "阴",
+            )
+            if real_mode:
+                try:
+                    sub = img_ad.submit({"prompt": prompt, "reference_images": [], "n": 1})
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
+                url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
+                loc["image_key"] = url
+                loc["style_key"] = style_key
+                _record_usage(s, "image", "location_anchor", img_cfg.get("model", ""),
+                              project_id=project_id, usage=sub.get("usage"),
+                              image_count=sub.get("image_count") or 1,
+                              elapsed_ms=sub.get("elapsed_ms") or 0)
+            else:
+                loc["image_key"] = "mock/location_%s.png" % (lid or "01")
+                loc["style_key"] = style_key
+            generated += 1
+        sm["locations"] = locs
+        p.source_meta = sm
+        s.commit()
+    return {"generated": generated, "locations": locs, "real": real_mode}
+
+
+@app.post("/api/dramas/{project_id}/episodes/{episode_no}/director-storyboard")
+def generate_director_storyboard_ep(project_id: int, episode_no: int, body: dict = None):
+    """M4 AI 导演连续分镜引擎：整场物理时间轴一次性生成连贯分镜，自动跑 Pre-Flight Q1–Q6 门禁校验。"""
+    from film import director_storyboard as dir_sb, preflight_qc
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    use_llm = bool(body.get("use_llm", True))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sc = s.scalars(select(jobs_db.Script).where(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == int(episode_no),
+        ).order_by(jobs_db.Script.id.desc())).first()
+        if sc is None or not (sc.scenes or []):
+            raise HTTPException(status_code=422, detail="第 %d 集暂无剧本，请先生成本集剧本。" % episode_no)
+        vc = _project_visual_constitution(p)
+        bibles, _ = _project_character_maps(s, project_id)
+        char_rows = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id)).all()
+        char_names = [c.name for c in char_rows if c.name not in ("主角", "配角")]
+        locs = (p.source_meta or {}).get("locations") or []
+        proj_cfg = _project_model_config(project_id)
+        text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {})) if use_llm else None
+        is_short = (p.episode_seconds or 1800) <= 300
+        aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
+
+        new_shots, meta = dir_sb.generate_continuous_storyboard(
+            sc.scenes, vc, char_names, bibles, locs,
+            text_adapter=text_ad, aspect=aspect,
+        )
+        if meta.get("usage", {}).get("total_tokens"):
+            _record_usage(s, "text", "director_storyboard", (proj_cfg.get("text") or {}).get("model", ""),
+                          project_id=project_id, episode_id=int(episode_no),
+                          usage=meta["usage"], elapsed_ms=meta.get("elapsed_ms") or 0)
+        _delete_shots_cascade(s, project_id, episode_id=int(episode_no))
+        for sh in new_shots:
+            s.add(jobs_db.Shot(
+                project_id=project_id, episode_id=int(episode_no),
+                **{k: sh[k] for k in ("shot_no", "scene_no", "size", "angle", "move", "duration", "characters", "dialogue", "prompt", "status")},
+                continuity=sh.get("continuity", {}),
+            ))
+        s.commit()
+
+        char_dicts = [{
+            "name": c.name, "voice_key": c.voice_key,
+            "portrait_url": (c.source_meta or {}).get("portrait_url") or "",
+            "bible": (c.source_meta or {}).get("bible") or {},
+        } for c in char_rows]
+        qc = preflight_qc.run_preflight_qc(
+            p.source_meta or {}, char_dicts, sc.structure or {}, new_shots,
+            real_mode=False, action="image",
+        )
+    return {"episode": int(episode_no), "shots": len(new_shots), "meta": meta, "qc": qc}
+
+
+@app.get("/api/dramas/{project_id}/preflight-qc")
+def get_preflight_qc(project_id: int, episode: int = 1, action: str = "image", strict: bool = True):
+    """实时执行程序化连续性与成本止血预检（Q1–Q6 红绿灯报告）。"""
+    from film import preflight_qc
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sc = s.scalars(select(jobs_db.Script).where(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == int(episode),
+        ).order_by(jobs_db.Script.id.desc())).first()
+        char_rows = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id)).all()
+        shot_rows = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == int(episode),
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        char_dicts = [{
+            "name": c.name, "voice_key": c.voice_key,
+            "portrait_url": (c.source_meta or {}).get("portrait_url") or "",
+            "bible": (c.source_meta or {}).get("bible") or {},
+        } for c in char_rows]
+        shot_dicts = [{
+            "id": sh.id, "shot_no": sh.shot_no, "scene_no": sh.scene_no,
+            "size": sh.size, "angle": sh.angle, "move": sh.move,
+            "characters": sh.characters or [], "dialogue": sh.dialogue or "",
+            "prompt": sh.prompt or "", "image_key": sh.image_key or "",
+            "continuity": sh.continuity or {},
+        } for sh in shot_rows]
+        res = preflight_qc.run_preflight_qc(
+            p.source_meta or {}, char_dicts,
+            (sc.structure or {}) if sc else {},
+            shot_dicts, real_mode=bool(strict), action=action,
+        )
+    return res
 
 
 @app.get("/api/dramas/{project_id}/gates")

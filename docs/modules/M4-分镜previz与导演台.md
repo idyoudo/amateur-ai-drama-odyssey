@@ -22,6 +22,7 @@
 |------|------|------|------|-------------|------|
 | M4-T01 | W1-4 分镜契约（续 P1-A） | 待开发 | 2026-10-11 | [P1-实施计划](../plans/P1-实施计划.md) | M4.1/M4.2/M4.4/M4.5~M4.7；animatic+三画幅预演，9:16 出框=0 |
 | M4-T02 | 叙事驱动分镜提示词、参考槽位与口型省钱标记 | 已完成 | 2026-12-07 | [高观赏性短剧创作与人物设计手册](../guid/高观赏性短剧创作与人物设计手册.md) | `film/storyboard.py` 按「建立→冲突→反应」编排镜头，输出 `@角色` 参考槽位、场次动作提示词与 `lipsync_needed` 标记 |
+| M4-T03 | AI 导演连续分镜引擎与同场三层视觉接力 | 已完成 | 2026-12-07 | [连续性生产架构与模块精简设计](../designs/AADO-连续性生产架构与模块精简设计.md) | 新增 `film/director_storyboard.py`、`POST .../director-storyboard`、多角色与状态机因果链、`batch_shots` 同场尾帧接力与 `refresh_shot_video` 自动抽尾帧 |
 
 ## 3. 专题文档索引
 
@@ -40,3 +41,4 @@
 | 2026-10-16 | Agent | 分镜工作台：`film/storyboard.py` 从场次派生镜头表（1–3 镜/场，契约校验）+ `Shot` 模型 + API（生成/列表/批量生成）；前端镜头卡网格 + 批量选择面板 |
 | 2026-12-07 | Agent | 完成 M4-T02：升级 `film/storyboard.py` 为叙事驱动景别/运镜编排，自动挂载 `@角色` 参考槽位、场次具体冲突文本与 `lipsync_needed` 标记 |
 | 2026-12-07 | Agent | 落地导演单镜工作台：`PUT /api/shots/{id}`、`POST .../video` & `/video/refresh`、`POST .../voice`、`GET .../production-kit.zip`；前端分镜卡真图缩略图、弹窗直出视频/配音、生成台自动轮询与一键图生视频 |
+| 2026-12-07 | Agent | 完成 M4-T03：落地 AI 导演连续分镜引擎（`film/director_storyboard.py`）替代机械取模与单角色硬限制；`batch_shots` 接入场景图+多角色净图+同场上一镜尾帧三层视觉接力；修复 `_apply_safety_prompt` 漏传角色圣经与 `gen_shot_voice` 按 `speaker` 精准取音色 |
