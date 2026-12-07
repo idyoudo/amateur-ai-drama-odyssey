@@ -80,6 +80,19 @@ check("每个预设含 vendor/model/api_url", all(
     all(k in p for k in ("vendor", "model", "api_url"))
     for ps in sup_config.PRESETS.values() for p in ps))
 
+# 极简 3 模型分层 + 一键套餐
+check("核心 3 类为 text/image/video", set(sup_config.CORE_KINDS) == {"text", "image", "video"})
+check("进阶可选 3 类为 tts/music/lipsync", set(sup_config.OPTIONAL_KINDS) == {"tts", "music", "lipsync"})
+check("核心 3 类齐备即 core_ready", sup_config.core_ready({
+    k: {"model": "m_" + k, "api_key": "k"} for k in sup_config.CORE_KINDS}) is True)
+check("缺 video 则 core_ready 为 False", sup_config.core_ready({
+    "text": {"model": "m", "api_key": "k"}, "image": {"model": "m", "api_key": "k"}}) is False)
+exp3 = sup_config.expand_starter_bundle("dashscope_onekey", "sk-demo", include_tts=False)
+check("一键套餐默认展开核心 3 类", exp3 is not None and set(exp3.keys()) == {"text", "image", "video"})
+exp4 = sup_config.expand_starter_bundle("dashscope_onekey", "sk-demo", include_tts=True)
+check("一键套餐勾选 TTS 展开 4 类", exp4 is not None and set(exp4.keys()) == {"text", "image", "video", "tts"})
+check("未知套餐返回 None", sup_config.expand_starter_bundle("unknown_bundle", "sk-demo") is None)
+
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)

@@ -46,14 +46,15 @@ def make_adapter(kind, kind_cfg):
     if not is_configured(kind_cfg):
         return MockProvider(kind)
     key, url, model = kind_cfg.get("api_key"), kind_cfg.get("api_url"), kind_cfg.get("model")
+    is_ds = adapters.is_dashscope_native_url(url)
     if kind == "text":
         return adapters.OpenAICompatText(key, url, model)
     if kind == "image":
-        return adapters.OpenAICompatImage(key, url, model)
+        return adapters.DashScopeImageProvider(key, url, model) if is_ds else adapters.OpenAICompatImage(key, url, model)
     if kind == "tts":
-        return adapters.OpenAICompatTTS(key, url, model)
+        return adapters.DashScopeTTSProvider(key, url, model) if is_ds else adapters.OpenAICompatTTS(key, url, model)
     if kind == "video":
-        return adapters.AsyncVideoProvider(key, url, model)
+        return adapters.DashScopeVideoProvider(key, url, model) if is_ds else adapters.AsyncVideoProvider(key, url, model)
     if kind == "music":
         return adapters.AsyncTaskProvider(key, url, model, kind="music", create_path="/music/generations")
     if kind == "lipsync":

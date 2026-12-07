@@ -84,6 +84,8 @@ check("解析后结构合法", outline.validate_outline(ol_llm) == [])
 check("垃圾输入回退 None", _parse_llm_outline("not json") is None)
 check("空输入回退 None", _parse_llm_outline("") is None)
 check("code fence 中的 JSON 可解析", _parse_llm_outline("```json\n" + fake + "\n```") is not None)
+p_short = script_gen.build_script_prompt("废骨少年逆袭", mode="short_drama", genre="玄幻", formula="极端反差/打脸", characters=["林渊"], memory_context="第1集被逐出家族", episode=2)
+check("商业短剧编剧提示词含黄金3秒与配方", "黄金3秒" in p_short and "极端反差/打脸" in p_short and "第 2 集" in p_short)
 
 # ---------------- 汇总 ----------------
 total = _total[0]

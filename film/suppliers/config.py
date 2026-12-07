@@ -7,6 +7,88 @@ import os
 
 MODEL_KINDS = ("text", "video", "image", "tts", "music", "lipsync")
 
+# 极简分层：新手落地只需先配 3 个核心模型（文本/图像/视频），其余 3 类可按需跳过或后补
+CORE_KINDS = ("text", "image", "video")
+OPTIONAL_KINDS = ("tts", "music", "lipsync")
+
+OPTIONAL_SKIP_REASONS = {
+    "tts": "可选：若视频模型已带原生对白/声效（Wan 3.0 / Seedance 2.5 / Veo 3.1），可先不配；做漫剧旁白时复用同一云厂商 Key 即可。",
+    "music": "可去掉：商业短剧 95% 直接在剪映/达芬奇使用平台免版权商用曲库 + 视频原生环境音，无需单独接音乐 API，也避开版权雷区。",
+    "lipsync": "可去掉：新一代主流视频模型已原生支持音画同步开口；远景/侧脸/过肩镜头本就不做口型，仅极端特写精修时才需启用。",
+}
+
+# 一键极简套餐：用 1 个主流平台的 1 个 API Key 配齐 3 个核心模型（可选同步带上语音）
+STARTER_BUNDLES = [
+    {
+        "id": "dashscope_onekey",
+        "name": "阿里云百炼 · 1 个 Key 全包（新手首选）",
+        "group": "国内厂商",
+        "site": "dashscope.aliyuncs.com",
+        "key_count": 1,
+        "summary": "1 个百炼 Key 同时配齐旗舰剧本（Qwen4-Max）+ 专业定妆/关键帧（Wan 2.7 Image Pro）+ 原生音画视频（通义万相 Wan 3.0）；可一键附带 Qwen-Audio 3.0 Plus 语音。",
+        "why": "国内直连稳定、1 个 Token Plan 套餐全覆盖，Wan 3.0 原生带音频，免配口型和音乐模型。",
+        "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "models": {
+            "text": {"name": "百炼·Qwen4-Max", "model": "qwen4-max",
+                     "api_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"},
+            "image": {"name": "百炼·万相 2.7 Image Pro", "model": "wan2.7-image-pro",
+                      "api_url": "https://dashscope.aliyuncs.com/api/v1"},
+            "video": {"name": "百炼·通义万相 Wan 3.0", "model": "wan3.0-video",
+                      "api_url": "https://dashscope.aliyuncs.com/api/v1"},
+            "tts": {"name": "百炼·Qwen 语音 3.0 Plus", "model": "qwen-audio-3.0-tts-plus",
+                    "api_url": "https://dashscope.aliyuncs.com/api/v1"},
+        },
+    },
+    {
+        "id": "volcengine_onekey",
+        "name": "火山方舟 · 字节短剧套件（漫剧/红果推荐）",
+        "group": "国内厂商",
+        "site": "volcengine.com",
+        "key_count": 1,
+        "summary": "1 个火山方舟 Key 配齐豆包文本 + Seedream 5.0 关键帧 + Seedance 2.5 视频（50 参考图强角色一致性 + 原生音频）；可选豆包语音。",
+        "why": "字节即梦/红果同源底座，角色一致性与写实/漫剧画风表现突出，适合 60 集长线连载。",
+        "api_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "models": {
+            "text": {"name": "方舟·豆包 Seed", "model": "doubao-seed-1-6"},
+            "image": {"name": "方舟·Seedream 5.0 Flash", "model": "doubao-seedream-5-0-flash-260915"},
+            "video": {"name": "方舟·Seedance 2.5", "model": "doubao-seedance-2-5-260628"},
+            "tts": {"name": "方舟·豆包语音", "model": "seed-tts"},
+        },
+    },
+    {
+        "id": "gateway_302_onekey",
+        "name": "302.AI 聚合网关 · 1 个 Key 混搭顶流",
+        "group": "第三方平台",
+        "site": "302.ai",
+        "key_count": 1,
+        "summary": "1 个中转 Key 跨厂商混搭顶流模型（剧本 + 图像 + Wan 3.0 视频），不用逐家注册和充值。",
+        "why": "适合先花小预算做 1–3 集样片验证，验证能跑通后再切各家官方账号降本。",
+        "api_url": "https://api.302.ai/v1",
+        "models": {
+            "text": {"name": "302·旗舰文本", "model": "gpt-6-astra"},
+            "image": {"name": "302·旗舰生图", "model": "gpt-image-2.5-sunburst"},
+            "video": {"name": "302·Wan 3.0 视频", "model": "wan3.0-video"},
+            "tts": {"name": "302·标准语音", "model": "tts-1"},
+        },
+    },
+    {
+        "id": "google_onekey",
+        "name": "Google Gemini 全家桶（海外画质/出海首选）",
+        "group": "海外厂商",
+        "site": "ai.google.dev",
+        "key_count": 1,
+        "summary": "1 个 Gemini Key 覆盖 Gemini 3.1 Pro 编剧 + Nano Banana 2.1 多角色定妆 + Veo 3.1 原生 4K 音画视频。",
+        "why": "面向 YouTube / TikTok / ReelShort 英文出海短剧，Veo 3.1 原生英文对白与口型表现领先。",
+        "api_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "models": {
+            "text": {"name": "Google·Gemini 3.1 Pro", "model": "gemini-3.1-pro"},
+            "image": {"name": "Google·Nano Banana 2.1", "model": "gemini-nano-banana-2.1"},
+            "video": {"name": "Google·Veo 3.1", "model": "veo-3.1-generate-001",
+                      "api_url": "https://generativelanguage.googleapis.com/v1beta"},
+        },
+    },
+]
+
 _ENV_PREFIX = {"text": "TEXT", "video": "VIDEO", "image": "IMAGE", "tts": "TTS",
                "music": "MUSIC", "lipsync": "LIPSYNC"}
 
@@ -30,6 +112,9 @@ def _preset(vendor, model, api_url, group, site, note=""):
 
 PRESETS = {
     "text": [
+        _preset("通义千问 Qwen4-Max（百炼旗舰）", "qwen4-max",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
+                "dashscope.aliyuncs.com", "文本生成 · 推理 · 视觉理解旗舰"),
         _preset("通义千问（DashScope）", "qwen3-max",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
                 "dashscope.aliyuncs.com"),
@@ -84,6 +169,9 @@ PRESETS = {
         _preset("千问 Qwen-Image 3.0 Pro", "qwen-image-3.0-pro",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
                 "dashscope.aliyuncs.com", "10px 中文小字 · 1K ¥0.25 / 2K ¥0.5"),
+        _preset("通义万相 Wan 2.7 Image Pro", "wan2.7-image-pro",
+                "https://dashscope.aliyuncs.com/api/v1", GROUP_CN,
+                "dashscope.aliyuncs.com", "百炼专业写实与分镜定妆（DashScope 原生）"),
         _preset("智谱 CogView", "cogview-3-plus",
                 "https://open.bigmodel.cn/api/paas/v4", GROUP_CN, "bigmodel.cn"),
         _preset("腾讯混元生图", "hunyuan-image",
@@ -113,8 +201,11 @@ PRESETS = {
     ],
     "video": [
         _preset("通义万相 Wan 3.0", "wan3.0-video",
-                "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
-                "dashscope.aliyuncs.com", "30s · 1080p · 原生音频 · 20 个参考素材"),
+                "https://dashscope.aliyuncs.com/api/v1", GROUP_CN,
+                "dashscope.aliyuncs.com", "30s · 1080p · 原生音频 · 20 个参考素材（DashScope 原生）"),
+        _preset("HappyHorse 1.1 R2V（百炼）", "happyhorse-1.1-r2v",
+                "https://dashscope.aliyuncs.com/api/v1", GROUP_CN,
+                "dashscope.aliyuncs.com", "百炼参考生视频，适合角色一致性备选"),
         _preset("通义万相 Wan 3.0 Prime", "wan3.0-video-prime",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
                 "dashscope.aliyuncs.com", "同画质更快；成本约 +40%"),
@@ -149,6 +240,9 @@ PRESETS = {
         _preset("CosyVoice（DashScope）", "cosyvoice-v3",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
                 "dashscope.aliyuncs.com", "开源/自托管可选"),
+        _preset("Qwen-Audio-3.0-TTS-Plus（百炼）", "qwen-audio-3.0-tts-plus",
+                "https://dashscope.aliyuncs.com/api/v1", GROUP_CN,
+                "dashscope.aliyuncs.com", "百炼 Token Plan 旗舰情感配音（DashScope 原生）"),
         _preset("Qwen-Audio-3.1-TTS-Plus", "qwen-audio-3.1-tts-plus",
                 "https://dashscope.aliyuncs.com/compatible-mode/v1", GROUP_CN,
                 "dashscope.aliyuncs.com", "中文性价比 · 克隆榜第 2"),
@@ -232,6 +326,50 @@ def is_configured(kind_cfg):
 def available_kinds(cfg):
     """返回已完整配置的 kind 列表（其余走 Mock）。"""
     return [k for k in MODEL_KINDS if is_configured(cfg.get(k, {}))]
+
+
+def core_ready(cfg):
+    """核心 3 类（text/image/video）是否已全部配置。"""
+    return all(is_configured(cfg.get(k, {})) for k in CORE_KINDS)
+
+
+def get_starter_bundle(bundle_id):
+    """按 id 获取极简一键套餐，未找到返回 None。"""
+    for b in STARTER_BUNDLES:
+        if b["id"] == bundle_id:
+            return b
+    return None
+
+
+def expand_starter_bundle(bundle_id, api_key, include_tts=False, custom_url=""):
+    """把 1 个极简套餐展开为 {kind: {name, model, api_url, api_key}}，默认只配核心 3 类。"""
+    bundle = get_starter_bundle(bundle_id)
+    if bundle is None:
+        return None
+    kinds = list(CORE_KINDS) + (["tts"] if include_tts else [])
+    cu = (custom_url or "").strip().rstrip("/")
+    ds_root = ""
+    if cu and "aliyuncs.com" in cu.lower():
+        for suf in ("/compatible-mode/v1", "/api/v1"):
+            if cu.lower().endswith(suf):
+                ds_root = cu[:-len(suf)]
+                break
+    out = {}
+    for k in kinds:
+        spec = (bundle.get("models") or {}).get(k)
+        if not spec:
+            continue
+        if ds_root and bundle_id == "dashscope_onekey":
+            url = ds_root + ("/compatible-mode/v1" if k == "text" else "/api/v1")
+        else:
+            url = cu or spec.get("api_url") or bundle.get("api_url") or ""
+        out[k] = {
+            "name": spec["name"],
+            "model": spec["model"],
+            "api_url": url,
+            "api_key": api_key,
+        }
+    return out
 
 
 def validate_config(cfg):

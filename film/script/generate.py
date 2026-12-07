@@ -6,9 +6,34 @@ from . import enums, outline
 
 
 PROMPT_TEMPLATE = (
-    "你是职业编剧。为 logline「%s」生成 30 分钟单集 Step Outline，"
+    "你是商业短剧首席编剧。请围绕故事核「%s」生成高质量单集 Step Outline，"
     "输出严格 JSON：{\"scenes\":[{\"number\":1,\"event\":\"\",\"goal\":\"\",\"conflict\":\"\",\"result\":\"\","
-    "\"beats\":[\"Opening Image\"]}]}，覆盖 Save the Cat 15 拍，场次三元齐备。只输出 JSON。")
+    "\"beats\":[\"Opening Image\"],\"hook\":\"\",\"dialogue_sample\":\"\"}]}。"
+    "硬性创作准则："
+    "1) 黄金3秒开局：第1场直接抛强冲突/反差画面，禁止慢热背景介绍；"
+    "2) 视觉化叙事：每场必须有可拍的具体动作与障碍，禁止大段心理独白和流水账；"
+    "3) 台词有潜台词：短句、带锋芒、符合角色性格，禁止播音腔和说教感；"
+    "4) 冲突递进与集尾断章：覆盖 Save the Cat 15 拍，场次三元（目标/冲突/结果）齐备，最后1场必留强悬念反转。"
+    "只输出合法 JSON，不要多余解释。")
+
+
+def build_script_prompt(logline, mode="half_hour", genre="", formula="",
+                        characters=None, memory_context="", episode=1):
+    """编译带爆款节奏、角色设定与跨集记忆的商业编剧提示词。"""
+    parts = [PROMPT_TEMPLATE % logline]
+    extra = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
+    if genre:
+        extra.append("题材：%s。" % genre)
+    if formula:
+        extra.append("优先遵循爆款叙事配方：%s。" % formula)
+    if characters:
+        extra.append("核心角色设定：%s。" % "；".join(str(c) for c in characters[:6]))
+    if memory_context:
+        extra.append("前情连贯性记忆（不得违背既定设定与因果）：%s" % str(memory_context)[:600])
+    if mode == "short_drama":
+        extra.append("竖屏短剧强节奏约束：每场控制在15-25秒内完成一次情绪波动或反转，台词单句≤18字。")
+    parts.append(" ".join(extra))
+    return "\n".join(parts)
 
 
 def _parse_llm_outline(text, episode=1):
@@ -39,13 +64,17 @@ def _parse_llm_outline(text, episode=1):
     return outline.make_outline("half_hour", scenes, 0.24, 0.50, 0.80, list(enums.TRUBY_NODES))
 
 
-def generate_outline(logline, adapter, episode=1):
+def generate_outline(logline, adapter, episode=1, mode="half_hour",
+                     genre="", formula="", characters=None, memory_context=""):
     """调 LLM（或 Mock）生成 Step Outline，结构校验后返回 (outline, checkpoint)。
 
     真实 LLM：解析其 JSON 输出为 outline；解析失败或 Mock：回退确定性 outline。
     结构不合规抛 ValueError（上游 worker 转 content_reject 失败，不自动重试）。
     """
-    sub = adapter.submit({"prompt": PROMPT_TEMPLATE % logline})
+    prompt = build_script_prompt(
+        logline, mode=mode, genre=genre, formula=formula,
+        characters=characters, memory_context=memory_context, episode=episode)
+    sub = adapter.submit({"prompt": prompt, "enable_thinking": False})
     result = adapter.query(sub["task_id"])
     text = None
     if isinstance(result, dict):

@@ -30,6 +30,10 @@ class OpenAICompatText:
         import httpx
         url = _join(self.api_url, "/chat/completions")
         body = {"model": self.model, "messages": [{"role": "user", "content": payload.get("prompt", "")}]}
+        if payload.get("enable_thinking") is False:
+            body["enable_thinking"] = False
+        if payload.get("max_tokens"):
+            body["max_tokens"] = int(payload["max_tokens"])
         try:
             r = httpx.post(url, json=body, timeout=self.timeout,
                            headers={"Authorization": "Bearer " + self.api_key})
@@ -204,3 +208,166 @@ class AsyncTaskProvider:
                 return q
             time.sleep(self.poll_sec)
         raise ProviderError("%s 任务 %s 轮询超时" % (self.kind, task_id), retryable=True)
+
+
+def is_dashscope_native_url(api_url):
+    """判断是否使用阿里云百炼 DashScope 原生 /api/v1 端点。"""
+    u = (api_url or "").strip().rstrip("/").lower()
+    return ("aliyuncs.com" in u) and u.endswith("/api/v1")
+
+
+class DashScopeImageProvider:
+    """阿里云百炼 DashScope 原生多模态生图（wan2.7-image-pro / qwen-image-3.0-pro）。"""
+
+    def __init__(self, api_key, api_url, model, timeout=120):
+        self.api_key, self.api_url, self.model, self.timeout = api_key, api_url, model, timeout
+
+    def submit(self, payload):
+        import httpx
+        url = _join(self.api_url, "/services/aigc/multimodal-generation/generation")
+        content = []
+        for ref in (payload.get("reference_images") or []):
+            if ref:
+                content.append({"image": ref})
+        content.append({"text": payload.get("prompt", "")})
+        body = {
+            "model": self.model,
+            "input": {"messages": [{"role": "user", "content": content}]},
+            "parameters": {"n": int(payload.get("n") or 1)},
+        }
+        if payload.get("size"):
+            body["parameters"]["size"] = payload["size"]
+        try:
+            r = httpx.post(url, json=body, timeout=self.timeout,
+                           headers={"Authorization": "Bearer " + self.api_key})
+        except Exception as e:  # noqa: BLE001
+            raise ProviderError("百炼图像请求失败：%s" % e, retryable=True)
+        if r.status_code >= 500 or r.status_code == 429:
+            raise ProviderError("百炼图像供应商 %d" % r.status_code, retryable=True)
+        if r.status_code >= 400:
+            raise ProviderError("百炼图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+        data = r.json()
+        img_urls = []
+        choices = (data.get("output") or {}).get("choices") or []
+        for ch in choices:
+            items = ((ch.get("message") or {}).get("content")) or []
+            for it in items:
+                if isinstance(it, dict) and it.get("image"):
+                    img_urls.append(it["image"])
+        img_url = img_urls[0] if img_urls else None
+        return {"task_id": data.get("request_id") or "ds-image-ok", "status": "done",
+                "url": img_url, "urls": img_urls, "raw": data}
+
+    def query(self, task_id):
+        return {"task_id": task_id, "status": "done"}
+
+    def download(self, result):
+        return {"object_key": "image/dashscope_out.png", "url": result.get("url")}
+
+
+class DashScopeVideoProvider:
+    """阿里云百炼 DashScope 原生异步视频生成（wan3.0-video / happyhorse-1.1-r2v 等）。"""
+
+    def __init__(self, api_key, api_url, model, poll_sec=10, max_polls=90, timeout=60):
+        self.api_key, self.api_url, self.model = api_key, api_url, model
+        self.poll_sec, self.max_polls, self.timeout = poll_sec, max_polls, timeout
+
+    def submit(self, payload):
+        import httpx
+        url = _join(self.api_url, "/services/aigc/video-generation/video-synthesis")
+        inp = {"prompt": payload.get("prompt", "")}
+        refs = payload.get("reference_images") or []
+        if refs:
+            inp["img_url"] = refs[0]
+            if len(refs) > 1:
+                inp["reference_images"] = refs
+        body = {"model": self.model, "input": inp}
+        params = {}
+        if payload.get("duration"):
+            params["duration"] = payload["duration"]
+        if payload.get("size"):
+            params["size"] = payload["size"]
+        if params:
+            body["parameters"] = params
+        try:
+            r = httpx.post(url, json=body, timeout=self.timeout,
+                           headers={"Authorization": "Bearer " + self.api_key,
+                                    "X-DashScope-Async": "enable"})
+        except Exception as e:  # noqa: BLE001
+            raise ProviderError("百炼视频提交失败：%s" % e, retryable=True)
+        if r.status_code >= 500 or r.status_code == 429:
+            raise ProviderError("百炼视频供应商 %d" % r.status_code, retryable=True)
+        if r.status_code >= 400:
+            raise ProviderError("百炼视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+        out = (r.json().get("output") or {})
+        return {"task_id": out.get("task_id"), "status": "submitted"}
+
+    def query(self, task_id):
+        import httpx
+        url = _join(self.api_url, "/tasks/%s" % task_id)
+        r = httpx.get(url, timeout=self.timeout, headers={"Authorization": "Bearer " + self.api_key})
+        if r.status_code >= 500 or r.status_code == 429:
+            raise ProviderError("百炼视频查询 %d" % r.status_code, retryable=True)
+        if r.status_code >= 400:
+            raise ProviderError("百炼视频查询 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+        out = (r.json().get("output") or {})
+        st = str(out.get("task_status") or "RUNNING").upper()
+        if st == "SUCCEEDED":
+            status = "done"
+        elif st in ("FAILED", "CANCELED", "UNKNOWN"):
+            status = "failed"
+        else:
+            status = "running"
+        video_url = out.get("video_url") or out.get("url")
+        return {"task_id": task_id, "status": status, "url": video_url, "raw": out}
+
+    def download(self, result):
+        return {"object_key": "video/dashscope_out.mp4", "url": result.get("url")}
+
+    def wait(self, task_id):
+        for _ in range(self.max_polls):
+            q = self.query(task_id)
+            if q["status"] == "done":
+                return q
+            if q["status"] == "failed":
+                raise ProviderError("百炼视频任务失败：%s" % (q.get("raw") or {}).get("message", task_id), retryable=False)
+            time.sleep(self.poll_sec)
+        raise ProviderError("百炼视频任务 %s 轮询超时" % task_id, retryable=True)
+
+
+class DashScopeTTSProvider:
+    """阿里云百炼 DashScope 原生语音合成（qwen-audio-3.0-tts-plus）。"""
+
+    def __init__(self, api_key, api_url, model, voice="longanlingxin", fmt="mp3", sample_rate=24000, timeout=60):
+        self.api_key, self.api_url, self.model = api_key, api_url, model
+        self.voice, self.fmt, self.sample_rate, self.timeout = voice, fmt, sample_rate, timeout
+
+    def submit(self, payload):
+        import httpx
+        url = _join(self.api_url, "/services/audio/tts/SpeechSynthesizer")
+        body = {
+            "model": self.model,
+            "input": {"text": payload.get("prompt", "")},
+            "parameters": {
+                "voice": payload.get("voice") or self.voice,
+                "format": payload.get("format") or self.fmt,
+                "sample_rate": int(payload.get("sample_rate") or self.sample_rate),
+            },
+        }
+        try:
+            r = httpx.post(url, json=body, timeout=self.timeout,
+                           headers={"Authorization": "Bearer " + self.api_key})
+        except Exception as e:  # noqa: BLE001
+            raise ProviderError("百炼语音请求失败：%s" % e, retryable=True)
+        if r.status_code >= 500 or r.status_code == 429:
+            raise ProviderError("百炼语音供应商 %d" % r.status_code, retryable=True)
+        if r.status_code >= 400:
+            raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+        audio = ((r.json().get("output") or {}).get("audio") or {})
+        return {"task_id": audio.get("id") or "ds-tts-ok", "status": "done", "url": audio.get("url")}
+
+    def query(self, task_id):
+        return {"task_id": task_id, "status": "done"}
+
+    def download(self, result):
+        return {"object_key": "audio/dashscope_voice.%s" % self.fmt, "url": result.get("url")}

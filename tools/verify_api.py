@@ -253,6 +253,29 @@ check("删除生效提供商后自动接续", r.status_code == 200 and d.get("de
 r = client.post("/api/models/providers", headers=H, json={"kind": "bad", "name": "x"})
 check("提供商 kind 非法 422", r.status_code == 422)
 
+# 极简 3 模型一键套餐
+r = client.get("/api/models/config", headers=H)
+check("config 返回核心 3 类与一键套餐", r.json().get("core_kinds") == ["text", "image", "video"]
+      and len(r.json().get("starter_bundles") or []) >= 3)
+r = client.post("/api/models/quick-setup", headers=H,
+                json={"bundle_id": "dashscope_onekey", "api_key": "sk-onekey-secret9876", "include_tts": False})
+d = r.json()
+check("一键套餐配置核心 3 类成功", r.status_code == 200
+      and set(d.get("configured_kinds") or []) == {"text", "image", "video"}
+      and d.get("core_ready") is True)
+check("一键套餐不泄露明文 Key", "sk-onekey-secret9876" not in r.text
+      and d["config"]["text"]["api_key_hint"].endswith("9876"))
+check("一键套餐缺 Key 422", client.post("/api/models/quick-setup", headers=H,
+      json={"bundle_id": "dashscope_onekey", "api_key": ""}).status_code == 422)
+check("一键套餐未知 ID 422", client.post("/api/models/quick-setup", headers=H,
+      json={"bundle_id": "bad_bundle", "api_key": "sk-1234"}).status_code == 422)
+# 清理测试套餐凭据，确保后续流水线冒烟继续走离线 Mock
+client.put("/api/models/config", headers=H, json={"config": {
+    "text": {"api_key_clear": True},
+    "image": {"api_key_clear": True},
+    "video": {"api_key_clear": True},
+}})
+
 # 项目详情 + 静态资源
 r = client.get("/api/dramas/%d" % pid, headers=H)
 check("项目详情 200", r.status_code == 200 and r.json()["title"] == "回声")
@@ -493,6 +516,8 @@ check("删除结算", r.status_code == 200 and r.json()["deleted"] is True)
 # Playground
 r = client.post("/api/playground/generate", headers=H, json={"kind": "图像生成", "prompt": "一只猫"})
 check("Playground 生成 200", r.status_code == 200)
+_pg_id = r.json()["id"]
+check("Playground 刷新状态 200", client.post("/api/playground/tasks/%d/refresh" % _pg_id, headers=H).status_code == 200)
 check("非法类型 422", client.post("/api/playground/generate", headers=H, json={"kind": "乱写", "prompt": "x"}).status_code == 422)
 check("空提示词 422", client.post("/api/playground/generate", headers=H, json={"kind": "图像生成", "prompt": ""}).status_code == 422)
 r = client.get("/api/playground/tasks", headers=H)

@@ -18,6 +18,8 @@ check("派生镜头数 = 场次 1-3 倍之和", len(shots) == sum(1 + (sc["numbe
 check("镜头号连续", [s["shot_no"] for s in shots] == list(range(1, len(shots) + 1)))
 check("全部镜头契约合法", all(validate_shot(s) == [] for s in shots))
 check("景别在封闭枚举内", all(s["size"] in ("WS","MS","MCU","CU","MLS","LS") for s in shots))
+check("分镜含参考槽位与口型标记", all("ref_slots" in s["continuity"] and "lipsync_needed" in s["continuity"] for s in shots))
+check("分镜提示词含事件描述而非空壳", all("参考槽位：@" in s["prompt"] and ("事件：" in s["prompt"] or "冲突升级：" in s["prompt"] or "结果与钩子：" in s["prompt"]) for s in shots))
 # 变异
 bad = dict(shots[0]); bad["size"] = "XXX"
 check("非法景别被拒", validate_shot(bad) != [])

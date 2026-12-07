@@ -514,12 +514,62 @@ def _provider_values(kind, cfg, current=None):
 def get_model_config():
     return dict(_models_payload(),
                 persistence=_persistence_info(),
+                core_kinds=list(sup_config.CORE_KINDS),
+                optional_kinds=list(sup_config.OPTIONAL_KINDS),
+                optional_skip_reasons=dict(sup_config.OPTIONAL_SKIP_REASONS),
+                starter_bundles=list(sup_config.STARTER_BUNDLES),
+                core_ready=sup_config.core_ready(_model_config),
                 capabilities=list(sup_config.CAPABILITY_FIELDS),
                 presets=sup_config.PRESETS,
                 provider_groups=list(sup_config.PROVIDER_GROUPS),
                 routing={"hero": "高质量档（hero/对白正脸镜）", "ambient": "经济档（氛围/过场镜）"},
                 licenses={"bundle_forbidden": ["ComfyUI", "HunyuanVideo"],
                           "non_commercial": ["InsightFace", "ArcFace"]})
+
+
+@app.post("/api/models/quick-setup")
+def quick_setup_models(body: dict):
+    """极简一键配置：用 1 个主流平台 Key 一次配齐核心 3 类（文本/图像/视频），可选同步配语音。"""
+    bundle_id = str(body.get("bundle_id") or "").strip()
+    api_key = str(body.get("api_key") or "").strip()
+    include_tts = bool(body.get("include_tts", False))
+    custom_url = str(body.get("api_url") or "").strip()
+    if not bundle_id:
+        raise HTTPException(status_code=422, detail="请选择一个主流套餐")
+    if not api_key:
+        raise HTTPException(status_code=422, detail="请填写 API Key")
+    if len(api_key) > 512:
+        raise HTTPException(status_code=422, detail="API Key 超长（上限 512）")
+    if custom_url and not custom_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="API URL 必须以 http(s):// 开头")
+    expanded = sup_config.expand_starter_bundle(bundle_id, api_key, include_tts=include_tts, custom_url=custom_url)
+    if expanded is None:
+        raise HTTPException(status_code=422, detail="未知的一键套餐：%s" % bundle_id)
+    configured_kinds = []
+    with Session() as s:
+        for kind, spec in expanded.items():
+            row = s.scalars(select(jobs_db.ModelProvider).where(
+                jobs_db.ModelProvider.kind == kind,
+                jobs_db.ModelProvider.name == spec["name"])).first()
+            if row is None:
+                row = jobs_db.ModelProvider(kind=kind, name=spec["name"])
+                s.add(row)
+                s.flush()
+            for other in s.scalars(select(jobs_db.ModelProvider).where(
+                    jobs_db.ModelProvider.kind == kind,
+                    jobs_db.ModelProvider.id != row.id)).all():
+                other.active = False
+            row.model = spec["model"]
+            row.api_url = spec["api_url"]
+            row.api_key = spec["api_key"]
+            row.active = True
+            configured_kinds.append(kind)
+        s.commit()
+    payload = _reload_models()
+    return dict(payload,
+                configured_kinds=configured_kinds,
+                core_ready=sup_config.core_ready(_model_config),
+                persistence=_persistence_info())
 
 
 @app.put("/api/models/config")
@@ -1064,16 +1114,28 @@ def list_shots(project_id: int, episode: int = None):
 
 @app.post("/api/dramas/{project_id}/shots/batch")
 def batch_shots(project_id: int, body: dict):
-    """批量生成所选镜头（Mock：标记已生成）。body: {shot_ids:[...]}"""
+    """批量生成所选镜头关键帧（已配图像模型时调真实供应商，否则走离线 Mock）。"""
+    from film.suppliers import adapter as sup_adapter
     ids = body.get("shot_ids") or []
+    img_cfg = _project_model_config(project_id).get("image", {})
+    img_ad = sup_adapter.make_adapter("image", img_cfg)
+    real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
     with Session() as s:
         rows = s.scalars(select(jobs_db.Shot).where(jobs_db.Shot.id.in_(ids))).all()
         for r in rows:
-            r.status = "已生成"
-            r.image_key = "mock/shot_%d.png" % r.shot_no
+            if real_mode:
+                try:
+                    sub = img_ad.submit({"prompt": r.prompt or ("镜头 %d" % r.shot_no), "n": 1})
+                    url = sub.get("url")
+                    r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
+                    r.status = "已生成"
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(status_code=502, detail="镜头 %d 生图失败：%s" % (r.shot_no, e))
+            else:
+                r.status = "已生成"
+                r.image_key = "mock/shot_%d.png" % r.shot_no
         s.commit()
-    return {"generated": len(rows)}
-
+    return {"generated": len(rows), "real": real_mode}
 
 
 @app.get("/api/shots/{shot_id}/candidates")
@@ -1087,20 +1149,40 @@ def list_candidates(shot_id: int):
 
 @app.post("/api/shots/{shot_id}/candidates")
 def gen_candidates(shot_id: int):
-    """为镜头生成 N=4 个候选（抽卡，Mock）。"""
+    """为镜头生成候选（抽卡）：已配图像模型时调真实生图，否则 Mock 4 候选。"""
     import random
+    from film.suppliers import adapter as sup_adapter
     with Session() as s:
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
+        img_cfg = _project_model_config(sh.project_id).get("image", {})
+        img_ad = sup_adapter.make_adapter("image", img_cfg)
+        real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id == shot_id).delete()
         rnd = random.Random(shot_id)
-        for i in range(1, 5):
-            s.add(jobs_db.Candidate(shot_id=shot_id, idx=i,
-                  image_key="mock/shot%d_cand%d.png" % (sh.shot_no, i),
-                  score=rnd.randint(70, 96), selected=False))
+        urls = []
+        if real_mode:
+            try:
+                sub = img_ad.submit({"prompt": sh.prompt or ("镜头 %d" % sh.shot_no), "n": 2})
+                urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="镜头抽卡生图失败：%s" % e)
+        if urls:
+            for i, u in enumerate(urls, 1):
+                s.add(jobs_db.Candidate(shot_id=shot_id, idx=i, image_key=u,
+                      score=rnd.randint(82, 97), selected=(i == 1)))
+            sh.status = "已生成"
+            sh.image_key = urls[0]
+            cnt = len(urls)
+        else:
+            for i in range(1, 5):
+                s.add(jobs_db.Candidate(shot_id=shot_id, idx=i,
+                      image_key="mock/shot%d_cand%d.png" % (sh.shot_no, i),
+                      score=rnd.randint(70, 96), selected=False))
+            cnt = 4
         s.commit()
-    return {"count": 4}
+    return {"count": cnt, "real": bool(urls)}
 
 
 @app.post("/api/candidates/{cid}/select")
@@ -1164,6 +1246,14 @@ def update_scene(project_id: int, scene_no: int, body: dict, episode: int = None
 
 
 PLAYGROUND_KINDS = ("图像生成", "文生视频", "图生视频", "参考生视频", "配音", "配乐")
+_PG_KIND_MAP = {
+    "图像生成": "image",
+    "文生视频": "video",
+    "图生视频": "video",
+    "参考生视频": "video",
+    "配音": "tts",
+    "配乐": "music",
+}
 
 
 @app.get("/api/playground/kinds")
@@ -1173,21 +1263,78 @@ def playground_kinds():
 
 @app.post("/api/playground/generate")
 def playground_generate(body: dict):
+    from film.suppliers import adapter as sup_adapter
     kind = body.get("kind", "图像生成")
     prompt = (body.get("prompt") or "").strip()
     if kind not in PLAYGROUND_KINDS:
         raise HTTPException(status_code=422, detail="非法生成类型")
     if not prompt:
         raise HTTPException(status_code=422, detail="提示词必填")
+    refs = [str(u).strip() for u in (body.get("reference_images") or []) if str(u).strip()]
+    if body.get("reference_image"):
+        refs.insert(0, str(body["reference_image"]).strip())
+    sup_kind = _PG_KIND_MAP[kind]
+    cfg = _model_config.get(sup_kind, {})
+    ad = sup_adapter.make_adapter(sup_kind, cfg)
+    real_mode = not isinstance(ad, sup_adapter.MockProvider)
     import hashlib
     key = "mock/pg_%s.png" % hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:10]
+    model_used = body.get("model") or (cfg.get("model") if real_mode else "演示数据")
+    status = "已完成"
+    if real_mode:
+        try:
+            payload = {"prompt": prompt, "reference_images": refs}
+            if body.get("voice"):
+                payload["voice"] = body["voice"]
+            sub = ad.submit(payload)
+            if sub.get("status") == "done" and sub.get("url"):
+                key = sub["url"]
+                status = "已完成"
+            elif sub.get("task_id") and sub.get("status") == "submitted":
+                key = "task:%s" % sub["task_id"]
+                status = "生成中"
+            else:
+                key = sub.get("url") or key
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail="调用真实模型失败：%s" % e)
     with Session() as s:
-        t = jobs_db.PlaygroundTask(kind=kind, prompt=prompt,
-                                   model=body.get("model") or "演示数据",
-                                   status="已完成", result_key=key)
+        t = jobs_db.PlaygroundTask(kind=kind, prompt=prompt, model=model_used,
+                                   status=status, result_key=key)
         s.add(t); s.commit()
         tid = t.id
-    return {"id": tid, "status": "已完成"}
+    return {"id": tid, "status": status, "result_key": key, "model": model_used, "real": real_mode}
+
+
+@app.post("/api/playground/tasks/{task_id}/refresh")
+def playground_refresh(task_id: int):
+    """刷新异步视频/音频生成任务状态；完成后回填真实媒体 URL。"""
+    from film.suppliers import adapter as sup_adapter
+    with Session() as s:
+        t = s.get(jobs_db.PlaygroundTask, task_id)
+        if t is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        rk = str(t.result_key or "")
+        if not rk.startswith("task:"):
+            return {"id": t.id, "status": t.status, "result_key": rk}
+        remote_id = rk[5:]
+        sup_kind = _PG_KIND_MAP.get(t.kind, "video")
+        ad = sup_adapter.make_adapter(sup_kind, _model_config.get(sup_kind, {}))
+        if isinstance(ad, sup_adapter.MockProvider):
+            t.status = "已完成"
+            s.commit()
+            return {"id": t.id, "status": t.status, "result_key": rk}
+        try:
+            q = ad.query(remote_id)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail="查询任务状态失败：%s" % e)
+        if q.get("status") == "done":
+            t.status = "已完成"
+            if q.get("url"):
+                t.result_key = q["url"]
+        elif q.get("status") == "failed":
+            t.status = "失败"
+        s.commit()
+        return {"id": t.id, "status": t.status, "result_key": t.result_key}
 
 
 @app.get("/api/playground/tasks")

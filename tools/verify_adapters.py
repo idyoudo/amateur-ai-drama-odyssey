@@ -115,6 +115,37 @@ check("video 分发真实", type(make_adapter("video", cfg)).__name__ == "AsyncV
 check("music 分发真实", type(make_adapter("music", cfg)).__name__ == "AsyncTaskProvider")
 check("未配置回 Mock", type(make_adapter("text", {"model": "", "api_key": ""})).__name__ == "MockProvider")
 
+# 百炼 DashScope 原生适配（图像/视频/语音）
+ds_url = "https://llm-test.cn-beijing.maas.aliyuncs.com/api/v1"
+check("识别百炼原生 URL", adapters.is_dashscope_native_url(ds_url) is True)
+check("兼容模式不误判原生", adapters.is_dashscope_native_url("https://llm-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") is False)
+check("百炼 image 分发 DashScopeImageProvider",
+      type(make_adapter("image", {"model": "wan2.7-image-pro", "api_key": "k", "api_url": ds_url})).__name__ == "DashScopeImageProvider")
+check("百炼 video 分发 DashScopeVideoProvider",
+      type(make_adapter("video", {"model": "wan3.0-video", "api_key": "k", "api_url": ds_url})).__name__ == "DashScopeVideoProvider")
+check("百炼 tts 分发 DashScopeTTSProvider",
+      type(make_adapter("tts", {"model": "qwen-audio-3.0-tts-plus", "api_key": "k", "api_url": ds_url})).__name__ == "DashScopeTTSProvider")
+
+with_httpx(FakeHttpx(post_map={
+    "multimodal-generation/generation": FakeResp(200, {
+        "request_id": "req-img",
+        "output": {"choices": [{"message": {"content": [{"type": "image", "image": "https://oss/img.png"}]}}]},
+    }),
+    "video-generation/video-synthesis": FakeResp(200, {"output": {"task_id": "ds-vid-1", "task_status": "PENDING"}}),
+    "audio/tts/SpeechSynthesizer": FakeResp(200, {"output": {"audio": {"id": "a1", "url": "https://oss/v.mp3"}}}),
+}, get_map={
+    "tasks/ds-vid-1": FakeResp(200, {"output": {"task_id": "ds-vid-1", "task_status": "SUCCEEDED", "video_url": "https://oss/v.mp4"}}),
+}))
+ds_img = adapters.DashScopeImageProvider("k", ds_url, "wan2.7-image-pro").submit({"prompt": "定妆照"})
+check("百炼生图提取 image url", ds_img["url"] == "https://oss/img.png")
+ds_vp = adapters.DashScopeVideoProvider("k", ds_url, "wan3.0-video")
+ds_vs = ds_vp.submit({"prompt": "雨夜镜头", "reference_images": ["https://oss/img.png"]})
+check("百炼视频异步提交 task_id", ds_vs["task_id"] == "ds-vid-1")
+ds_vq = ds_vp.query("ds-vid-1")
+check("百炼视频轮询提取 video_url", ds_vq["status"] == "done" and ds_vq["url"] == "https://oss/v.mp4")
+ds_tts = adapters.DashScopeTTSProvider("k", ds_url, "qwen-audio-3.0-tts-plus").submit({"prompt": "你好"})
+check("百炼语音提取 audio url", ds_tts["url"] == "https://oss/v.mp3")
+
 total = _t[0]; passed = total - len(_f)
 print(json.dumps({"module": "M17-real-adapters", "total": total, "pass": passed, "fail": len(_f)}, ensure_ascii=False))
 sys.exit(1 if _f else 0)

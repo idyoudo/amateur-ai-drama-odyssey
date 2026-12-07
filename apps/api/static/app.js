@@ -1266,8 +1266,12 @@ async function sbOpen(shotId, shotNo) {
         <b style="font-size:var(--fs-table)">候选（抽卡）</b>
         <button class="btn sm" onclick="genCands('${shotId}')">${ico("sparkle")} 生成 4 个候选</button></div>
       <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">
-        ${cands.length ? cands.map(c => `<div class="cand ${c.selected ? "on" : ""}" onclick="pickCand('${c.id}','${shotId}')">
-          <div class="thumb">${ico("frame")}${c.selected ? '<span class="pick">已选</span>' : ""}<span class="score">${c.score}</span></div></div>`).join("")
+        ${cands.length ? cands.map(c => {
+          const isUrl = /^https?:\/\//i.test(c.image_key || "");
+          return `<div class="cand ${c.selected ? "on" : ""}" onclick="pickCand('${c.id}','${shotId}')">
+          <div class="thumb">${isUrl ? `<img src="${esc(c.image_key)}" alt="候选 ${c.idx}" style="width:100%;height:100%;object-fit:cover">` : ico("frame")}${c.selected ? '<span class="pick">已选</span>' : ""}<span class="score">${c.score}</span></div>
+          ${isUrl ? `<div style="padding:4px 6px;font-size:11px"><a href="${esc(c.image_key)}" target="_blank" onclick="event.stopPropagation()">查看原图</a></div>` : ""}</div>`;
+        }).join("")
           : `<div class="muted" style="padding:20px">尚无候选，点击「生成 4 个候选」抽卡。</div>`}
       </div>
     </div></div>`;
@@ -3584,11 +3588,28 @@ async function downloadSheet() {
   } catch (e) { toast("" + e.message); }
 }
 
-/* ---------- 生成台 Playground（参考 LumenX Playground） ---------- */
+/* ---------- 生成台 Playground（参考 LumenX Playground，已接百炼等真实模型） ---------- */
 let PG_KIND = "图像生成";
+function pgRenderMedia(t) {
+  const rk = String(t.result_key || "");
+  const isUrl = /^https?:\/\//i.test(rk);
+  const icon = ico({ "图像生成":"frame","文生视频":"film","图生视频":"film","参考生视频":"film","配音":"wave","配乐":"music" }[t.kind] || "lab");
+  if (!isUrl) return icon;
+  if (t.kind === "图像生成") {
+    return `<img src="${esc(rk)}" alt="生成结果" style="width:100%;height:100%;object-fit:cover">`;
+  }
+  if (t.kind === "文生视频" || t.kind === "图生视频" || t.kind === "参考生视频") {
+    return `<video src="${esc(rk)}" controls playsinline style="width:100%;height:100%;object-fit:cover"></video>`;
+  }
+  if (t.kind === "配音" || t.kind === "配乐") {
+    return `<audio src="${esc(rk)}" controls style="width:92%"></audio>`;
+  }
+  return icon;
+}
 async function viewPlayground() {
   const d = await api("/api/playground/kinds");
   const tasks = await api("/api/playground/tasks");
+  const needRef = (PG_KIND === "图生视频" || PG_KIND === "参考生视频");
   setMain({
     title: "生成台",
     top: `<div class="right"><span class="pill">${tasks.length} 次生成</span></div>`,
@@ -3597,26 +3618,54 @@ async function viewPlayground() {
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">
         ${d.kinds.map(k => `<span class="pill ${k === PG_KIND ? "gold" : ""}" style="cursor:pointer" onclick="PG_KIND='${k}';viewPlayground()">${k}</span>`).join("")}</div>
       <div class="stack">
-        <textarea id="pg_prompt" rows="3" placeholder="输入提示词（无凭据时使用演示数据，仍会记录任务）"></textarea>
-        <div><button class="btn" onclick="pgGenerate()">生成「${PG_KIND}」</button></div>
+        <textarea id="pg_prompt" rows="3" placeholder="输入提示词（已配置真实模型时直接出真图/真视频/真配音；未配置时走演示数据）"></textarea>
+        ${needRef ? `<input id="pg_ref" placeholder="参考图 URL（可选：粘贴上方生成的图片链接，用于图生视频/参考生视频）">` : ""}
+        <div><button class="btn" id="pg_btn" onclick="pgGenerate()">生成「${PG_KIND}」</button></div>
       </div>
     </div>
     <h2>生成历史 <span class="hint">最近 50 次</span></h2>
-    ${tasks.length ? `<div class="cards">${tasks.map(t => `
-      <div class="asset"><div class="thumb">${ico({ "图像生成":"frame","文生视频":"film","图生视频":"film","参考生视频":"film","配音":"wave","配乐":"music" }[t.kind] || "lab")}
+    ${tasks.length ? `<div class="cards">${tasks.map(t => {
+      const rk = String(t.result_key || "");
+      const isUrl = /^https?:\/\//i.test(rk);
+      const isRunning = t.status === "生成中";
+      const badgeCls = t.status === "已完成" ? "ok" : (t.status === "失败" ? "bad" : "gold");
+      return `<div class="asset"><div class="thumb">${pgRenderMedia(t)}
         <span class="tag">${esc(t.kind)}</span></div>
         <div class="body"><div class="desc">${esc(t.prompt)}</div>
-          <div class="meta"><span>${esc(t.model)}</span><span class="pill ok" style="font-size:var(--fs-micro)">${esc(t.status)}</span></div></div></div>`).join("")}</div>`
+          <div class="meta"><span>${esc(t.model)}</span><span class="pill ${badgeCls}" style="font-size:var(--fs-micro)">${esc(t.status)}</span></div>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;font-size:var(--fs-micro)">
+            ${isRunning ? `<button class="btn ghost sm" onclick="pgRefresh(${t.id})">刷新状态</button>` : ""}
+            ${isUrl ? `<a class="btn ghost sm" href="${esc(rk)}" target="_blank">打开/下载</a>` : ""}
+          </div></div></div>`;
+    }).join("")}</div>`
       : `<div class="card empty">${ico("lab")}<div>还没有生成记录</div><div class="muted" style="font-size:var(--fs-sm);margin-top:4px">选一个模式，输入提示词即可生成</div></div>`}`,
   }, true);
 }
 async function pgGenerate() {
   const prompt = ($("#pg_prompt") || {}).value || "";
+  const ref = (($("#pg_ref") || {}).value || "").trim();
   if (!prompt.trim()) return toast("请输入提示词");
-  try { await api("/api/playground/generate", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: PG_KIND, prompt }) });
-    toast("已生成"); viewPlayground();
-  } catch (e) { toast("" + e.message); }
+  const btn = $("#pg_btn");
+  if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
+  try {
+    const r = await api("/api/playground/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: PG_KIND, prompt, reference_image: ref }),
+    });
+    toast(r.status === "生成中" ? "已提交异步生成任务，稍后点「刷新状态」获取成品" : "已生成");
+    viewPlayground();
+  } catch (e) {
+    toast("" + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "生成「" + PG_KIND + "」"; }
+  }
+}
+async function pgRefresh(id) {
+  try {
+    const r = await api("/api/playground/tasks/" + id + "/refresh", { method: "POST" });
+    toast("当前状态：" + r.status);
+    viewPlayground();
+  } catch (e) { toast("刷新失败：" + e.message); }
 }
 
 /* ---------- 模型 ---------- */
@@ -4120,22 +4169,58 @@ function modelProviderRow(p, canEdit) {
       <button class="btn ghost sm" onclick="modelDelete(${p.id})">删除</button></div>` : ""}
   </div>`;
 }
+async function modelQuickSetup() {
+  const bid = ($("#qs_bundle") || {}).value || "";
+  const key = (($("#qs_key") || {}).value || "").trim();
+  const url = (($("#qs_url") || {}).value || "").trim();
+  const incTts = !!(($("#qs_tts") || {}).checked);
+  if (!bid) return toast("先选择一个主流套餐");
+  if (!key) return toast("先填入 1 个 API Key");
+  try {
+    const r = await api("/api/models/quick-setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle_id: bid, api_key: key, api_url: url, include_tts: incTts }),
+    });
+    toast(`已一键配置 ${(r.configured_kinds || []).length} 类核心模型并生效`);
+    await reloadModels();
+  } catch (e) { toast("一键配置失败：" + e.message); }
+}
+function modelQuickBundleChange() {
+  const bundles = (MODELS.data || {}).starter_bundles || [];
+  const bid = ($("#qs_bundle") || {}).value || "";
+  const b = bundles.find(x => x.id === bid);
+  const desc = $("#qs_desc");
+  const urlEl = $("#qs_url");
+  const ttsWrap = $("#qs_tts_wrap");
+  if (desc) desc.innerHTML = b ? `<b>${esc(b.summary)}</b><br>推荐理由：${esc(b.why)}` : "";
+  if (urlEl && b) urlEl.placeholder = b.api_url || "留空使用官方默认地址";
+  if (ttsWrap) ttsWrap.style.display = (b && b.models && b.models.tts) ? "" : "none";
+}
 function renderModels() {
   const d = MODELS.data || {};
   const config = d.config || {}, providers = d.providers || {};
   const canEdit = MODELS.me.role === "admin";
   const available = d.available || [];
-  const kindCards = Object.keys(MODEL_KIND_META).map(kind => {
+  const coreKinds = d.core_kinds || ["text", "image", "video"];
+  const optKinds = d.optional_kinds || ["tts", "music", "lipsync"];
+  const skipReasons = d.optional_skip_reasons || {};
+  const bundles = d.starter_bundles || [];
+  const coreCount = coreKinds.filter(k => available.includes(k)).length;
+  const optCount = optKinds.filter(k => available.includes(k)).length;
+  const makeKindCard = kind => {
     const meta = MODEL_KIND_META[kind];
+    if (!meta) return "";
     const c = config[kind] || {};
     const list = providers[kind] || [];
     const active = list.find(p => p.active);
+    const isOpt = optKinds.includes(kind);
     const status = active
       ? (active.api_key_set ? "生效中" : "生效中 · 缺 Key")
-      : (c.source === "env" ? "环境变量默认" : "未配置");
+      : (c.source === "env" ? "环境变量默认" : (isOpt ? "可跳过" : "待配置"));
     const pillClass = active && active.api_key_set ? "ok" : active ? "gold" : "";
     const rows = list.map(p => modelProviderRow(p, canEdit)).join("")
-      || `<div class="model-prov-empty">还没有提供商；添加后同类只能有一个生效。</div>`;
+      || `<div class="model-prov-empty">${isOpt ? esc(skipReasons[kind] || "进阶可选，默认可跳过。") : "还没有提供商；添加后同类只能有一个生效。"}</div>`;
     const add = canEdit ? `<button class="btn ghost model-add-btn" onclick="go('model-add:${kind}')">
       ${ico("plus")} 添加提供商</button>` : "";
     return `<div class="card model-kind" id="mk-${kind}">
@@ -4146,16 +4231,55 @@ function renderModels() {
       <div class="model-providers">${rows}</div>
       ${add}
     </div>`;
-  }).join("");
+  };
+  const coreCards = coreKinds.map(makeKindCard).join("");
+  const optCards = optKinds.map(makeKindCard).join("");
+  const firstB = bundles[0] || null;
+  const quickCard = (canEdit && bundles.length) ? `<div class="card" style="margin-bottom:16px">
+    <div class="model-kind-head">
+      <div class="mk-title">${ico("sparkles")}<div><b>新手极简起步：1 个 Key 配齐核心 3 模型</b>
+        <span>现代主流视频模型已自带原生音频与口型，不需要折腾 6 类模型；先用 1 家平台跑通第 1 集</span></div></div>
+      <span class="pill ${coreCount === coreKinds.length ? "ok" : "gold"}">核心 ${coreCount}/${coreKinds.length}</span>
+    </div>
+    <div class="prov-form-grid" style="margin-top:12px">
+      <label class="fld"><small>选择主流一键套餐</small>
+        <select id="qs_bundle" onchange="modelQuickBundleChange()">
+          ${bundles.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("")}
+        </select></label>
+      <label class="fld"><small>填入 1 个 API Key（同时用于文本 / 图像 / 视频）</small>
+        <input id="qs_key" type="password" autocomplete="new-password" placeholder="粘贴该平台的 API Key"></label>
+      <label class="fld"><small>自定义网关地址（可选，留空用官方默认）</small>
+        <input id="qs_url" placeholder="${esc((firstB && firstB.api_url) || "留空使用官方默认地址")}"></label>
+      <label class="fld" id="qs_tts_wrap" style="justify-content:flex-end;${(firstB && firstB.models && firstB.models.tts) ? "" : "display:none"}">
+        <small>漫剧/旁白增强</small>
+        <span style="display:flex;align-items:center;gap:8px;padding:8px 0;font-size:var(--fs-sm)">
+          <input id="qs_tts" type="checkbox" style="width:auto"> 同步配置同平台语音（TTS）
+        </span></label>
+    </div>
+    <div id="qs_desc" class="muted" style="font-size:var(--fs-sm);line-height:1.7;margin:10px 0 12px">
+      ${firstB ? `<b>${esc(firstB.summary)}</b><br>推荐理由：${esc(firstB.why)}` : ""}</div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="btn" onclick="modelQuickSetup()">一键配置并生效</button>
+      <span class="muted" style="font-size:var(--fs-sm)">只配文本 + 图像 + 视频即可开工；口型与配乐默认跳过。</span>
+    </div>
+  </div>` : "";
   setMain({
     title: "模型配置",
     left: "<button class=\"btn ghost sm\" onclick=\"go('model-guide')\">设置指南</button>",
-    top: `<div class="right"><span class="pill ${available.length ? "ok" : ""}">已生效 ${available.length}/6 类</span></div>`,
-    body: `<div class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin-bottom:14px">
-      每类模型可配置多个提供商，<b style="color:var(--ink-2)">同一时间只有一个生效</b>；切换后新任务使用新提供商。
+    top: `<div class="right"><span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
+      <span class="pill">总计 ${available.length}/6 类</span></div>`,
+    body: `${quickCard}
+    <div class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin-bottom:14px">
+      <b style="color:var(--ink-2)">核心 3 类（必配）</b>负责剧本、定妆关键帧与带原生音频的视频；每类可配置多个提供商，同一时间只有一个生效。
       Key 只显示末四位、永不回传明文；${esc((d.persistence || {}).note || "配置写入数据库")}。
       ${canEdit ? "" : "当前角色只读，只有管理员可以修改。"}</div>
-    <div class="model-kind-grid">${kindCards}</div>
+    <div class="model-kind-grid">${coreCards}</div>
+    <details style="margin:18px 0" ${optCount > 0 ? "open" : ""}>
+      <summary style="cursor:pointer;font-weight:600;padding:8px 0">进阶可选模型（语音 / 配乐 / 口型 · 当前已配 ${optCount}/3，新手可全部跳过）</summary>
+      <p class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin:6px 0 12px">
+        Wan 3.0 / Seedance 2.5 / Veo 3.1 已具备原生音频与开口同步，音乐建议用剪映/平台商用免版权曲库；只有在做长旁白漫剧或极端特写精修时，才需要展开这里按需配置。</p>
+      <div class="model-kind-grid">${optCards}</div>
+    </details>
     <h2>电影参数能力矩阵 <span class="hint">M17.1-F04：参数缺失不得默认「支持」</span></h2>
     <div class="card" style="padding:0"><table>
       <thead><tr><th>能力维度</th><th>说明</th></tr></thead><tbody>

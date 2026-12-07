@@ -58,6 +58,11 @@ ad = sup_adapter.make_adapter("image", {"model": "", "api_key": ""})
 ch, cp = casting_gen.generate_casting("主角", ad)
 check("生成角色卡合规", character.validate_character(ch) == [])
 check("生成 checkpoint 有产出", len(cp["produced_keys"]) == 1)
+bib = character.build_character_bible("林渊", archetype="隐忍复仇少年", signature_prop="裂纹玉佩")
+ap = character.compile_anchor_prompt(bib, view="sheet")
+check("角色圣经含戏剧层与视觉层", "persona" in bib and "visual" in bib and len(bib["expressions"]) >= 6)
+check("定妆提示词将角色身份锁定置顶", ap.startswith("[角色身份锁定：林渊]") and "裂纹玉佩" in ap)
+check("生成角色卡自动附带角色圣经", "bible" in ch and "anchor_prompt" in cp)
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)
