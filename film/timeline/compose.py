@@ -90,7 +90,7 @@ def _write_clip_ass(ass_path, dialogue, duration, width, height):
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,Noto Sans CJK SC,%d,&H00FFFFFF,&H000000FF,&H00101010,&H88000000,"
+        "Style: Default,WenQuanYi Zen Hei,%d,&H00FFFFFF,&H000000FF,&H00101010,&H88000000,"
         "-1,0,0,0,100,100,1,0,3,8,0,2,%d,%d,%d,1\n"
         "\n"
         "[Events]\n"

@@ -3,8 +3,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# 媒体工具链：ffmpeg/ffprobe（单集成片 MP4 合成）+ 中文字体（烧录字幕）
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk \
+# 媒体工具链：ffmpeg/ffprobe（单集成片 MP4 合成）+ 中文字体（文泉驿正黑，体积小、烧录字幕清晰）
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
 
 # 依赖：后端（SQLAlchemy/FastAPI/uvicorn）+ 媒体核心（numpy/Pillow）
