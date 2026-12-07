@@ -18,6 +18,16 @@ import wave
 
 import numpy as np
 
+# 电影感轻量调色预设（仅用 ffmpeg 原生 eq + colorbalance，放在字幕与转场淡入淡出之前）
+COLOR_GRADE_PRESETS = {
+    "mystery_teal": "eq=contrast=1.06:saturation=0.92:brightness=-0.02,colorbalance=bs=0.05:bm=0.03:rs=-0.03",
+    "confrontation_crush": "eq=contrast=1.12:saturation=1.06:brightness=-0.01,colorbalance=rs=0.04:rh=0.03:bs=-0.03",
+    "humiliation_bleach": "eq=contrast=1.08:saturation=0.78:brightness=-0.03,colorbalance=bs=0.04:gs=0.02:rs=-0.02",
+    "payoff_gold": "eq=contrast=1.07:saturation=1.10:brightness=0.01,colorbalance=rh=0.05:gh=0.02:bs=-0.02",
+    "warm_amber": "eq=contrast=1.02:saturation=0.96:brightness=0.02,colorbalance=rs=0.04:gs=0.02:bs=-0.05",
+    "flashback_desat": "eq=contrast=0.96:saturation=0.58:brightness=0.03,colorbalance=rs=0.05:gs=0.03:bs=-0.06",
+}
+
 
 def ffmpeg_available():
     return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -192,6 +202,13 @@ def _synthesize_ambient_track(segments_meta, out_wav, sr=48000):
             mod = 0.6 + 0.4 * np.sin(2.0 * math.pi * 0.22 * t)
             sig = 0.032 * wind * mod
             sig_r = np.roll(sig, 240)
+        elif amb == "city_street":
+            # 城市街道远景车流低频 + 空气底噪
+            traffic = np.convolve(white, np.ones(20, dtype=np.float32) / 20.0, mode="same")
+            rumble = 0.016 * np.sin(2.0 * math.pi * 68.0 * t + 0.5 * np.sin(0.35 * t))
+            swell = 0.72 + 0.28 * np.sin(2.0 * math.pi * 0.18 * t)
+            sig = (0.024 * traffic + rumble) * swell
+            sig_r = np.roll(sig, 144)
         else:
             # indoor_hum: 极柔和电影室内 Room Tone（防止剪辑切点死寂）
             soft = np.convolve(white, np.ones(36, dtype=np.float32) / 36.0, mode="same")
@@ -211,62 +228,246 @@ def _synthesize_ambient_track(segments_meta, out_wav, sr=48000):
     _write_wav_stereo(out_wav, out_l, out_r, sr=sr)
 
 
-def _synthesize_cinematic_bgm(total_sec, out_wav, sr=48000):
-    """生成全集连续不断层的电影感悬疑/奇幻底乐（D 小调低音弦乐铺底 + 柔和脉冲 + 结尾收束）。"""
-    n = max(1, int(round(float(total_sec) * sr)))
-    t = np.linspace(0.0, float(total_sec), n, endpoint=False, dtype=np.float32)
+_MOOD_CHORD_BANKS = {
+    "mystery_tension": {
+        "chords": [
+            (73.42, 146.83, 220.00, 261.63),   # Dm7
+            (58.27, 116.54, 174.61, 220.00),   # Bbmaj7
+            (98.00, 146.83, 196.00, 233.08),   # Gm
+            (55.00, 110.00, 164.81, 220.00),   # A5
+        ],
+        "pulse_hz": 1.25,
+        "pulse_depth": 0.22,
+        "bar_sec": 6.0,
+        "gain": 0.095,
+    },
+    "confrontation_high": {
+        "chords": [
+            (82.41, 164.81, 246.94, 293.66),   # Em7
+            (87.31, 174.61, 261.63, 329.63),   # Fmaj7
+            (73.42, 146.83, 220.00, 261.63),   # Dm7
+            (61.74, 123.47, 185.00, 246.94),   # B5
+        ],
+        "pulse_hz": 2.60,
+        "pulse_depth": 0.34,
+        "bar_sec": 4.0,
+        "gain": 0.115,
+    },
+    "humiliation_cold": {
+        "chords": [
+            (65.41, 130.81, 196.00, 233.08),   # Cm7
+            (51.91, 103.83, 155.56, 196.00),   # Abmaj7
+            (58.27, 116.54, 174.61, 207.65),   # Bb
+            (49.00, 98.00, 146.83, 196.00),    # G5
+        ],
+        "pulse_hz": 0.45,
+        "pulse_depth": 0.16,
+        "bar_sec": 8.0,
+        "gain": 0.078,
+    },
+    "payoff_rise": {
+        "chords": [
+            (65.41, 130.81, 196.00, 261.63),   # C
+            (98.00, 146.83, 196.00, 246.94),   # G
+            (55.00, 110.00, 164.81, 220.00),   # Am
+            (87.31, 130.81, 174.61, 220.00),   # F
+        ],
+        "pulse_hz": 2.00,
+        "pulse_depth": 0.28,
+        "bar_sec": 4.0,
+        "gain": 0.110,
+    },
+    "warm_memory": {
+        "chords": [
+            (87.31, 174.61, 220.00, 261.63),   # Fmaj7
+            (73.42, 146.83, 220.00, 261.63),   # Dm7
+            (58.27, 116.54, 174.61, 220.00),   # Bbmaj7
+            (65.41, 130.81, 196.00, 233.08),   # C7
+        ],
+        "pulse_hz": 0.60,
+        "pulse_depth": 0.12,
+        "bar_sec": 8.0,
+        "gain": 0.082,
+    },
+}
 
-    # 4 和弦循环（每 8 秒换和弦）：Dm -> Bb -> Gm -> A7sus4（经典悬疑/奇幻影视张力进行）
-    chord_freqs = [
-        (73.42, 146.83, 220.00, 261.63),   # Dm7 (D2, D3, A3, C4)
-        (58.27, 116.54, 174.61, 220.00),   # Bbmaj7
-        (98.00, 146.83, 196.00, 233.08),   # Gm
-        (55.00, 110.00, 164.81, 220.00),   # A5
-    ]
-    bar_sec = 8.0
-    pad_l = np.zeros(n, dtype=np.float32)
-    pad_r = np.zeros(n, dtype=np.float32)
 
-    idx = 0
-    bar_i = 0
-    while idx < n:
-        end_i = min(n, int(round((bar_i + 1) * bar_sec * sr)))
-        blen = end_i - idx
+def _synthesize_mood_bgm(segments_meta, out_wav, sr=48000):
+    """按全集每场 bgm_mood 生成 5 情绪动态配乐轨（相邻同情绪自动合并，切换 0.8s 平滑交叉淡化，riser_drop 前自动制造 0.18s 静音跌落）。"""
+    total_sec = sum(float(m["out_dur"]) for m in segments_meta)
+    n = max(1, int(round(total_sec * sr)))
+    out_l = np.zeros(n, dtype=np.float32)
+    out_r = np.zeros(n, dtype=np.float32)
+
+    blocks = []
+    cur_t = 0.0
+    for m in segments_meta:
+        mood = str(m.get("bgm_mood") or "mystery_tension").strip()
+        if mood not in _MOOD_CHORD_BANKS:
+            mood = "mystery_tension"
+        d = float(m["out_dur"])
+        if blocks and blocks[-1]["mood"] == mood:
+            blocks[-1]["end"] += d
+        else:
+            blocks.append({"mood": mood, "start": cur_t, "end": cur_t + d})
+        cur_t += d
+
+    xfade_n = int(0.8 * sr)
+    for b in blocks:
+        s0 = max(0, int(round(b["start"] * sr)))
+        s1 = min(n, int(round(b["end"] * sr)))
+        blen = s1 - s0
         if blen <= 0:
-            break
-        tb = t[idx:end_i] - (bar_i * bar_sec)
-        freqs = chord_freqs[bar_i % len(chord_freqs)]
-        chord_l = np.zeros(blen, dtype=np.float32)
-        chord_r = np.zeros(blen, dtype=np.float32)
-        for fi, f in enumerate(freqs):
-            w = 0.34 if fi == 0 else (0.24 if fi == 1 else 0.16)
-            # 轻微失谐制造交响弦乐宽广感
-            chord_l += w * np.sin(2.0 * math.pi * f * tb)
-            chord_r += w * np.sin(2.0 * math.pi * (f * 1.003) * tb + 0.4 * fi)
-        # 柔和低频脉冲（1.25 Hz 悬疑心跳律动）
-        pulse = 0.80 + 0.20 * np.sin(2.0 * math.pi * 1.25 * tb)
-        # 和弦换拍平滑窗（1.2s 柔和淡入淡出防切换生硬）
-        env = np.ones(blen, dtype=np.float32)
-        fn = min(int(1.2 * sr), blen // 3)
-        if fn > 1:
-            r = np.linspace(0.0, 1.0, fn, dtype=np.float32)
-            env[:fn] *= r
-            env[-fn:] *= r[::-1]
-        pad_l[idx:end_i] = chord_l * pulse * env
-        pad_r[idx:end_i] = chord_r * pulse * env
-        idx = end_i
-        bar_i += 1
+            continue
+        spec = _MOOD_CHORD_BANKS[b["mood"]]
+        bar_sec = spec["bar_sec"]
+        chords = spec["chords"]
+        t = np.linspace(0.0, blen / float(sr), blen, endpoint=False, dtype=np.float32)
+        pad_l = np.zeros(blen, dtype=np.float32)
+        pad_r = np.zeros(blen, dtype=np.float32)
 
-    # 全片能量曲线：开场 1.5s 渐入，后半段情绪渐强，最后 2.5s 悬念收尾淡出
-    master_env = 0.085 + 0.035 * np.clip(t / max(1.0, float(total_sec)), 0.0, 1.0)
-    in_n = min(int(1.5 * sr), n // 4)
-    out_n = min(int(2.2 * sr), n // 4)
+        idx = 0
+        bar_i = 0
+        while idx < blen:
+            end_i = min(blen, int(round((bar_i + 1) * bar_sec * sr)))
+            clen = end_i - idx
+            if clen <= 0:
+                break
+            tb = t[idx:end_i] - (bar_i * bar_sec)
+            freqs = chords[bar_i % len(chords)]
+            cl = np.zeros(clen, dtype=np.float32)
+            cr = np.zeros(clen, dtype=np.float32)
+            for fi, f in enumerate(freqs):
+                w = 0.34 if fi == 0 else (0.24 if fi == 1 else 0.16)
+                cl += w * np.sin(2.0 * math.pi * f * tb)
+                cr += w * np.sin(2.0 * math.pi * (f * 1.003) * tb + 0.4 * fi)
+            pulse = (1.0 - spec["pulse_depth"]) + spec["pulse_depth"] * np.sin(2.0 * math.pi * spec["pulse_hz"] * tb)
+            cenv = np.ones(clen, dtype=np.float32)
+            fn = min(int(0.8 * sr), clen // 3)
+            if fn > 1:
+                r = np.linspace(0.0, 1.0, fn, dtype=np.float32)
+                cenv[:fn] *= r
+                cenv[-fn:] *= r[::-1]
+            pad_l[idx:end_i] = cl * pulse * cenv
+            pad_r[idx:end_i] = cr * pulse * cenv
+            idx = end_i
+            bar_i += 1
+
+        benv = np.full(blen, spec["gain"], dtype=np.float32)
+        fn_b = min(xfade_n, blen // 3)
+        if fn_b > 1:
+            rb = np.linspace(0.0, 1.0, fn_b, dtype=np.float32)
+            benv[:fn_b] *= rb
+            benv[-fn_b:] *= rb[::-1]
+        out_l[s0:s1] += pad_l * benv
+        out_r[s0:s1] += pad_r * benv
+
+    # 在 riser_drop 反转点前制造 0.18s 戏剧静音跌落，增强悬疑/反转冲击力
+    cur_t = 0.0
+    for m in segments_meta:
+        d = float(m["out_dur"])
+        if str(m.get("sfx_cue") or "") == "riser_drop":
+            drop_end = min(n, int(round((cur_t + max(0.3, d - 0.12)) * sr)))
+            drop_start = max(0, drop_end - int(0.18 * sr))
+            if drop_end > drop_start:
+                out_l[drop_start:drop_end] *= 0.08
+                out_r[drop_start:drop_end] *= 0.08
+        cur_t += d
+
+    # 集首快起（0.25s 适配黄金3秒）+ 集尾干净收尾
+    in_n = min(int(0.25 * sr), n // 6)
+    out_n = min(int(0.65 * sr), n // 6)
     if in_n > 1:
-        master_env[:in_n] *= np.linspace(0.0, 1.0, in_n, dtype=np.float32)
+        r_in = np.linspace(0.0, 1.0, in_n, dtype=np.float32)
+        out_l[:in_n] *= r_in
+        out_r[:in_n] *= r_in
     if out_n > 1:
-        master_env[-out_n:] *= np.linspace(1.0, 0.0, out_n, dtype=np.float32)
+        r_out = np.linspace(1.0, 0.0, out_n, dtype=np.float32)
+        out_l[-out_n:] *= r_out
+        out_r[-out_n:] *= r_out
 
-    _write_wav_stereo(out_wav, pad_l * master_env, pad_r * master_env, sr=sr)
+    _write_wav_stereo(out_wav, out_l, out_r, sr=sr)
+
+
+def _synthesize_sfx_track(segments_meta, out_wav, sr=48000):
+    """Track 4 商业短剧戏剧音效轨（impact_boom / riser_drop / cliff_sting / slap_hit，纯 NumPy 确定性合成）。"""
+    total_sec = sum(float(m["out_dur"]) for m in segments_meta)
+    n = max(1, int(round(total_sec * sr)))
+    rng = np.random.default_rng(108)
+    out_l = np.zeros(n, dtype=np.float32)
+    out_r = np.zeros(n, dtype=np.float32)
+
+    cur_t = 0.0
+    sfx_count = 0
+    for m in segments_meta:
+        d = float(m["out_dur"])
+        cue = str(m.get("sfx_cue") or "none").strip()
+        if cue == "impact_boom":
+            # 黄金3秒/强冲突低频重击（95Hz→34Hz pitch drop + 瞬态冲击）
+            dur = min(0.85, d)
+            s0 = int(round(cur_t * sr))
+            k = min(n - s0, int(round(dur * sr)))
+            if k > 16:
+                tt = np.linspace(0.0, k / float(sr), k, endpoint=False, dtype=np.float32)
+                phase = 2.0 * math.pi * (34.0 * tt + (61.0 / 4.5) * (1.0 - np.exp(-4.5 * tt)))
+                sub = np.sin(phase) * np.exp(-3.4 * tt)
+                hit = rng.normal(0.0, 1.0, k).astype(np.float32) * np.exp(-26.0 * tt)
+                sig = 0.42 * sub + 0.16 * hit
+                out_l[s0:s0 + k] += sig
+                out_r[s0:s0 + k] += sig * 0.96
+                sfx_count += 1
+        elif cue == "riser_drop":
+            # 反转前 1.0s 紧张音高拉升 + 骤停
+            dur = min(1.0, max(0.35, d - 0.25))
+            s0 = int(round((cur_t + max(0.0, d - dur - 0.22)) * sr))
+            k = min(n - s0, int(round(dur * sr)))
+            if k > 16 and s0 >= 0:
+                tt = np.linspace(0.0, k / float(sr), k, endpoint=False, dtype=np.float32)
+                prog = tt / max(0.1, dur)
+                freq = 160.0 + 480.0 * (prog ** 2)
+                sweep = np.sin(2.0 * math.pi * np.cumsum(freq) / float(sr))
+                noise = np.convolve(rng.normal(0.0, 1.0, k).astype(np.float32), np.ones(8, dtype=np.float32) / 8.0, mode="same")
+                env = (prog ** 1.6) * 0.22
+                sig = (0.65 * sweep + 0.35 * noise) * env
+                out_l[s0:s0 + k] += sig
+                out_r[s0:s0 + k] += np.roll(sig, 18)
+                sfx_count += 1
+        elif cue == "cliff_sting":
+            # 集尾断章重低音铜管/金属震颤卡点
+            dur = min(0.95, d)
+            s0 = max(0, int(round((cur_t + max(0.0, d - dur)) * sr)))
+            k = min(n - s0, int(round(dur * sr)))
+            if k > 16:
+                tt = np.linspace(0.0, k / float(sr), k, endpoint=False, dtype=np.float32)
+                low = np.sin(2.0 * math.pi * 55.0 * tt) + 0.6 * np.sin(2.0 * math.pi * 110.0 * tt)
+                ring = np.sin(2.0 * math.pi * 659.25 * tt) * np.exp(-3.2 * tt)
+                env = np.exp(-2.6 * tt)
+                sig = (0.28 * low + 0.12 * ring) * env
+                out_l[s0:s0 + k] += sig
+                out_r[s0:s0 + k] += (0.28 * low + 0.12 * np.sin(2.0 * math.pi * 663.0 * tt) * np.exp(-3.2 * tt)) * env
+                sfx_count += 1
+        elif cue == "slap_hit":
+            # 打脸/动作瞬态爆发
+            dur = min(0.24, d)
+            s0 = int(round((cur_t + min(0.25, d * 0.25)) * sr))
+            k = min(n - s0, int(round(dur * sr)))
+            if k > 16 and s0 >= 0:
+                tt = np.linspace(0.0, k / float(sr), k, endpoint=False, dtype=np.float32)
+                crack = rng.normal(0.0, 1.0, k).astype(np.float32) * np.exp(-38.0 * tt)
+                thud = np.sin(2.0 * math.pi * 68.0 * tt) * np.exp(-16.0 * tt)
+                sig = 0.34 * crack + 0.28 * thud
+                out_l[s0:s0 + k] += sig
+                out_r[s0:s0 + k] += sig
+                sfx_count += 1
+        cur_t += d
+
+    _write_wav_stereo(out_wav, out_l, out_r, sr=sr)
+    return sfx_count
+
+
+def _synthesize_cinematic_bgm(total_sec, out_wav, sr=48000):
+    """兼容旧接口的单情绪连续电影感 BGM 合成器。"""
+    _synthesize_mood_bgm([{"out_dur": float(total_sec), "bgm_mood": "mystery_tension", "sfx_cue": "none"}], out_wav, sr=sr)
 
 
 def compose_episode_mp4(
@@ -276,6 +477,8 @@ def compose_episode_mp4(
     mix_voice=True,
     enable_bgm=True,
     enable_ambience=True,
+    enable_sfx=True,
+    enable_color_grade=True,
     keep_raw_audio=False,
     fps=24,
 ):
@@ -345,31 +548,44 @@ def compose_episode_mp4(
             else:
                 target_sec = 3.2 if dialogue else 2.6
 
-            voice_offset = 0.12
+            voice_offset = 0.06
             if apath and voice_dur > 0:
-                # 绝不腰斩人声：净时长至少容纳完整配音 + 气口
-                needed = voice_offset + voice_dur + 0.28
+                # 紧致短剧节奏（60ms 入点 + 120ms 尾气口），绝不腰斩人声也无拖沓冷场
+                needed = voice_offset + voice_dur + 0.12
                 out_dur = min(avail_dur, max(target_sec, needed))
                 if needed > avail_dur and raw_dur >= needed:
                     # 放松头尾裁切以保全完整台词
-                    trim_head = max(0.0, min(0.10, raw_dur - needed))
+                    trim_head = max(0.0, min(0.08, raw_dur - needed))
                     out_dur = min(raw_dur - trim_head, needed)
             else:
                 out_dur = min(avail_dur, target_sec)
             out_dur = max(1.4, round(out_dur, 3))
 
-            # 满屏裁切（零黑边）+ 统一帧率 + 语义转场淡入淡出 + 精准对齐安全区字幕
+            # 满屏裁切（零黑边）→ 统一帧率 → 轻量电影调色 → yuv420p → 精准安全区字幕 → 语义转场淡入淡出
             vf_parts = [
                 "scale=%d:%d:force_original_aspect_ratio=increase" % (w, h),
                 "crop=%d:%d" % (w, h),
                 "setsar=1",
                 "fps=%d" % int(fps),
-                "format=yuv420p",
             ]
+            if enable_color_grade:
+                g_key = "flashback_desat" if clip.get("is_flashback") else str(clip.get("grade_preset") or "").strip()
+                if not g_key:
+                    _mood = str(clip.get("bgm_mood") or "").strip()
+                    g_key = {
+                        "mystery_tension": "mystery_teal",
+                        "confrontation_high": "confrontation_crush",
+                        "humiliation_cold": "humiliation_bleach",
+                        "payoff_rise": "payoff_gold",
+                        "warm_memory": "warm_amber",
+                    }.get(_mood, "")
+                if g_key in COLOR_GRADE_PRESETS:
+                    vf_parts.append(COLOR_GRADE_PRESETS[g_key])
+            vf_parts.append("format=yuv420p")
             if dialogue:
                 ass_file = os.path.join(tmpdir, "sub_%04d.ass" % idx)
-                sub_start = voice_offset if (apath and voice_dur > 0) else 0.12
-                sub_end = (sub_start + voice_dur + 0.12) if (apath and voice_dur > 0) else max(0.6, out_dur - 0.12)
+                sub_start = voice_offset if (apath and voice_dur > 0) else 0.08
+                sub_end = (sub_start + voice_dur + 0.08) if (apath and voice_dur > 0) else max(0.6, out_dur - 0.10)
                 sub_end = min(out_dur - 0.04, sub_end)
                 _write_clip_ass(ass_file, dialogue, sub_start, sub_end, w, h)
                 esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
@@ -381,7 +597,8 @@ def compose_episode_mp4(
             elif trans_in == "flash_white":
                 vf_parts.append("fade=t=in:st=0:d=0.24:color=white")
             if is_scene_out or is_last_shot:
-                fade_d = 0.45 if is_last_shot else 0.22
+                # 断章卡点采用 0.08s 锐利黑切，强化集尾情绪冲击
+                fade_d = (0.08 if clip.get("is_cliffhanger") else 0.35) if is_last_shot else 0.22
                 fade_st = max(0.0, out_dur - fade_d)
                 vf_parts.append("fade=t=out:st=%.3f:d=%.3f:color=black" % (fade_st, fade_d))
 
@@ -444,6 +661,8 @@ def compose_episode_mp4(
                 "scene_no": sc_no,
                 "out_dur": out_dur,
                 "ambient_sound": clip.get("ambient_sound") or "indoor_hum",
+                "bgm_mood": clip.get("bgm_mood") or "mystery_tension",
+                "sfx_cue": clip.get("sfx_cue") or "none",
                 "has_voice": bool(apath),
             })
 
@@ -477,42 +696,58 @@ def compose_episode_mp4(
 
         total_dur = sum(m["out_dur"] for m in segments_meta)
 
-        # 生成 Track 2 连续分场环境底噪 + Track 3 连续电影感 BGM
+        # 生成 Track 2 连续分场环境底噪 + Track 3 五情绪动态 BGM + Track 4 戏剧音效轨
         amb_full = os.path.join(tmpdir, "track2_ambience.wav")
         bgm_full = os.path.join(tmpdir, "track3_bgm.wav")
+        sfx_full = os.path.join(tmpdir, "track4_sfx.wav")
+        sfx_count = 0
         if enable_ambience:
             _synthesize_ambient_track(segments_meta, amb_full, sr=48000)
         if enable_bgm:
-            _synthesize_cinematic_bgm(total_dur, bgm_full, sr=48000)
+            _synthesize_mood_bgm(segments_meta, bgm_full, sr=48000)
+        if enable_sfx:
+            sfx_count = _synthesize_sfx_track(segments_meta, sfx_full, sr=48000)
 
-        # 三轨专业总线混音（BGM 对白自动 sidechain 闪避 + loudnorm -16 LUFS）并与视频流合流封装
+        # 四轨专业总线混音（BGM 对白自动 sidechain 闪避 + 戏剧 SFX 叠加 + loudnorm -16 LUFS）
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         mcmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_v, "-i", dlg_full]
-        if enable_ambience and enable_bgm:
-            mcmd += ["-i", amb_full, "-i", bgm_full]
-            fc = (
-                "[1:a]asplit=2[dlg_main][dlg_sc];"
-                "[3:a][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=60:release=450:makeup=1[bgm_ducked];"
-                "[dlg_main][2:a][bgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
-                "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
-            )
-            mcmd += ["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"]
-        elif enable_bgm:
-            mcmd += ["-i", bgm_full]
-            fc = (
-                "[1:a]asplit=2[dlg_main][dlg_sc];"
-                "[2:a][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=60:release=450:makeup=1[bgm_ducked];"
-                "[dlg_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
-            )
-            mcmd += ["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"]
-        elif enable_ambience:
+        idx_map = {}
+        next_in = 2
+        if enable_ambience:
             mcmd += ["-i", amb_full]
-            fc = (
-                "[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+            idx_map["amb"] = next_in
+            next_in += 1
+        if enable_bgm:
+            mcmd += ["-i", bgm_full]
+            idx_map["bgm"] = next_in
+            next_in += 1
+        if enable_sfx and sfx_count > 0:
+            mcmd += ["-i", sfx_full]
+            idx_map["sfx"] = next_in
+            next_in += 1
+
+        if idx_map:
+            fc_parts = []
+            mix_labels = []
+            if "bgm" in idx_map:
+                fc_parts.append("[1:a]asplit=2[dlg_main][dlg_sc]")
+                fc_parts.append(
+                    "[%d:a][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=60:release=450:makeup=1[bgm_ducked]"
+                    % idx_map["bgm"]
+                )
+                mix_labels.append("[dlg_main]")
+                mix_labels.append("[bgm_ducked]")
+            else:
+                mix_labels.append("[1:a]")
+            if "amb" in idx_map:
+                mix_labels.append("[%d:a]" % idx_map["amb"])
+            if "sfx" in idx_map:
+                mix_labels.append("[%d:a]" % idx_map["sfx"])
+            fc_parts.append(
+                "%samix=inputs=%d:duration=first:dropout_transition=0:normalize=0,"
+                "loudnorm=I=-16:TP=-1.5:LRA=11[aout]" % ("".join(mix_labels), len(mix_labels))
             )
-            mcmd += ["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"]
+            mcmd += ["-filter_complex", ";".join(fc_parts), "-map", "0:v:0", "-map", "[aout]"]
         else:
             mcmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
 
@@ -525,7 +760,7 @@ def compose_episode_mp4(
         ]
         pm = subprocess.run(mcmd, capture_output=True, text=True)
         if pm.returncode != 0:
-            raise RuntimeError("三轨混音封装失败：%s" % (pm.stderr or "")[:350])
+            raise RuntimeError("四轨混音封装失败：%s" % (pm.stderr or "")[:350])
 
     out_info = _probe_media(out_path)
     return {
@@ -543,6 +778,8 @@ def compose_episode_mp4(
             "dialogue": True,
             "ambience": bool(enable_ambience),
             "bgm_ducked": bool(enable_bgm),
+            "sfx_cues": sfx_count,
+            "color_grade": bool(enable_color_grade),
             "loudnorm_lufs": -16.0,
         },
         "segment_durations": [m["out_dur"] for m in segments_meta],

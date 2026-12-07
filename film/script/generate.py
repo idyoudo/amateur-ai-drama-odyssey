@@ -2,7 +2,7 @@
 
 无凭据时走 MockProvider（确定性 outline）；有凭据后由真实 LLM 输出替换 Mock，解析/校验逻辑不变。
 """
-from . import enums, outline
+from . import enums, outline, retention
 
 
 PROMPT_TEMPLATE = (
@@ -23,9 +23,11 @@ PROMPT_TEMPLATE = (
 
 
 SHORT_DRAMA_PROMPT_TEMPLATE = (
-    "你是国内头部竖屏爆款短剧总编剧兼分场导演。请围绕故事核「%s」将提供的原著正文改编为 1 集 **2–3 分钟高能连续竖屏短剧剧本**，"
+    "你是国内头部竖屏爆款短剧（红果/ReelShort S 级）总编剧兼分场导演。请围绕故事核「%s」将提供的原著正文改编为 1 集 **2–4 分钟高能连续竖屏短剧剧本**，"
     "输出严格 JSON（禁止 Markdown 包裹）：\n"
     "{\n"
+    "  \"opening_hook\": \"0–3秒黄金开场强钩子（直接抛视觉奇观、强屈辱冲突或生死危机，严禁慢热铺垫）\",\n"
+    "  \"ending_cliffhanger\": \"集尾最后3秒强断章卡点（信息惊天反转、新强敌压境或生死瞬间定格，逼观众立刻点下一集）\",\n"
     "  \"characters\": [\n"
     "    {\"name\": \"角色真名\", \"archetype\": \"人设标签\", \"flaw_contrast\": \"核心反差\",\n"
     "     \"obsession\": \"核心执念\", \"speech_style\": \"说话风格\",\n"
@@ -41,7 +43,12 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
     "  ],\n"
     "  \"scenes\": [\n"
     "    {\"number\": 1, \"location_id\": \"LOC_01\", \"location\": \"具体场景名\", \"time_of_day\": \"日\",\n"
-    "     \"weather\": \"阴\", \"ambient_sound\": \"indoor_hum\", \"bgm_mood\": \"mystery_tension\",\n"
+    "     \"weather\": \"阴\", \"ambient_sound\": \"indoor_hum\",\n"
+    "     \"bgm_mood\": \"mystery_tension或confrontation_high或humiliation_cold或payoff_rise或warm_memory\",\n"
+    "     \"beat_role\": \"hook_0_3s或pressure_build或reversal_1或climax_slap或cliffhanger_freeze\",\n"
+    "     \"power_shift\": \"本场强弱势地位变化（如：反派施压→主角隐忍反击）\",\n"
+    "     \"info_gap\": \"本场新抛出的信息差/悬念（如：信封印章竟是十年前失踪案铁证）\",\n"
+    "     \"sfx_cue\": \"none或impact_boom或riser_drop或cliff_sting或slap_hit\",\n"
     "     \"is_flashback\": false,\n"
     "     \"event\": \"按真实物理时间先后描述本场视觉事件\",\n"
     "     \"goal\": \"角色本场目标\", \"conflict\": \"直接冲突升级\", \"result\": \"场尾动作与情绪转折\",\n"
@@ -53,9 +60,9 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
     "  ]\n"
     "}\n"
     "硬性创作铁律：\n"
-    "1) **4–5 个核心大场**（严禁拆成 12–15 个碎片流水账！每场演透 25–45 秒戏剧冲突）；\n"
-    "2) 第 1 场黄金3秒（前 3.5 秒）必须抛出最强视觉奇观或强屈辱冲突钩子，最后 1 场结尾必须留强悬念断章；\n"
-    "3) **每场必须含 2–4 轮有来有回的 A/B 角色对话 `dialogue_turns`**（每句 6–22 字短打，禁止播音腔与单向标语），每轮 `speaker` 必须严格属于本场 `characters`；\n"
+    "1) **4–5 个核心大场**（严禁拆成 12–15 个碎片流水账！每场演透 25–50 秒高密度冲突，每 45 秒必有一次反转或爽点）；\n"
+    "2) 第 1 场 `beat_role=\"hook_0_3s\"` 黄金3秒直接抛最强冲突/异象（`sfx_cue=\"impact_boom\"`），最后 1 场 `beat_role=\"cliffhanger_freeze\"` 必留强悬念断章（`sfx_cue=\"cliff_sting\"`）；\n"
+    "3) **每场必须含 2–4 轮有来有回的 A/B 角色短打对白 `dialogue_turns`**（每句 6–22 字，有情绪对抗与潜台词，禁止播音腔/大段说教），每轮 `speaker` 严格属于本场 `characters`；\n"
     "4) 音色分配：女声/少年清亮声用 `longanlingxin`，沉稳/厚重/暴躁男声用 `longanlufeng`；\n"
     "5) 角色外貌/服装与场景陈设必须写具体可画细节，严禁出现任何模板空词。\n"
     "只输出合法 JSON。"
@@ -64,7 +71,7 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
 
 def build_script_messages(logline, mode="half_hour", genre="", formula="",
                           characters=None, memory_context="", episode=1):
-    """拆分为固定 System（全剧不变，最大化 Qwen 前缀缓存命中）与动态 User（仅本集号与原著片段）。"""
+    """拆分为字节恒定 System（全季 1–500 集零变化，最大化 Qwen 前缀缓存命中）与动态 User（集号、出场角色与原著片段）。"""
     if mode == "short_drama":
         sys_parts = [SHORT_DRAMA_PROMPT_TEMPLATE % logline]
     else:
@@ -73,15 +80,15 @@ def build_script_messages(logline, mode="half_hour", genre="", formula="",
         sys_parts.append("题材：%s。" % genre)
     if formula:
         sys_parts.append("优先遵循爆款叙事配方：%s。" % formula)
-    if characters:
-        real_chars = [str(c) for c in characters[:8] if str(c) not in ("主角", "配角")]
-        if real_chars:
-            sys_parts.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
     sys_prompt = "\n".join(sys_parts)
 
     user_parts = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
+    if characters:
+        real_chars = [str(c) for c in characters[:8] if str(c) not in ("主角", "配角")]
+        if real_chars:
+            user_parts.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
     if memory_context:
-        user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:3200])
+        user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:3400])
     user_prompt = "\n".join(user_parts)
     return sys_prompt, user_prompt
 
@@ -205,6 +212,10 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         item["weather"] = weather
         item["ambient_sound"] = amb
         item["bgm_mood"] = str(sc.get("bgm_mood") or "mystery_tension").strip()
+        item["beat_role"] = str(sc.get("beat_role") or "").strip()
+        item["power_shift"] = str(sc.get("power_shift") or "").strip()
+        item["info_gap"] = str(sc.get("info_gap") or "").strip()
+        item["sfx_cue"] = str(sc.get("sfx_cue") or "none").strip()
         item["is_flashback"] = bool(sc.get("is_flashback"))
 
         turns_raw = sc.get("dialogue_turns")
@@ -243,12 +254,25 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         scenes.append(item)
 
     if mode == "short_drama":
-        # 2-3 分钟竖屏短剧：接受 3-8 场实质高密度大场（禁止硬凑 12 场假余波）
+        # 2–4 分钟竖屏短剧：接受 3–8 场实质高密度大场（不再强塞 Save the Cat 15 拍，保留商业短剧节拍角色）
         if len(scenes) < 3 or substantive < 3:
             return None
-        _normalize_beats(scenes)
+        default_roles = ["hook_0_3s", "pressure_build", "reversal_1", "climax_slap", "cliffhanger_freeze"]
+        for si, sc in enumerate(scenes):
+            if not sc.get("beat_role"):
+                if si == 0:
+                    sc["beat_role"] = "hook_0_3s"
+                elif si == len(scenes) - 1:
+                    sc["beat_role"] = "cliffhanger_freeze"
+                else:
+                    sc["beat_role"] = default_roles[min(si, len(default_roles) - 2)]
+            sc["beats"] = [sc["beat_role"]]
+        opening_hook = str((data or {}).get("opening_hook") or scenes[0].get("event") or "").strip()
+        ending_cliff = str((data or {}).get("ending_cliffhanger") or scenes[-1].get("result") or "").strip()
         ol = {
             "form": "short_drama",
+            "opening_hook": opening_hook,
+            "ending_cliffhanger": ending_cliff,
             "scenes": scenes,
             "act1_break": 0.22,
             "midpoint": 0.50,
@@ -357,7 +381,30 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
             sub, result, parsed = sub2, result2, parsed2
     real_llm = parsed is not None
     ol = parsed or _mock_outline(episode)
-    if ol.get("form") != "short_drama":
+    retention_report = None
+    if ol.get("form") == "short_drama":
+        retention_report = retention.score_short_drama(ol)
+        # 若为真实 LLM 且商业留存评分未达 S/A 级阈值（<72 或钩子/卡点否决），执行最多 1 次定向返工
+        if real_llm and not retention_report["passed"] and not str(sub.get("task_id", "")).startswith("mock:"):
+            repair_hint = retention.build_repair_instruction(retention_report)
+            if repair_hint:
+                sub_fix = adapter.submit({
+                    "system_prompt": sys_prompt,
+                    "prompt": user_prompt + "\n\n" + repair_hint,
+                    "enable_thinking": False,
+                    "json_mode": True,
+                })
+                res_fix = adapter.query(sub_fix["task_id"])
+                txt_fix = _extract_llm_text(sub_fix, res_fix)
+                parsed_fix = _parse_llm_outline(txt_fix, episode, mode=mode)
+                if parsed_fix is not None:
+                    rep_fix = retention.score_short_drama(parsed_fix)
+                    if rep_fix["total"] >= retention_report["total"]:
+                        ol = parsed_fix
+                        retention_report = rep_fix
+                        sub, result = sub_fix, res_fix
+        ol["retention_score"] = retention_report
+    else:
         violations = outline.validate_outline(ol)
         if violations:
             raise ValueError("生成的 outline 结构不合规：%s" % ";".join(violations))
@@ -368,6 +415,7 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
         "real_llm": real_llm,
         "usage": usage,
         "elapsed_ms": elapsed_ms,
+        "retention_score": retention_report,
     }
     return ol, checkpoint
 

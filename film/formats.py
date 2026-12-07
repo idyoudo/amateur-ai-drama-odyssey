@@ -97,6 +97,23 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
         reasons.append("%s题材：首集前 3 秒给冲突，每集结尾留反转" % genre)
     reasons.append(p["note"])
 
+    # 工业化长篇分季估算器（附加字段，不破坏原 recommend 契约）
+    total_chars = int(round((words_wan or 0) * 10000))
+    if not total_chars and chapters:
+        total_chars = int(chapters * 2500)
+    tiers = []
+    for t_eps in (20, 60, 100, 300, 500):
+        chars_per_ep = int(total_chars / t_eps) if total_chars else 0
+        # 2–4 分钟短剧黄金原著配比约 280–650 字/集
+        fit = "推荐" if (220 <= chars_per_ep <= 800) else ("偏密" if chars_per_ep > 800 else ("偏稀" if chars_per_ep > 0 else "标准"))
+        tiers.append({
+            "episodes": t_eps,
+            "arcs": max(1, (t_eps + 9) // 10),
+            "chars_per_ep": chars_per_ep,
+            "fit": fit,
+            "suggested_seconds": 180 if t_eps >= 300 else (120 if t_eps >= 100 else per),
+        })
+
     return {
         "platform_key": key,
         "platform": p["name"],
@@ -112,6 +129,11 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
         "manual_allowed": True,
         "hit_formula": hits_mod.formula_for_genre(genre),
         "hook_types": [{"type": t, "desc": d} for t, d in hits_mod.HOOK_TYPES[:3]],
+        "estimator": {
+            "total_chars": total_chars,
+            "duration_options": [60, 120, 180, 240],
+            "tiers": tiers,
+        },
     }
 
 

@@ -19,6 +19,82 @@ _VALID_SIZES = set(enums.SHOT_SIZES)
 _VALID_ANGLES = set(enums.ANGLES)
 _VALID_MOVES = set(enums.MOVES)
 _VALID_TRANSITIONS = {"hard_cut", "fade_from_black", "dip_to_black", "flash_white", "dissolve"}
+_VALID_SFX = {"none", "impact_boom", "riser_drop", "cliff_sting", "slap_hit"}
+
+# 五大商业短剧情绪光影脚本（与 film/enums.py 光比/色温/面光对齐；严禁含 Q2 风格词；M5.3-F06 体积介质条件锁）
+LIGHTING_COLOR_SCRIPTS = {
+    "mystery_tension": {
+        "mood": "mystery_tension",
+        "key_cct": "4400K冷青主光",
+        "fill_cct": "5600K微弱环境补光",
+        "clock": "10点方向侧逆光",
+        "face_pattern": "伦勃朗三角侧光",
+        "ratio": "6:1高反差",
+        "grade_preset": "mystery_teal",
+    },
+    "confrontation_high": {
+        "mood": "confrontation_high",
+        "key_cct": "5200K冷硬顶侧光",
+        "fill_cct": "3200K低位暖红轮廓反光",
+        "clock": "2点方向硬侧光",
+        "face_pattern": "硬边分割光",
+        "ratio": "8:1强压迫光比",
+        "grade_preset": "confrontation_crush",
+    },
+    "humiliation_cold": {
+        "mood": "humiliation_cold",
+        "key_cct": "6500K惨白冷光",
+        "fill_cct": "5600K低饱和暗影",
+        "clock": "12点方向顶光",
+        "face_pattern": "眼窝压暗冷光",
+        "ratio": "4:1冷峻光比",
+        "grade_preset": "humiliation_bleach",
+    },
+    "payoff_rise": {
+        "mood": "payoff_rise",
+        "key_cct": "3800K暖金主光",
+        "fill_cct": "5000K冷蓝边缘轮廓光",
+        "clock": "4点方向侧主光",
+        "face_pattern": "立体暖金轮廓光",
+        "ratio": "5:1戏剧光比",
+        "grade_preset": "payoff_gold",
+    },
+    "warm_memory": {
+        "mood": "warm_memory",
+        "key_cct": "3200K柔和暖光",
+        "fill_cct": "4200K漫射软补光",
+        "clock": "9点方向斜柔光",
+        "face_pattern": "柔和环绕面光",
+        "ratio": "2:1轻柔光比",
+        "grade_preset": "warm_amber",
+    },
+}
+
+_VOLUMETRIC_MEDIA_KEYWORDS = ("暴雨", "大雨", "雨", "雾", "浓雾", "烟", "尘", "沙尘", "雪", "蒸汽")
+
+
+def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_lighting="", is_flashback=False):
+    """按场景情绪/昼夜/天气解析结构化光影脚本，严格遵守 M5.3-F06（无介质不写体积光）与 Q2 零画风词冲突。"""
+    mood_key = str(bgm_mood or "mystery_tension").strip()
+    if is_flashback:
+        base = dict(LIGHTING_COLOR_SCRIPTS["warm_memory"])
+        base["grade_preset"] = "flashback_desat"
+    else:
+        base = dict(LIGHTING_COLOR_SCRIPTS.get(mood_key) or LIGHTING_COLOR_SCRIPTS["mystery_tension"])
+    env_probe = "%s %s %s" % (weather or "", loc_name or "", loc_lighting or "")
+    has_media = any(k in env_probe for k in _VOLUMETRIC_MEDIA_KEYWORDS)
+    clause_parts = [base["clock"], base["key_cct"], base["face_pattern"], base["ratio"]]
+    if has_media:
+        clause_parts.append("空气介质轻薄光束层次")
+    if loc_lighting:
+        clean_loc = str(loc_lighting).strip()
+        if not has_media:
+            clean_loc = clean_loc.replace("体积光", "侧逆轮廓光").replace("丁达尔", "清晰主光")
+        if clean_loc and clean_loc not in clause_parts:
+            clause_parts.append(clean_loc[:24])
+    base["has_volumetric_media"] = has_media
+    base["prompt_clause"] = "、".join(p for p in clause_parts if p)
+    return base
 
 
 def _estimate_shot_ms(dialogue: str, is_establishing: bool = False, is_climax: bool = False) -> int:
@@ -116,17 +192,27 @@ def _deterministic_scene_shots(
     style_preset: Dict[str, Any],
     aspect: str = "9:16",
     anti_celebrity: bool = True,
+    is_last_scene: bool = False,
 ) -> List[Dict[str, Any]]:
-    """无 LLM 或解析回退时的确定性导演连续分镜（严格遵守多角色、时间顺序、场景锚点与转场语义）。"""
+    """无 LLM 或解析回退时的确定性导演连续分镜（严格遵守多角色、时间顺序、黄金3秒、场景锚点、五维光影与断章卡点）。"""
     sc_no = int(sc.get("number") or (scene_idx + 1))
     loc_id = str(sc.get("location_id") or loc_meta.get("location_id") or ("LOC_%02d" % sc_no))
     loc_name = str(sc.get("location") or loc_meta.get("name") or ("场景 %d" % sc_no)).strip()
     loc_anchor = str(loc_meta.get("visual_anchor") or "").strip()
-    lighting = str(loc_meta.get("lighting") or "").strip()
     tod = str(sc.get("time_of_day") or loc_meta.get("time_of_day") or "日").strip()
     weather = str(sc.get("weather") or loc_meta.get("weather") or "阴").strip()
     ambient = str(sc.get("ambient_sound") or loc_meta.get("ambient_sound") or "indoor_hum").strip()
+    bgm_mood = str(sc.get("bgm_mood") or "mystery_tension").strip()
+    beat_role = str(sc.get("beat_role") or "").strip()
+    scene_sfx = str(sc.get("sfx_cue") or "none").strip()
+    if scene_sfx not in _VALID_SFX:
+        scene_sfx = "none"
     is_flashback = bool(sc.get("is_flashback"))
+    light_script = resolve_lighting_script(
+        bgm_mood, tod=tod, weather=weather, loc_name=loc_name,
+        loc_lighting=str(loc_meta.get("lighting") or ""), is_flashback=is_flashback,
+    )
+    lighting = light_script["prompt_clause"]
 
     sc_chars = [str(c).strip() for c in (sc.get("characters") or []) if str(c).strip()]
     if not sc_chars:
@@ -202,23 +288,45 @@ def _deterministic_scene_shots(
     no = start_shot_no
     for bi, b in enumerate(raw_beats):
         no += 1
-        if scene_idx == 0 and bi == 0:
-            trans_in = "fade_from_black"
+        is_ep_hook = (scene_idx == 0 and bi == 0)
+        is_ep_cliff = (is_last_scene and bi == len(raw_beats) - 1)
+        if is_ep_hook:
+            # 黄金3秒法则：首镜直接硬切开炸，严禁慢黑场淡入流失前3秒留存
+            trans_in = "hard_cut"
         elif bi == 0:
             trans_in = "flash_white" if is_flashback else "dip_to_black"
         else:
             trans_in = "hard_cut"
 
+        size = b["size"]
+        if is_ep_cliff and size in ("WS", "LS", "MLS", "MS"):
+            size = "CU"
+
         dur_ms = _estimate_shot_ms(b["dialogue"], is_establishing=b["is_establishing"], is_climax=b["is_climax"])
+        if is_ep_hook:
+            dur_ms = max(2200, min(3000, dur_ms))
+
+        shot_sfx = "none"
+        if is_ep_hook:
+            shot_sfx = scene_sfx if scene_sfx != "none" else "impact_boom"
+        elif is_ep_cliff:
+            shot_sfx = "cliff_sting"
+        elif bi == len(raw_beats) - 1 and scene_sfx != "none":
+            shot_sfx = scene_sfx
+        elif beat_role == "climax_slap" and b.get("is_climax"):
+            shot_sfx = "slap_hit"
+        elif beat_role == "reversal_1" and bi == len(raw_beats) - 1:
+            shot_sfx = "riser_drop"
+
         prompt = _compile_clean_prompt(
-            b["visual_action"], b["size"], b["angle"], b["move"],
+            b["visual_action"], size, b["angle"], b["move"],
             loc_name, loc_anchor, lighting, tod, weather,
             b["characters"], bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
         )
         shots_out.append({
             "shot_no": no,
             "scene_no": sc_no,
-            "size": b["size"],
+            "size": size,
             "angle": b["angle"],
             "move": b["move"],
             "duration": max(2, int(round(dur_ms / 1000.0))),
@@ -232,7 +340,14 @@ def _deterministic_scene_shots(
                 "day_night": tod,
                 "weather": weather,
                 "ambient_sound": ambient,
-                "bgm_mood": str(sc.get("bgm_mood") or "mystery_tension"),
+                "bgm_mood": bgm_mood,
+                "beat_role": beat_role,
+                "sfx_cue": shot_sfx,
+                "lighting_script": light_script,
+                "grade_preset": light_script["grade_preset"],
+                "is_flashback": is_flashback,
+                "is_hook": is_ep_hook,
+                "is_cliffhanger": is_ep_cliff,
                 "speaker": b["speaker"],
                 "voice_over": False,
                 "prev_state": b["prev_state"],
@@ -262,17 +377,27 @@ def _llm_scene_shots(
     text_adapter: Any,
     aspect: str = "9:16",
     anti_celebrity: bool = True,
+    is_last_scene: bool = False,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any], int]:
     """调用真实大模型按单场物理时间轴一次性产出 4–6 个高度连贯分镜 JSON。"""
     sc_no = int(sc.get("number") or (scene_idx + 1))
     loc_id = str(sc.get("location_id") or loc_meta.get("location_id") or ("LOC_%02d" % sc_no))
     loc_name = str(sc.get("location") or loc_meta.get("name") or ("场景 %d" % sc_no)).strip()
     loc_anchor = str(loc_meta.get("visual_anchor") or "").strip()
-    lighting = str(loc_meta.get("lighting") or "").strip()
     tod = str(sc.get("time_of_day") or loc_meta.get("time_of_day") or "日").strip()
     weather = str(sc.get("weather") or loc_meta.get("weather") or "阴").strip()
     ambient = str(sc.get("ambient_sound") or loc_meta.get("ambient_sound") or "indoor_hum").strip()
+    bgm_mood = str(sc.get("bgm_mood") or "mystery_tension").strip()
+    beat_role = str(sc.get("beat_role") or "").strip()
+    scene_sfx = str(sc.get("sfx_cue") or "none").strip()
+    if scene_sfx not in _VALID_SFX:
+        scene_sfx = "none"
     is_flashback = bool(sc.get("is_flashback"))
+    light_script = resolve_lighting_script(
+        bgm_mood, tod=tod, weather=weather, loc_name=loc_name,
+        loc_lighting=str(loc_meta.get("lighting") or ""), is_flashback=is_flashback,
+    )
+    lighting = light_script["prompt_clause"]
 
     sc_chars = [str(c).strip() for c in (sc.get("characters") or []) if str(c).strip()] or all_chars[:3]
     turns = sc.get("dialogue_turns") if isinstance(sc.get("dialogue_turns"), list) else []
@@ -368,14 +493,34 @@ def _llm_scene_shots(
             end_st = str(rs.get("end_state") or "").strip()
             props_st = rs.get("props_state") if isinstance(rs.get("props_state"), dict) else {}
 
-            if scene_idx == 0 and bi == 0:
-                trans_in = "fade_from_black"
+            is_ep_hook = (scene_idx == 0 and bi == 0)
+            is_ep_cliff = (is_last_scene and bi == len(raw_shots[:7]) - 1)
+            if is_ep_hook:
+                trans_in = "hard_cut"
             elif bi == 0:
                 trans_in = "flash_white" if is_flashback else "dip_to_black"
             else:
                 trans_in = "hard_cut"
 
+            if is_ep_cliff and size in ("WS", "LS", "MLS", "MS"):
+                size = "CU"
+
             dur_ms = _estimate_shot_ms(dialogue, is_establishing=(bi == 0), is_climax=(bi == len(raw_shots) - 1))
+            if is_ep_hook:
+                dur_ms = max(2200, min(3000, dur_ms))
+
+            shot_sfx = "none"
+            if is_ep_hook:
+                shot_sfx = scene_sfx if scene_sfx != "none" else "impact_boom"
+            elif is_ep_cliff:
+                shot_sfx = "cliff_sting"
+            elif bi == len(raw_shots[:7]) - 1 and scene_sfx != "none":
+                shot_sfx = scene_sfx
+            elif beat_role == "climax_slap" and bi == len(raw_shots[:7]) - 1:
+                shot_sfx = "slap_hit"
+            elif beat_role == "reversal_1" and bi == len(raw_shots[:7]) - 1:
+                shot_sfx = "riser_drop"
+
             prompt = _compile_clean_prompt(
                 visual_action, size, angle, move,
                 loc_name, loc_anchor, lighting, tod, weather,
@@ -398,7 +543,14 @@ def _llm_scene_shots(
                     "day_night": tod,
                     "weather": weather,
                     "ambient_sound": ambient,
-                    "bgm_mood": str(sc.get("bgm_mood") or "mystery_tension"),
+                    "bgm_mood": bgm_mood,
+                    "beat_role": beat_role,
+                    "sfx_cue": shot_sfx,
+                    "lighting_script": light_script,
+                    "grade_preset": light_script["grade_preset"],
+                    "is_flashback": is_flashback,
+                    "is_hook": is_ep_hook,
+                    "is_cliffhanger": is_ep_cliff,
                     "speaker": speaker,
                     "voice_over": False,
                     "prev_state": prev_st,
@@ -457,16 +609,19 @@ def generate_continuous_storyboard(
     total_ms = 0
     llm_scenes = 0
 
-    for si, sc in enumerate(scenes or []):
+    scene_list = list(scenes or [])
+    for si, sc in enumerate(scene_list):
         lid = str(sc.get("location_id") or "")
         lname = str(sc.get("location") or "")
         loc_meta = loc_by_id.get(lid) or loc_by_name.get(lname) or {}
+        is_last = (si == len(scene_list) - 1)
         sc_shots = None
         if use_llm:
             sc_shots, u, ms = _llm_scene_shots(
                 sc, si, len(all_shots), prev_scene_end, loc_meta,
                 all_chars, bibles, preset, text_adapter,
                 aspect=aspect, anti_celebrity=anti_celeb,
+                is_last_scene=is_last,
             )
             if sc_shots:
                 llm_scenes += 1
@@ -480,6 +635,7 @@ def generate_continuous_storyboard(
                 sc, si, len(all_shots), loc_meta,
                 all_chars, bibles, preset,
                 aspect=aspect, anti_celebrity=anti_celeb,
+                is_last_scene=is_last,
             )
         all_shots.extend(sc_shots)
         if sc_shots:

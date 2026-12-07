@@ -93,13 +93,220 @@ def validate_change_record(rec):
 
 
 def audit_change_records(records):
-    """跨章审计：返回未闭合（结果为空）与断链（场号不连续）清单。"""
+    """跨章审计：返回未闭合（结果为空）与断链（场号不连续）清单。支持多集（episode 递增时 scene_no 允许从 1 重置）。"""
     issues = []
-    prev = None
+    prev_scene = None
+    prev_ep = None
     for r in records:
+        ep = r.get("episode")
+        sc = r.get("scene_no")
         if not r.get("result"):
-            issues.append({"scene_no": r.get("scene_no"), "issue": "结果未闭合"})
-        if prev is not None and r.get("scene_no") not in (None, prev + 1):
-            issues.append({"scene_no": r.get("scene_no"), "issue": "场号断链（上一场 %s）" % prev})
-        prev = r.get("scene_no", prev)
+            issues.append({"episode": ep, "scene_no": sc, "issue": "结果未闭合"})
+        if prev_scene is not None:
+            same_ep = (ep == prev_ep)
+            if same_ep and sc not in (None, prev_scene + 1):
+                issues.append({"episode": ep, "scene_no": sc, "issue": "场号断链（上一场 %s）" % prev_scene})
+            elif not same_ep and ep is not None and prev_ep is not None and sc not in (None, 1):
+                issues.append({"episode": ep, "scene_no": sc, "issue": "跨集场号未从1起始（第%s集场%s）" % (ep, sc)})
+        prev_scene = sc if sc is not None else prev_scene
+        prev_ep = ep if ep is not None else prev_ep
     return issues
+
+
+# ---------------------------------------------------------------------------
+# 500 集长篇工业化 O(1) 滚动记忆（Rolling Memory — 5 槽位硬上限）
+# 确保第 1 集与第 500 集注入提示词的记忆长度保持 O(1) 恒定，不随集数线性膨胀。
+# ---------------------------------------------------------------------------
+
+ROLLING_LIMITS = {
+    "world_bible_chars": 500,      # 槽1：世界观/主线圣经摘要（固定不膨胀）
+    "arc_summary_chars": 450,      # 槽2：当前 10 集单元 Arc 摘要
+    "prev_ep_tail_chars": 450,     # 槽3：上一集精确结尾悬念与情绪落点
+    "entity_ledger_max": 16,       # 槽4：实体状态账本（核心主角 pin + LRU 淘汰）
+    "open_foreshadowing_max": 10,  # 槽5：未回收伏笔账本（解决即出队，满槽 FIFO）
+    "total_prompt_chars_max": 2400,
+}
+
+
+def _clip(text, limit):
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)] + "…"
+
+
+def init_rolling_memory(world_bible="", pinned_entities=None):
+    """初始化 5 槽位 O(1) 滚动记忆。"""
+    pinned = []
+    for name in (pinned_entities or []):
+        n = str(name).strip()
+        if n and n not in pinned:
+            pinned.append(n)
+    return {
+        "version": 2,
+        "last_episode": 0,
+        "current_arc": 1,
+        "world_bible": _clip(world_bible, ROLLING_LIMITS["world_bible_chars"]),
+        "arc_summary": "",
+        "prev_ep_tail": "",
+        "pinned_entities": pinned[:6],
+        "entity_ledger": {n: {"status": "出场待定", "last_ep": 0} for n in pinned[:6]},
+        "open_foreshadowing": [],
+    }
+
+
+def advance_rolling_memory(
+    mem,
+    episode_no,
+    ep_outline=None,
+    arc_summary=None,
+    entities_seen=None,
+    new_hooks=None,
+    resolved_hooks=None,
+):
+    """每完成一集推进一次滚动记忆，严格执行 5 槽位硬上限（O(1) 空间与提示词预算）。"""
+    import copy as _copy
+
+    m = _copy.deepcopy(mem) if isinstance(mem, dict) else init_rolling_memory()
+    m.setdefault("version", 2)
+    m.setdefault("pinned_entities", [])
+    m.setdefault("entity_ledger", {})
+    m.setdefault("open_foreshadowing", [])
+
+    ep_no = max(1, int(episode_no or 1))
+    arc_no = ((ep_no - 1) // 10) + 1
+    m["last_episode"] = ep_no
+
+    # 跨 Arc 时重置/刷新单元摘要，避免多 Arc 摘要无限累加
+    if arc_summary is not None:
+        m["arc_summary"] = _clip(arc_summary, ROLLING_LIMITS["arc_summary_chars"])
+    elif arc_no != m.get("current_arc"):
+        m["arc_summary"] = _clip("进入第 %d 单元（第 %d–%d 集）" % (arc_no, (arc_no - 1) * 10 + 1, arc_no * 10),
+                                 ROLLING_LIMITS["arc_summary_chars"])
+    m["current_arc"] = arc_no
+
+    # 槽3：上一集精确结尾悬念（优先取 ending_cliffhanger，其次取最后一场 event）
+    if isinstance(ep_outline, dict):
+        cliff = (ep_outline.get("ending_cliffhanger") or "").strip()
+        scenes = ep_outline.get("scenes") or []
+        last_ev = (scenes[-1].get("event") if scenes and isinstance(scenes[-1], dict) else "") or ""
+        tail_parts = []
+        if last_ev:
+            tail_parts.append(last_ev)
+        if cliff and cliff not in last_ev:
+            tail_parts.append("集尾卡点：" + cliff)
+        if tail_parts:
+            m["prev_ep_tail"] = _clip("第%d集收尾：%s" % (ep_no, "；".join(tail_parts)),
+                                      ROLLING_LIMITS["prev_ep_tail_chars"])
+        # 自动从最后一场提取未显式传入的钩子
+        if not new_hooks and cliff:
+            new_hooks = [cliff[:48]]
+        # 自动提取本集出场实体
+        if entities_seen is None and scenes:
+            auto_ents = {}
+            for sc in scenes:
+                if not isinstance(sc, dict):
+                    continue
+                for line in (sc.get("dialogue") or []):
+                    sp = (line.get("speaker") if isinstance(line, dict) else "") or ""
+                    if sp and sp != "旁白":
+                        auto_ents[sp] = (sc.get("event") or "活跃")[:28]
+            entities_seen = auto_ents
+
+    # 槽4：实体状态账本（核心主角 pin + 其余按 last_ep LRU 淘汰至上限）
+    ledger = dict(m.get("entity_ledger") or {})
+    if isinstance(entities_seen, dict):
+        for name, st in entities_seen.items():
+            nm = str(name).strip()
+            if nm:
+                ledger[nm] = {"status": _clip(str(st or "活跃"), 32), "last_ep": ep_no}
+    elif isinstance(entities_seen, (list, tuple)):
+        for name in entities_seen:
+            nm = str(name).strip()
+            if nm:
+                prev_st = (ledger.get(nm) or {}).get("status") or "活跃"
+                ledger[nm] = {"status": prev_st, "last_ep": ep_no}
+
+    pinned_set = set(m.get("pinned_entities") or [])
+    max_ent = ROLLING_LIMITS["entity_ledger_max"]
+    if len(ledger) > max_ent:
+        # 先保 pinned，再按 last_ep 降序保留最近活跃实体
+        kept = {}
+        for nm in m.get("pinned_entities") or []:
+            if nm in ledger:
+                kept[nm] = ledger[nm]
+        others = [(nm, info) for nm, info in ledger.items() if nm not in pinned_set]
+        others.sort(key=lambda x: (-int(x[1].get("last_ep") or 0), x[0]))
+        for nm, info in others:
+            if len(kept) >= max_ent:
+                break
+            kept[nm] = info
+        ledger = kept
+    m["entity_ledger"] = ledger
+
+    # 槽5：未回收伏笔账本（先剔除已解决，再追加新伏笔并截断到上限）
+    hooks = list(m.get("open_foreshadowing") or [])
+    if resolved_hooks:
+        res_set = [str(r).strip() for r in resolved_hooks if str(r).strip()]
+        hooks = [h for h in hooks if not any(r in (h.get("hook") or "") for r in res_set)]
+    for hk in (new_hooks or []):
+        txt = _clip(str(hk), 48)
+        if txt and not any(h.get("hook") == txt for h in hooks):
+            hooks.append({"ep": ep_no, "hook": txt})
+    m["open_foreshadowing"] = hooks[-ROLLING_LIMITS["open_foreshadowing_max"]:]
+
+    # 确保槽1也受限
+    m["world_bible"] = _clip(m.get("world_bible") or "", ROLLING_LIMITS["world_bible_chars"])
+    return m
+
+
+def assemble_rolling_context(mem, active_entities=None):
+    """将 5 槽位滚动记忆装配为 O(1) 严格控长的提示词上下文块（≤2400 字）。"""
+    if not isinstance(mem, dict):
+        return ""
+    parts = []
+    if mem.get("world_bible"):
+        parts.append("【世界观圣经】" + _clip(mem["world_bible"], ROLLING_LIMITS["world_bible_chars"]))
+    if mem.get("arc_summary"):
+        parts.append("【当前单元第%d卷】%s" % (int(mem.get("current_arc") or 1), _clip(mem["arc_summary"], ROLLING_LIMITS["arc_summary_chars"])))
+    if mem.get("prev_ep_tail"):
+        parts.append("【上集承接】" + _clip(mem["prev_ep_tail"], ROLLING_LIMITS["prev_ep_tail_chars"]))
+
+    ledger = mem.get("entity_ledger") or {}
+    if ledger:
+        want = set(active_entities or []) | set(mem.get("pinned_entities") or [])
+        ranked = sorted(
+            ledger.items(),
+            key=lambda kv: (0 if kv[0] in want else 1, -int((kv[1] or {}).get("last_ep") or 0), kv[0]),
+        )[:10]
+        ent_txt = "；".join("%s(%s)" % (k, (v or {}).get("status", "活跃")) for k, v in ranked)
+        parts.append("【人物当前状态】" + _clip(ent_txt, 380))
+
+    hooks = mem.get("open_foreshadowing") or []
+    if hooks:
+        hk_txt = "；".join("E%s:%s" % (h.get("ep", "?"), h.get("hook", "")) for h in hooks[-6:])
+        parts.append("【待回收伏笔】" + _clip(hk_txt, 320))
+
+    out = "\n".join(parts)
+    return _clip(out, ROLLING_LIMITS["total_prompt_chars_max"])
+
+
+def validate_rolling_memory(mem):
+    """校验 5 槽位滚动记忆不变量（fail-closed）。"""
+    v = []
+    if not isinstance(mem, dict):
+        return ["rolling_memory 非字典"]
+    if len(mem.get("world_bible") or "") > ROLLING_LIMITS["world_bible_chars"]:
+        v.append("world_bible 超上限")
+    if len(mem.get("arc_summary") or "") > ROLLING_LIMITS["arc_summary_chars"]:
+        v.append("arc_summary 超上限")
+    if len(mem.get("prev_ep_tail") or "") > ROLLING_LIMITS["prev_ep_tail_chars"]:
+        v.append("prev_ep_tail 超上限")
+    if len(mem.get("entity_ledger") or {}) > ROLLING_LIMITS["entity_ledger_max"]:
+        v.append("entity_ledger 超上限")
+    if len(mem.get("open_foreshadowing") or []) > ROLLING_LIMITS["open_foreshadowing_max"]:
+        v.append("open_foreshadowing 超上限")
+    ctx = assemble_rolling_context(mem)
+    if len(ctx) > ROLLING_LIMITS["total_prompt_chars_max"]:
+        v.append("装配上下文超上限：%d > %d" % (len(ctx), ROLLING_LIMITS["total_prompt_chars_max"]))
+    return v

@@ -25,12 +25,15 @@ class Job(Base):
         UniqueConstraint("project_id", "idempotency_key", name="uq_jobs_idem"),
         Index("ix_jobs_status_available", "status", "available_at"),
         Index("ix_jobs_project", "project_id"),
+        Index("ix_jobs_project_status_type", "project_id", "status", "type"),
+        Index("ix_jobs_batch", "batch_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[str] = mapped_column(String(64), nullable=False)
     episode_id: Mapped[int] = mapped_column(Integer, nullable=True)
     shot_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    batch_id: Mapped[int] = mapped_column(Integer, nullable=True)
     type: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     progress: Mapped[int] = mapped_column(Integer, default=0)
@@ -44,6 +47,7 @@ class Job(Base):
     priority: Mapped[int] = mapped_column(Integer, default=0)
     idempotency_key: Mapped[str] = mapped_column(String(512), nullable=False)
     provider_task_id: Mapped[str] = mapped_column(String(128), nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
     checkpoint: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
     updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
@@ -76,6 +80,7 @@ class Shot(Base):
     __tablename__ = "shots"
     __table_args__ = (
         Index("ix_shots_project_episode", "project_id", "episode_id", "shot_no"),
+        Index("ix_shots_project_status", "project_id", "status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -113,6 +118,9 @@ class Candidate(Base):
 class Script(Base):
     """剧本（M2）：Step Outline 场次 + 结构校验状态。"""
     __tablename__ = "scripts"
+    __table_args__ = (
+        Index("ix_scripts_project_ep", "project_id", "episode_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -169,6 +177,8 @@ class UsageLog(Base):
     __table_args__ = (
         Index("ix_usage_logs_project", "project_id"),
         Index("ix_usage_logs_kind", "kind"),
+        Index("ix_usage_logs_project_kind_status", "project_id", "kind", "status"),
+        Index("ix_usage_logs_project_ep", "project_id", "episode_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -448,6 +458,110 @@ class Outbox(Base):
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
 
+class EpisodePlan(Base):
+    """500 集长篇工业化分季规划（每集精确字节区间 + 10 集 Arc 映射 + 留存/QC/成片状态）。"""
+    __tablename__ = "episode_plans"
+    __table_args__ = (
+        UniqueConstraint("project_id", "episode_no", name="uq_episode_plan_proj_ep"),
+        Index("ix_episode_plans_proj_arc", "project_id", "arc_no", "episode_no"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    episode_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    arc_no: Mapped[int] = mapped_column(Integer, default=1)
+    beat_role: Mapped[str] = mapped_column(String(32), default="escalate")
+    title: Mapped[str] = mapped_column(String(160), default="")
+    chapter_range: Mapped[str] = mapped_column(String(128), default="")
+    char_start: Mapped[int] = mapped_column(Integer, default=0)
+    char_end: Mapped[int] = mapped_column(Integer, default=0)
+    char_count: Mapped[int] = mapped_column(Integer, default=0)
+    target_seconds: Mapped[int] = mapped_column(Integer, default=180)
+    status: Mapped[str] = mapped_column(String(24), default="planned")  # planned/scripted/storyboarded/composed/failed
+    retention_score: Mapped[float] = mapped_column(Float, nullable=True)
+    qc_ok: Mapped[bool] = mapped_column(nullable=True)
+    composed_url: Mapped[str] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class BatchRun(Base):
+    """500 集长篇可恢复批次生产台账（支持断点续跑、预算熔断、暂停/取消）。"""
+    __tablename__ = "batch_runs"
+    __table_args__ = (Index("ix_batch_runs_project", "project_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    ep_start: Mapped[int] = mapped_column(Integer, default=1)
+    ep_end: Mapped[int] = mapped_column(Integer, default=10)
+    stages: Mapped[dict] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="running")  # running/paused/budget_paused/completed/cancelled/failed
+    budget_cap_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    spent_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    completed_eps: Mapped[int] = mapped_column(Integer, default=0)
+    failed_eps: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_eps: Mapped[int] = mapped_column(Integer, default=0)
+    current_ep: Mapped[int] = mapped_column(Integer, default=0)
+    cursor_state: Mapped[dict] = mapped_column(JSON, default=dict)
+    error_summary: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+def configure_sqlite_pragmas(engine):
+    """为 SQLite 启用 WAL 模式与高并发 PRAGMA，避免 500 集批量写入锁库。"""
+    if engine.dialect.name != "sqlite":
+        return
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, _conn_record):
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA busy_timeout=15000")
+            cur.execute("PRAGMA cache_size=-64000")
+            cur.execute("PRAGMA temp_store=MEMORY")
+        finally:
+            cur.close()
+
+
+def ensure_schema_upgrades(engine):
+    """幂等在线补齐新增列与复合索引（兼容既有 PG/SQLite 数据库，零数据丢失）。"""
+    from sqlalchemy import inspect as _sa_inspect, text as _sa_text
+
+    Base.metadata.create_all(engine)
+    insp = _sa_inspect(engine)
+    dialect = engine.dialect.name
+    json_sql = "JSONB" if dialect == "postgresql" else "TEXT"
+
+    with engine.begin() as conn:
+        if insp.has_table("jobs"):
+            cols = {c["name"] for c in insp.get_columns("jobs")}
+            if "batch_id" not in cols:
+                conn.execute(_sa_text("ALTER TABLE jobs ADD COLUMN batch_id INTEGER"))
+            if "payload" not in cols:
+                conn.execute(_sa_text("ALTER TABLE jobs ADD COLUMN payload %s" % json_sql))
+
+        ddl_indexes = [
+            "CREATE INDEX IF NOT EXISTS ix_jobs_project_status_type ON jobs (project_id, status, type)",
+            "CREATE INDEX IF NOT EXISTS ix_jobs_batch ON jobs (batch_id)",
+            "CREATE INDEX IF NOT EXISTS ix_shots_project_status ON shots (project_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_scripts_project_ep ON scripts (project_id, episode_id)",
+            "CREATE INDEX IF NOT EXISTS ix_usage_logs_project_kind_status ON usage_logs (project_id, kind, status)",
+            "CREATE INDEX IF NOT EXISTS ix_usage_logs_project_ep ON usage_logs (project_id, episode_id)",
+            "CREATE INDEX IF NOT EXISTS ix_episode_plans_proj_arc ON episode_plans (project_id, arc_no, episode_no)",
+            "CREATE INDEX IF NOT EXISTS ix_batch_runs_project ON batch_runs (project_id)",
+        ]
+        for stmt in ddl_indexes:
+            try:
+                conn.execute(_sa_text(stmt))
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class QueueError(Exception):
     """队列持久化操作非法。"""
 
@@ -476,15 +590,36 @@ class SqlQueue:
     def claim(self, now=0):
         from sqlalchemy import select
         with self.session_factory() as s:
-            row = s.scalars(select(Job).where(
-                Job.status == "queued", Job.available_at <= now)
-                .order_by(Job.priority.desc(), Job.id.asc()).limit(1)).first()
+            q = (select(Job).where(Job.status == "queued", Job.available_at <= now)
+                 .order_by(Job.priority.desc(), Job.id.asc()).limit(1))
+            if s.bind is not None and s.bind.dialect.name == "postgresql":
+                q = q.with_for_update(skip_locked=True)
+            row = s.scalars(q).first()
             if row is None:
                 return None
             row.status = "running"
             row.attempts += 1
             row.lease_epoch += 1
             row.locked_until = now + self.lease_sec
+            s.commit()
+            return row
+
+    def retry(self, job_id, epoch, delay_sec=0, now=0, error_class=None, error_code=None):
+        """将瞬态失败任务放回队列或耗尽终态（fail-closed fencing）。"""
+        with self.session_factory() as s:
+            row = self._fenced(s, job_id, epoch)
+            if error_class:
+                row.error_class = error_class
+            if error_code:
+                row.error_code = error_code
+            if row.attempts < row.attempt_limit + 1:
+                row.status = "queued"
+                row.available_at = int(now) + max(0, int(delay_sec))
+                row.locked_until = None
+                row.lease_epoch += 1
+            else:
+                row.status = "retry_exhausted"
+                row.locked_until = None
             s.commit()
             return row
 

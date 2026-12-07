@@ -83,14 +83,39 @@ function skeleton(n) {
     <div class="view"><div class="skeleton" style="width:120px;height:16px"></div>
     <div class="cards">${Array.from({length: n || 6}, () => '<div class="skeleton card"></div>').join("")}</div></div>`;
 }
+const _THEME_MQ = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+function resolvedTheme(mode) {
+  const m = mode || localStorage.getItem("aado_theme") || "light";
+  if (m === "system") return (_THEME_MQ && _THEME_MQ.matches) ? "dark" : "light";
+  return m === "dark" ? "dark" : "light";
+}
 function applyTheme() {
-  const t = localStorage.getItem("aado_theme") || "light";
-  document.body.classList.toggle("dark", t === "dark");
+  const mode = localStorage.getItem("aado_theme") || "light";
+  const eff = resolvedTheme(mode);
+  document.body.classList.toggle("dark", eff === "dark");
+  document.documentElement.dataset.themeMode = mode;
+  const tb = $("#side_theme_btn");
+  if (tb) {
+    tb.innerHTML = ico(eff === "dark" ? "sun" : "moon");
+    tb.title = eff === "dark" ? "切换到浅色主题" : "切换到深色主题";
+  }
+}
+if (_THEME_MQ && _THEME_MQ.addEventListener) {
+  _THEME_MQ.addEventListener("change", () => {
+    if ((localStorage.getItem("aado_theme") || "light") === "system") applyTheme();
+  });
+}
+function setTheme(mode) {
+  const m = ["light", "dark", "system"].includes(mode) ? mode : "light";
+  localStorage.setItem("aado_theme", m);
+  applyTheme();
+  const lbl = { light: "浅色 Light", dark: "深色 Dark", system: "跟随系统 System" }[m];
+  toast("外观主题已切换：" + lbl);
+  if (window._CURRENT_VIEW === "settings") renderSettingsView();
 }
 function toggleTheme() {
-  const t = (localStorage.getItem("aado_theme") === "dark") ? "light" : "dark";
-  localStorage.setItem("aado_theme", t); applyTheme();
-  toast("主题：" + (t === "dark" ? "深色" : "浅色"));
+  const cur = resolvedTheme();
+  setTheme(cur === "dark" ? "light" : "dark");
 }
 document.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && (e.key === "k" || e.key === "K")) { e.preventDefault(); openCommand(); return; }
@@ -126,21 +151,60 @@ function toast(msg) {
 /* ---------- 鉴权 ---------- */
 function logout() { localStorage.removeItem(TK); renderLogin(); }
 function renderLogin() {
-  document.body.innerHTML = `<div class="login-wrap"><form class="login-card" id="lf">
-    <div class="brand"><div class="mark">${ico("film")}</div><div><div class="name">AADO</div>
-      <div class="sub">AI Drama Odyssey</div></div></div>
-    <div style="display:flex;flex-direction:column;gap:12px">
-      <input name="username" placeholder="用户名" value="admin">
-      <input name="password" type="password" placeholder="密码" autofocus>
-      <button class="btn" type="submit">登 录</button>
-      <div id="lerr" class="muted hide" style="color:var(--bad);font-size:var(--fs-sm)"></div>
-    </div></form></div>`;
+  applyTheme();
+  const isDark = resolvedTheme() === "dark";
+  document.body.innerHTML = `<div class="login-split">
+    <section class="login-hero">
+      <div class="brand"><div class="mark">${ico("film")}</div>
+        <div><div class="name">AADO Studio</div><div class="sub">AMATEUR AI DRAMA ODYSSEY</div></div></div>
+      <div>
+        <h1>从十万字长篇小说<br>到 500 集电影级竖屏短剧</h1>
+        <p style="margin-top:14px">面向商业爆款与工业长篇的下一代 AI 制片工作台：确定性分季规划、AI 导演连续分镜、五维商业留存打分与四轨电影声画合成一体化闭环。</p>
+        <div class="login-hero-list">
+          <div class="login-hero-item">${ico("sparkle")}<span>黄金 3 秒开炸 + 五维留存评分 + 强断章卡点引擎</span></div>
+          <div class="login-hero-item">${ico("shield")}<span>Show Bible 画风母锁 · 场景锚点 · Q1–Q6 成本止血门禁</span></div>
+          <div class="login-hero-item">${ico("layers")}<span>20 万字 → 500 集 Arc 编排 · O(1) 滚动记忆 · 预算熔断续跑</span></div>
+        </div>
+      </div>
+      <div class="muted" style="font-size:var(--fs-meta)">AADO Industrial Short-Drama Pipeline · 24fps · 4-Track Mastering</div>
+    </section>
+    <section class="login-panel">
+      <button class="icon-btn" id="login_theme_btn" style="position:absolute;top:20px;right:20px" title="切换深浅色主题" onclick="toggleTheme();renderLogin()">${ico(isDark ? "sun" : "moon")}</button>
+      <form class="login-card" id="lf">
+        <div style="margin-bottom:24px">
+          <h2 style="margin:0 0 6px;font-size:20px;letter-spacing:-.02em">登录制片工作台</h2>
+          <p class="muted" style="margin:0;font-size:var(--fs-sm)">输入团队账号以进入项目、资产库与 500 集生产控制台</p>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <label class="fld"><small>用户名</small><input name="username" placeholder="请输入用户名" value="admin" autocomplete="username" required></label>
+          <label class="fld"><small>密码</small>
+            <div style="position:relative;display:flex;align-items:center">
+              <input name="password" id="lf_pw" type="password" placeholder="请输入密码" autofocus autocomplete="current-password" required style="padding-right:38px">
+              <button type="button" class="icon-btn" id="lf_eye" style="position:absolute;right:4px;border:0;background:transparent" title="显示/隐藏密码">${ico("eye")}</button>
+            </div>
+          </label>
+          <div id="lerr" class="hide" style="padding:8px 10px;border-radius:var(--radius-sm);background:var(--bad-soft);border:1px solid var(--bad-line);color:var(--bad);font-size:var(--fs-sm)"></div>
+          <button class="btn" type="submit" style="width:100%;height:38px;margin-top:4px">进入工作台</button>
+        </div>
+      </form>
+    </section>
+  </div>`;
+  const eye = $("#lf_eye"), pw = $("#lf_pw");
+  if (eye && pw) eye.onclick = () => { pw.type = pw.type === "password" ? "text" : "password"; };
   $("#lf").onsubmit = async e => {
     e.preventDefault(); const f = new FormData(e.target);
-    const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: f.get("username"), password: f.get("password") }) });
-    if (r.ok) { const d = await r.json(); localStorage.setItem(TK, d.token); boot(); }
-    else { const x = $("#lerr"); x.classList.remove("hide"); x.textContent = "用户名或密码错误"; }
+    const btn = e.target.querySelector("button[type=submit]");
+    const err = $("#lerr");
+    if (err) err.classList.add("hide");
+    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="spin"></span>正在验证…`; }
+    try {
+      const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: f.get("username"), password: f.get("password") }) });
+      if (r.ok) { const d = await r.json(); localStorage.setItem(TK, d.token); boot(); }
+      else { if (err) { err.classList.remove("hide"); err.textContent = "用户名或密码错误，请重试"; } }
+    } finally {
+      if (btn && $("#lf")) { btn.disabled = false; btn.textContent = "进入工作台"; }
+    }
   };
 }
 
@@ -177,6 +241,11 @@ const ICONS = {
   inbox:'<path d="M3 12h5l1.5 3h5L16 12h5"/><path d="M4 5h16l1 7v6H3v-6z"/>',
   route:'<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h5a4 4 0 0 1 4 4v5.5"/>',
   cap:'<path d="M3 8.5 12 4l9 4.5-9 4.5z"/><path d="M7 11v5c0 1.5 2.2 3 5 3s5-1.5 5-3v-5"/><path d="M21 9.5V15"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>',
+  moon:'<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+  monitor:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  logout:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+  eye:'<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
 };
 function ico(name, cls) {
   const p = ICONS[name] || ICONS.box;
@@ -200,13 +269,32 @@ function shell(active) {
           <div class="nav-label">${sec}</div>
           ${items.map(([id, l, ic]) => `<div class="nav-item ${id === active ? "on" : ""}" data-go="${id}">${ico(ic)}<span>${l}</span></div>`).join("")}
         </div>`).join("")}</nav>
-        <div class="side-foot"><div class="dotline"><i class="dot ok"></i>服务运行中</div>
-          <div>好莱坞级 AI 短剧流水线</div></div>
+        <div class="side-foot">
+          <div class="dotline" style="margin-bottom:8px"><i class="dot ok"></i><span>引擎在线 · 4轨母版</span></div>
+          <div class="side-foot-user">
+            <button type="button" class="side-user-btn" onclick="go('settings')" title="账户与外观设置">
+              <span class="avatar" id="side_av">A</span>
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                <b id="side_uname" style="display:block;font-size:var(--fs-sm);color:var(--ink);font-weight:500">admin</b>
+                <span id="side_urole" style="display:block;font-size:11px;color:var(--dim)">制片工作台</span>
+              </span>
+            </button>
+            <button type="button" class="icon-btn" id="side_theme_btn" onclick="toggleTheme()" title="切换深浅色主题">${ico(resolvedTheme() === "dark" ? "sun" : "moon")}</button>
+          </div>
+        </div>
       </aside>
       <div class="main" id="main"></div>`;
     sb = $("#sidebar");
     main = $("#main");
     $$("#sidebar [data-go]").forEach(el => el.onclick = () => go(el.dataset.go));
+    api("/api/auth/me").then(me => {
+      if (!me) return;
+      window._ME = me;
+      const un = $("#side_uname"), ur = $("#side_urole"), av = $("#side_av");
+      if (un) un.textContent = me.username || "admin";
+      if (ur) ur.textContent = me.role_label || me.role || "制片工作台";
+      if (av) av.textContent = String(me.username || "A").slice(0, 1).toUpperCase();
+    }).catch(() => {});
   } else {
     $$(".modal").forEach(m => m.remove());
     sb.classList.remove("open");
@@ -406,8 +494,9 @@ window.addEventListener("hashchange", () => {
   retry().catch(viewError);
 });
 
-/* ---------- 概览 ---------- */
+/* ---------- 概览（现代制片指挥台） ---------- */
 async function viewOverview() {
+  window._CURRENT_VIEW = "overview";
   const [cfg, d, us] = await Promise.all([
     api("/api/models/config"),
     api("/api/dramas?limit=6&offset=0&sort=id"),
@@ -415,31 +504,58 @@ async function viewOverview() {
   ]);
   const projs = d.items || [];
   const projTotal = d.total || 0;
-  const configured = cfg.available.length;
+  const configured = (cfg.available || []).length;
   setMain({
     title: "概览",
+    top: `<div class="right">
+      <button class="btn ghost sm" onclick="go('models')">${ico("sliders")} 模型与预算</button>
+      <button class="btn sm" onclick="go('new-project')">${ico("plus")} 新建短剧项目</button>
+    </div>`,
     body: `
     <div class="stats">
-      <div class="stat"><div class="k">${projTotal}</div><div class="l">项目总数 · ${configured} 类模型生效</div></div>
-      <div class="stat"><div class="k">${fmtTokens(us.total_tokens || 0)}</div><div class="l">全站百炼总 Token（入 ${fmtTokens(us.prompt_tokens || 0)} / 出 ${fmtTokens(us.completion_tokens || 0)}）</div></div>
-      <div class="stat"><div class="k">${us.cache_hit_rate || 0}%</div><div class="l">缓存命中率（省 ${fmtTokens(us.cached_tokens || 0)} Token）</div></div>
-      <div class="stat"><div class="k">${us.image_count || 0} 张 / ${us.video_seconds || 0}s</div><div class="l">真实生图 / 视频 · ${us.calls || 0} 次实调</div></div>
+      <div class="stat"><div class="k">${projTotal}</div><div class="l">制片项目 · ${configured}/6 类模型已就绪</div></div>
+      <div class="stat"><div class="k">${fmtTokens(us.total_tokens || 0)}</div><div class="l">全站模型 Token（入 ${fmtTokens(us.prompt_tokens || 0)} / 出 ${fmtTokens(us.completion_tokens || 0)}）</div></div>
+      <div class="stat"><div class="k">${us.cache_hit_rate || 0}%</div><div class="l">前缀缓存命中率（省 ${fmtTokens(us.cached_tokens || 0)} Token）</div></div>
+      <div class="stat"><div class="k">${us.image_count || 0} 图 · ${us.video_seconds || 0}s</div><div class="l">真实媒体产出 · ${us.calls || 0} 次实调</div></div>
     </div>
-    <h2>制作流程</h2>
-    <div class="card">
-      ${SEGMENTS.map(([seg, mods]) => `<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)">
-        <div style="flex:0 0 150px;font-size:var(--fs-sm);color:var(--accent)">${seg}</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">${mods.map(m => {
-          const meta = STAGES.find(x => x[0] === m) || ["", m, ""];
-          return `<span class="pill" style="font-size:var(--fs-meta)">${meta[1]}</span>`; }).join("")}</div></div>`).join("")}
-    </div>
-    <h2>最近项目</h2>
-    ${projs.length ? projectTable(projs.slice(0, 6))
-      : `<div class="card empty">${ico("film")}<div>还没有项目</div>
-        <div class="muted" style="font-size:var(--fs-sm);margin-top:6px">30 秒体验：一键创建示例项目并跑完 19 阶段</div>
-        <div style="margin-top:14px"><button class="btn" onclick="seedDemo()">创建示例项目</button>
-        <button class="linkbtn" style="margin-left:14px" onclick="go('projects')">手动立项</button></div></div>`}`,
-  });
+    <div class="dash-grid">
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+          <h2 style="margin:0">最近项目</h2>
+          <button class="linkbtn" onclick="go('projects')">查看全部 →</button>
+        </div>
+        ${projs.length ? projectTable(projs.slice(0, 6))
+          : `<div class="card empty">${ico("film")}<div>还没有制片项目</div>
+            <div class="muted" style="font-size:var(--fs-sm);margin-top:6px">支持原创立项或导入 10–20 万字长篇小说 TXT 一键规划 500 集</div>
+            <div style="margin-top:14px;display:flex;gap:8px;justify-content:center">
+              <button class="btn" onclick="go('new-project')">立即立项</button>
+              <button class="btn ghost" onclick="seedDemo()">创建示例项目</button>
+            </div></div>`}
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+            <b style="font-size:var(--fs-h2)">快速制片入口</b>
+            <span class="pill acc">工业版</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <button class="btn" style="width:100%;justify-content:flex-start" onclick="go('new-project')">${ico("plus")} 导入 10–20 万字小说 · 规划 500 集长篇</button>
+            <button class="btn ghost" style="width:100%;justify-content:flex-start" onclick="go('assets')">${ico("layers")} 管理全剧角色圣经与场景锚点资产</button>
+            <button class="btn ghost" style="width:100%;justify-content:flex-start" onclick="go('playground')">${ico("lab")} 打开试片台快速验证画风与音色</button>
+            <button class="btn ghost" style="width:100%;justify-content:flex-start" onclick="go('settings')">${ico("gear")} 外观主题、账户安全与团队 RBAC</button>
+          </div>
+        </div>
+        <div class="card">
+          <b style="display:block;font-size:var(--fs-h2);margin-bottom:10px">顶流短剧工业工艺内核</b>
+          <div style="display:flex;flex-direction:column;gap:10px;font-size:var(--fs-sm);color:var(--ink-2)">
+            <div style="display:flex;gap:8px;align-items:flex-start">${ico("sparkle")}<div><b style="color:var(--ink)">商业留存闭环</b><div class="muted" style="font-size:12px">黄金 3 秒硬切开炸 · 五维留存打分 ≥72 · 集尾 0.08s 锐利断章</div></div></div>
+            <div style="display:flex;gap:8px;align-items:flex-start">${ico("music")}<div><b style="color:var(--ink)">四轨母版与五情绪光影</b><div class="muted" style="font-size:12px">对白 + 5类环境床 + 5情绪闪避配乐 + 戏剧 SFX + 轻量电影调色</div></div></div>
+            <div style="display:flex;gap:8px;align-items:flex-start">${ico("shield")}<div><b style="color:var(--ink)">500 集 O(1) 规模化生产</b><div class="muted" style="font-size:12px">精准段落切段 · 5 槽位滚动记忆 · 预算硬熔断断点续跑</div></div></div>
+          </div>
+        </div>
+      </div>
+    </div>`,
+  }, true);
 }
 /* ---------- 新手指南 ---------- */
 function guideJump(id) {
@@ -891,15 +1007,25 @@ function projectCreateBody(platformOpts) {
 
       <section class="form-section">
         <div class="section-head"><span class="section-no" id="section_format_no">4</span>
-          <div><h2>分集与画幅</h2><p>按平台与原著规模给出建议，可手动覆盖</p></div></div>
+          <div><h2>分集规模、时长与视觉母锁</h2><p>支持 10–20 万字长篇小说一键设定 100–500 集 × 2–4 分钟商业短剧，可手动覆盖</p></div></div>
         <div class="row2">
           <select name="platform_key" id="pf_platform" onchange="refreshFormatRec()">${platformOpts}</select>
-          <div class="muted" style="font-size:var(--fs-sm);align-self:center">未填字段使用推荐值</div>
+          <select name="init_style_key" id="pf_style_key">
+            <option value="guoman_3d">视觉母锁：国漫 3D 电影 CG（抗撞脸 · 推荐）</option>
+            <option value="stylized_25d">视觉母锁：2.5D 半厚涂电影插画</option>
+            <option value="anime_cyber">视觉母锁：赛博高精二次元</option>
+            <option value="east_asian_original">视觉母锁：东亚原创实拍写实</option>
+          </select>
         </div>
         <div class="rec-box" id="fmtbox"><span class="muted">正在获取分集建议…</span></div>
-        <div class="grid3">
-          <label class="fld"><small>分集数</small><input name="episodes" id="pf_eps" type="number" min="1" max="200" value="6"></label>
-          <label class="fld"><small>每集时长（秒）</small><input name="episode_seconds" id="pf_secs" type="number" min="15" max="2700" step="15" value="1800"></label>
+        <div style="margin:10px 0 4px;font-size:12px;color:var(--dim)">长篇分季快捷档位（点选自动填入集数与建议时长）</div>
+        <div class="tier-grid" id="pf_tier_grid">
+          ${[[20, 120, "试播迷你季"], [60, 120, "标准竖屏季"], [100, 150, "红果百集季"], [300, 180, "十万字大季"], [500, 180, "二十万字500集"]].map(([ep, sec, lbl]) =>
+            `<button type="button" class="tier-btn" data-tier-ep="${ep}" onclick="pickSeasonTier(${ep},${sec})"><b>${ep} 集</b><small>${lbl} · ${Math.round(sec / 60)}分</small></button>`).join("")}
+        </div>
+        <div class="grid3" style="margin-top:10px">
+          <label class="fld"><small>分集数（1–600）</small><input name="episodes" id="pf_eps" type="number" min="1" max="600" value="6"></label>
+          <label class="fld"><small>每集时长（秒 · 推荐 120/180/240）</small><input name="episode_seconds" id="pf_secs" type="number" min="15" max="2700" step="15" value="1800"></label>
           <label class="fld"><small>画幅</small><select name="aspect" id="pf_aspect">
             <option value="9:16">9:16 竖屏</option><option value="16:9">16:9 横屏</option><option value="2.39:1">2.39:1 宽银幕</option></select></label>
         </div>
@@ -925,6 +1051,14 @@ function projectCreateBody(platformOpts) {
     </aside>
   </div>`;
 }
+function pickSeasonTier(ep, sec) {
+  const e = $("#pf_eps"), s = $("#pf_secs"), a = $("#pf_aspect");
+  if (e) e.value = String(ep);
+  if (s) s.value = String(sec);
+  if (a && ep >= 20) a.value = "9:16";
+  $$("#pf_tier_grid .tier-btn").forEach(b => b.classList.toggle("on", Number(b.dataset.tierEp) === ep));
+  updateCreateSummary();
+}
 function wireProjectForm(pf) {
   if (!pf) return;
   const fInput = $("#pf_novel_file");
@@ -949,13 +1083,18 @@ function wireProjectForm(pf) {
     ["episodes", "episode_seconds"].forEach(k => { if (b[k] !== undefined) b[k] = Number(b[k]); });
     const sel = $("#pf_platform");
     b.platform = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : (b.platform_key || "红果漫剧");
+    const initStyleKey = b.init_style_key || "";
+    delete b.init_style_key;
     if (b.source_type === "novel") {
       const nv = window._NOVEL || {};
       b.source_meta = { title: b.title, author: b.author || nv.author || "",
         words_wan: Number(b.words_wan || 0) || null,
         chapters: Number(b.chapters || 0) || null, source_url: b.source_url || "",
-        novel_id: nv.novel_id || null, method: b.source_method || "link" };
+        novel_id: nv.novel_id || null, method: b.source_method || "link",
+        style_key: initStyleKey || "guoman_3d" };
       if (nv.filename) b.source_meta.filename = nv.filename;
+    } else if (initStyleKey) {
+      b.source_meta = { style_key: initStyleKey };
     }
     delete b.author; delete b.words_wan; delete b.chapters; delete b.source_url;
     delete b.source_method;
@@ -1197,11 +1336,14 @@ async function viewProject(id) {
           ${tabBtn("M5 摄影", "视频与配音", "tab_vid_cnt", "")}
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <button class="btn ghost sm" onclick="openBatchStudio(${id})" title="500集分季规划与可恢复批次生产">${ico("layers")} 分季与批次工厂</button>
           <span class="muted" style="font-size:11px;margin-right:2px">全剧：</span>
           ${tabBtn("M3 选角", `角色定妆 <span class="muted" style="font-size:11px">${p.characters_locked || 0}/${p.characters_total || 0}</span>`, "", "")}
           ${tabBtn("M14 成本", `账单与进度 <span class="muted" style="font-size:11px">${pct}%</span>`, "", "")}
         </div>
       </div>
+      <!-- 500 集 Arc 导航条（按 10 集单元高速分页，支持直达跳集与实时状态圆点） -->
+      <div id="arc_nav_bar" class="arc-nav" style="margin-top:10px"></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px solid var(--line);font-size:12px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--dim)">
           <span>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</span>
@@ -1219,6 +1361,7 @@ async function viewProject(id) {
             const info = comp[String(targetEp)];
             return `<button class="btn sm" onclick="jumpToComposedEpisode(${targetEp})" style="padding:4px 10px;font-size:12px">▶ 看第 ${targetEp} 集完整成片（${Math.round(info.duration_sec || 0)}s）</button>`;
           })()}
+          <span id="ep_vid_jump"></span>
           <span class="muted" style="font-size:11px">百炼累计 ${fmtTokens(u.total_tokens || 0)} Token · ${u.image_count || 0} 图 · ${u.video_seconds || 0}s 视频</span>
         </div>
       </div>
@@ -1273,9 +1416,10 @@ async function viewProject(id) {
   // 懒加载模型路由（仅展开时请求，减少切换页面冗余请求）
   const mrEl = $("#modelrouting");
   if (mrEl) mrEl.addEventListener("toggle", () => { if (mrEl.open && !mrEl.dataset.loaded) { mrEl.dataset.loaded = "1"; renderModelRouting(id); } });
-  // 填充当前分集下拉选项明细（每集镜数/场数）
+  // 填充当前分集下拉选项明细与 500 集 Arc 导航条
   loadEpisodeBoard(id);
-  // 异步更新导航栏本集徽标与「立即看视频」快捷入口
+  loadArcNavigator(id, Math.floor((CUR_EP - 1) / 10) + 1);
+  // 异步更新导航栏本集徽标与独立单镜视频快捷入口（绝不覆盖完整成片按钮和 Token 统计）
   api("/api/dramas/" + id + "/shots?episode=" + CUR_EP).then(sh => {
     const gen = sh.filter(x => x.status === "已生成" || x.status === "已选定" || isMediaUrl(x.image_key)).length;
     const vid = sh.filter(x => isMediaUrl((x.continuity || {}).video_url)).length;
@@ -1286,14 +1430,175 @@ async function viewProject(id) {
     if (vidEl) vidEl.innerHTML = vid > 0
       ? `<span class="pill ok" style="font-size:10px;padding:1px 6px">${vid} 视频</span>`
       : `<span style="opacity:.75;font-size:11px">${vid}视频·${aud}配音</span>`;
-    const qj = $("#ep_quick_jump");
-    if (qj && vid > 0 && CUR.stage !== "M5 摄影") {
-      qj.innerHTML = `<button class="btn sm" style="height:26px;font-size:11px" onclick="pickStage('M5 摄影')">▶ 立即看本集 ${vid} 段成片视频</button>`;
+    const vj = $("#ep_vid_jump");
+    if (vj && vid > 0 && CUR.stage !== "M5 摄影") {
+      vj.innerHTML = `<button class="btn ghost sm" style="height:26px;font-size:11px" onclick="pickStage('M5 摄影')">▶ 本集 ${vid} 段视频</button>`;
     }
   }).catch(() => {});
   window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); viewProject(id); };
   replaceHash(hashFor("project", id, CUR.stage));
 }
+async function loadArcNavigator(pid, arcNo) {
+  const bar = $("#arc_nav_bar");
+  if (!bar) return;
+  try {
+    const d = await api(`/api/dramas/${pid}/season/episodes?arc_no=${arcNo}&limit=20&offset=0`);
+    const totalArcs = Math.max(1, Number(d.total_arcs || 1));
+    const curArc = Math.min(totalArcs, Math.max(1, Number(arcNo || 1)));
+    const items = d.items || [];
+    const dotCls = st => st === "composed" ? "composed" : (st === "storyboarded" ? "storyboarded" : (st === "scripted" ? "scripted" : (st === "failed" ? "failed" : "")));
+    bar.innerHTML = `
+      <div class="arc-nav-top">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <button class="btn ghost sm" ${curArc <= 1 ? "disabled" : ""} onclick="loadArcNavigator(${pid},${curArc - 1})">◀ 上一单元</button>
+          <span class="pill acc">第 ${curArc} / ${totalArcs} 单元</span>
+          <button class="btn ghost sm" ${curArc >= totalArcs ? "disabled" : ""} onclick="loadArcNavigator(${pid},${curArc + 1})">下一单元 ▶</button>
+          <span class="muted" style="font-size:11px">${d.planned ? "已规划 " + d.total_episodes + " 集" : "共 " + d.total_episodes + " 集"}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <input id="arc_jump_ep" type="number" min="1" max="${d.total_episodes}" placeholder="跳集 #" style="width:76px;height:28px;font-size:12px" onkeydown="if(event.key==='Enter'){const v=parseInt(this.value,10);if(v>=1&&v<=${d.total_episodes})pickEp(${pid},v);}">
+          <button class="btn ghost sm" onclick="const v=parseInt(($('#arc_jump_ep')||{}).value,10);if(v>=1&&v<=${d.total_episodes})pickEp(${pid},v);else toast('请输入 1–${d.total_episodes} 集号')">直达</button>
+        </div>
+      </div>
+      <div class="arc-pills">
+        ${items.map(it => `<button type="button" class="ep-pill ${Number(it.episode_no) === Number(CUR_EP) ? "on" : ""}" onclick="pickEp(${pid},${it.episode_no})" title="${esc(it.title || "")}${it.chapter_range ? " · " + esc(it.chapter_range) : ""}${it.retention_score ? " · 留存分 " + it.retention_score : ""}">
+          <span class="ep-dot ${dotCls(it.status)}"></span>E${it.episode_no}${it.shots ? `<span class="muted" style="font-size:10px">${it.shots}镜</span>` : ""}
+        </button>`).join("")}
+      </div>`;
+  } catch (e) {
+    bar.innerHTML = "";
+  }
+}
+
+async function openBatchStudio(pid) {
+  const m = document.createElement("div");
+  m.className = "modal";
+  m.id = "batch_studio_modal";
+  m.innerHTML = `<div class="box" style="max-width:740px">
+    <div class="mhead">
+      <h2>500 集工业分季规划 & 可恢复批次工厂</h2>
+      <button class="btn ghost sm" onclick="closeModal()">关闭</button>
+    </div>
+    <div class="mbody" id="batch_studio_body"><div class="muted">加载分季与批次状态中…</div></div>
+  </div>`;
+  document.body.appendChild(m);
+  m.onclick = e => { if (e.target === m) m.remove(); };
+  await refreshBatchStudio(pid);
+}
+
+async function refreshBatchStudio(pid) {
+  const body = $("#batch_studio_body");
+  if (!body) return;
+  const [epData, batData] = await Promise.all([
+    api(`/api/dramas/${pid}/season/episodes?arc_no=1&limit=10`).catch(() => ({ total_episodes: 100, total_arcs: 10, planned: false })),
+    api(`/api/dramas/${pid}/season/batch-runs`).catch(() => ({ items: [] })),
+  ]);
+  const batches = batData.items || [];
+  body.innerHTML = `
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <b>① 0 成本确定性全季规划（10–20 万字 → 1–500 集精准段落切分）</b>
+        <span class="pill ${epData.planned ? "ok" : ""}">${epData.planned ? `已规划 ${epData.total_episodes} 集 · ${epData.total_arcs} 单元` : "未规划"}</span>
+      </div>
+      <div class="grid3">
+        <label class="fld"><small>全季目标集数（1–600）</small><input id="bs_total_eps" type="number" min="1" max="600" value="${epData.total_episodes || 100}"></label>
+        <label class="fld"><small>单集目标时长（秒）</small><select id="bs_ep_sec">
+          <option value="120">120 秒（2 分钟）</option>
+          <option value="180" selected>180 秒（3 分钟 · 推荐）</option>
+          <option value="240">240 秒（4 分钟）</option>
+        </select></label>
+        <div style="display:flex;align-items:flex-end">
+          <button class="btn" style="width:100%" onclick="runSeasonPlanFromStudio(${pid}, this)">${ico("sparkle")} 生成/更新分季规划</button>
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:14px">
+      <b style="display:block;margin-bottom:10px">② 可恢复批次生产（单批 ≤20 集安全护栏 · 预算硬熔断 · 0 重复续跑）</b>
+      <div class="grid3">
+        <label class="fld"><small>起始集</small><input id="bs_ep_start" type="number" min="1" max="600" value="1"></label>
+        <label class="fld"><small>结束集（每批 ≤20 集）</small><input id="bs_ep_end" type="number" min="1" max="600" value="${Math.min(10, epData.total_episodes || 10)}"></label>
+        <label class="fld"><small>预算硬熔断上限（元 CNY）</small><input id="bs_budget_cap" type="number" min="0" step="0.5" value="10"></label>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="btn ghost sm" onclick="estimateBatchCost(${pid})">先做费用预估（Dry-Run）</button>
+        <button class="btn sm" onclick="launchSeasonBatch(${pid}, this)">${ico("play")} 启动本批剧本+连续分镜</button>
+        <span id="bs_est_out" class="muted" style="font-size:12px"></span>
+      </div>
+    </div>
+    <div>
+      <b style="display:block;margin-bottom:8px;font-size:var(--fs-sm)">最近批次任务（${batches.length}）</b>
+      ${batches.length ? `<div class="table-scroll"><table>
+        <thead><tr><th>批次</th><th>范围</th><th>状态</th><th>进度</th><th>消耗 / 上限</th><th>操作</th></tr></thead>
+        <tbody>${batches.map(b => `<tr>
+          <td>#${b.id}</td>
+          <td>E${b.ep_start}–E${b.ep_end}</td>
+          <td><span class="pill ${b.status === "completed" ? "ok" : (b.status === "budget_paused" || b.status === "paused" ? "gold" : (b.status === "failed" ? "bad" : "acc"))}">${esc(b.status)}</span></td>
+          <td>完成 ${b.completed_eps} · 跳过 ${b.skipped_eps}${b.failed_eps ? ` · 失败 ${b.failed_eps}` : ""}</td>
+          <td>¥${b.spent_cny} / ${b.budget_cap_cny ? "¥" + b.budget_cap_cny : "不限"}</td>
+          <td>${(b.status === "budget_paused" || b.status === "paused") ? `<button class="btn sm" onclick="controlBatch(${pid},${b.id},'resume',${Math.max(20, (b.budget_cap_cny || 0) + 10)})">提额续跑</button>` : ""}
+              ${b.status === "running" ? `<button class="btn ghost sm" onclick="controlBatch(${pid},${b.id},'pause')">暂停</button>` : ""}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>` : `<div class="muted" style="font-size:var(--fs-sm)">尚未运行批次生产任务</div>`}
+    </div>`;
+}
+
+async function runSeasonPlanFromStudio(pid, btn) {
+  const target_episodes = parseInt(($("#bs_total_eps") || {}).value || "100", 10);
+  const target_episode_seconds = parseInt(($("#bs_ep_sec") || {}).value || "180", 10);
+  await withLoading(btn, async () => {
+    const r = await api(`/api/dramas/${pid}/season/plan`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_episodes, target_episode_seconds }),
+    });
+    toast(`已规划 ${r.total_episodes} 集（${r.total_arcs} 单元，0 费用）`);
+    await refreshBatchStudio(pid);
+    loadArcNavigator(pid, 1);
+  });
+}
+
+async function estimateBatchCost(pid) {
+  const ep_start = parseInt(($("#bs_ep_start") || {}).value || "1", 10);
+  const ep_end = parseInt(($("#bs_ep_end") || {}).value || "10", 10);
+  const budget_cap_cny = parseFloat(($("#bs_budget_cap") || {}).value || "10");
+  try {
+    const r = await api(`/api/dramas/${pid}/season/batch-run`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ep_start, ep_end, stages: ["script", "storyboard"], budget_cap_cny, dry_run: true }),
+    });
+    const el = $("#bs_est_out");
+    if (el) el.innerHTML = `预估：<b>${r.total_eps} 集 ≈ ¥${r.estimated_cny}</b>（${r.within_budget ? "在预算内" : "超出当前预算，将自动熔断暂停"}）`;
+  } catch (e) { toast("预估失败：" + e.message); }
+}
+
+async function launchSeasonBatch(pid, btn) {
+  const ep_start = parseInt(($("#bs_ep_start") || {}).value || "1", 10);
+  const ep_end = parseInt(($("#bs_ep_end") || {}).value || "10", 10);
+  const budget_cap_cny = parseFloat(($("#bs_budget_cap") || {}).value || "10");
+  await withLoading(btn, async () => {
+    const r = await api(`/api/dramas/${pid}/season/batch-run`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ ep_start, ep_end, stages: ["script", "storyboard"], budget_cap_cny }),
+    });
+    toast(`批次 #${r.id} 状态：${r.status}（完成 ${r.completed_eps} · 跳过 ${r.skipped_eps} · 消耗 ¥${r.spent_cny}）`);
+    await refreshBatchStudio(pid);
+    loadArcNavigator(pid, Math.floor((ep_start - 1) / 10) + 1);
+  });
+}
+
+async function controlBatch(pid, bid, action, newCap) {
+  try {
+    const r = await api(`/api/dramas/${pid}/season/batch-runs/${bid}/${action}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify(newCap !== undefined ? { budget_cap_cny: newCap } : {}),
+    });
+    toast(`批次 #${bid} 已${action === "resume" ? "续跑完成" : "更新"}：${r.status}`);
+    await refreshBatchStudio(pid);
+    loadArcNavigator(pid, Math.floor((CUR_EP - 1) / 10) + 1);
+  } catch (e) { toast("操作失败：" + e.message); }
+}
+
 const EPBOARD = { project_id: null, page: 1, limit: 30, episodes: 0 };
 async function loadEpisodeBoard(id) {
   const sel = $("#ep_select"); if (!sel) return;
@@ -1529,7 +1834,7 @@ async function renderMediaGallery() {
     ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:18px;border-color:var(--ok);background:linear-gradient(135deg, rgba(16,185,129,.05), rgba(16,185,129,.01) 45%, transparent)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px">
           <div>
-            <b style="display:inline-flex;align-items:center;gap:6px;font-size:15px">${ico("film")} 第 ${CUR_EP} 集完整合成成片 <span class="pill ok" style="font-size:11px;font-weight:500">MP4 成片 · ${composedEp.clips}/${composedEp.total_shots} 镜</span></b>
+            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-h2)">${ico("film")} 第 ${CUR_EP} 集完整合成成片 <span class="pill ok" style="font-size:11px;font-weight:500">MP4 成片 · ${composedEp.clips}/${composedEp.total_shots} 镜</span></b>
             <div class="muted" style="font-size:var(--fs-meta);margin-top:3px">
               时长 ${compDurLabel} · ${compW}×${compH} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 已混入 ${composedEp.voice_clips || 0} 条配音 &amp; 烧录 ${composedEp.subtitle_clips || 0} 句中文字幕 · 合成于 ${esc(composedEp.composed_at || "")}
             </div>
@@ -1607,7 +1912,7 @@ async function renderMediaGallery() {
           <audio id="ep_player_aud" style="display:none"></audio>
           <div id="ep_player_badge" style="position:absolute;top:10px;left:10px;background:rgba(0,0,0,.68);color:#fff;padding:4px 10px;border-radius:999px;font-size:12px;pointer-events:none"></div>
           <div id="ep_player_sub" style="position:absolute;left:12px;right:12px;bottom:46px;text-align:center;pointer-events:none;display:none">
-            <span id="ep_player_sub_txt" style="display:inline-block;background:rgba(0,0,0,.74);color:#fff;padding:6px 14px;border-radius:8px;font-size:15px;font-weight:600;line-height:1.4;max-width:92%;box-shadow:0 2px 10px rgba(0,0,0,.45)"></span>
+            <span id="ep_player_sub_txt" style="display:inline-block;background:rgba(0,0,0,.74);color:#fff;padding:6px 14px;border-radius:8px;font-size:var(--fs-h2);font-weight:600;line-height:1.4;max-width:92%;box-shadow:0 2px 10px rgba(0,0,0,.45)"></span>
           </div>
         </div>
         <div style="display:flex;justify-content:center;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
@@ -1799,7 +2104,7 @@ function epPlayerPlayAll() {
 async function jumpToComposedEpisode(epNo) {
   if (epNo && Number(epNo) !== Number(CUR_EP)) {
     CUR_EP = Number(epNo);
-    const sel = $("#ep_sel");
+    const sel = $("#ep_select");
     if (sel) sel.value = String(CUR_EP);
   }
   await pickStage("M5 摄影");
@@ -1969,26 +2274,30 @@ async function renderStoryboard() {
 }
 async function runDirectorStoryboard() {
   if (!CUR || !CUR.id) return;
-  const ok = await confirmDialog({
-    title: `用 AI 导演连续分镜重排第 ${CUR_EP} 集？`,
-    summary: "由大模型按真实物理时间轴整场连续拆镜，自动绑定多角色、场景锚点、变速时长与转场语义，并执行 Q1–Q6 门禁校验。",
-    impacts: ["将覆盖第 " + CUR_EP + " 集当前分镜表", "消耗少量文本模型 Token（不生图/不生视频）"],
-    confirmText: "开始 AI 导演连续分镜",
-  });
-  if (!ok) return;
-  toast("AI 导演正在按物理时间轴连续拆解第 " + CUR_EP + " 集分镜…", "info");
-  try {
-    const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/director-storyboard", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      timeoutMs: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify({ use_llm: true }),
-    });
-    toast("连续分镜完成：共 " + res.shots + " 镜（Q1–Q6 门禁：" + (res.qc && res.qc.ok ? "全绿通过" : (res.qc.blockers.length + " 项待补全")) + "）", res.qc && res.qc.ok ? "ok" : "info");
-    await renderStoryboard();
-  } catch (e) {
-    toast("AI 导演分镜失败：" + (e.message || e), "bad");
-  }
+  confirmDialog(
+    `用 AI 导演连续分镜重排第 ${CUR_EP} 集？`,
+    "由大模型按真实物理时间轴整场连续拆镜，自动绑定多角色、五维光影脚本、场景锚点、变速时长与转场语义，并执行 Q1–Q6 门禁校验。",
+    async () => {
+      toast("AI 导演正在按物理时间轴连续拆解第 " + CUR_EP + " 集分镜…");
+      try {
+        const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/director-storyboard", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          timeoutMs: API_LONG_TIMEOUT_MS,
+          body: JSON.stringify({ use_llm: true }),
+        });
+        toast("连续分镜完成：共 " + res.shots + " 镜（Q1–Q6 门禁：" + (res.qc && res.qc.ok ? "全绿通过" : (res.qc.blockers.length + " 项待补全")) + "）");
+        await renderStoryboard();
+      } catch (e) {
+        toast("AI 导演分镜失败：" + (e.message || e));
+      }
+    },
+    "开始 AI 导演连续分镜",
+    [
+      "将覆盖第 " + CUR_EP + " 集当前分镜表并生成五维光影与黄金 3 秒钩子。",
+      "消耗少量文本模型 Token（不触发图片/视频付费调用）。",
+    ]
+  );
 }
 function sbCard(s) {
   const sel = SBSEL.has(String(s.id));
@@ -2816,7 +3125,7 @@ async function showScreenplay() {
   if (!box.classList.contains("hide")) { box.classList.add("hide"); return; }
   try { const d = await api("/api/dramas/" + CUR.id + "/screenplay?episode=" + CUR_EP);
     box.classList.remove("hide");
-    box.innerHTML = `<pre style="white-space:pre-wrap;font-family:'Courier New',monospace;font-size:var(--fs-sm);line-height:1.7;color:var(--fg);background:#0a0e15;border:1px solid var(--line);border-radius:10px;padding:16px;max-height:400px;overflow:auto">${esc(d.text)}</pre>`;
+    box.innerHTML = `<pre style="white-space:pre-wrap;font-family:var(--font-mono);font-size:var(--fs-sm);line-height:1.7;color:var(--ink);background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius-md);padding:16px;max-height:400px;overflow:auto">${esc(d.text)}</pre>`;
   } catch (e) { toast("" + e.message); }
 }
 async function aiRewriteEpisode() {
@@ -4599,8 +4908,7 @@ function deleteSettlement(id) {
 const TEAM = { items: [], roles: {}, me: {}, summary: {},
   total: 0, page: 1, pages: 1, limit: 30 };
 async function viewTeam() {
-  TEAM.page = 1;
-  await loadTeam();
+  return viewSettings("team");
 }
 async function loadTeam() {
   try {
@@ -4616,9 +4924,11 @@ async function loadTeam() {
     TEAM.pages = Math.max(1, Math.ceil(TEAM.total / TEAM.limit));
     if (TEAM.page > TEAM.pages) { TEAM.page = TEAM.pages; return loadTeam(); }
   } catch (e) {
-    return setMain({ title: "团队", body: `<div class="card empty">团队数据加载失败：${esc(e.message)}</div>` });
+    toast("团队数据加载失败：" + e.message);
+    return;
   }
-  renderTeam();
+  if (window._CURRENT_VIEW === "settings") renderSettingsView();
+  else renderTeam();
 }
 async function teamGoPage(n) {
   if (n < 1 || n > TEAM.pages || n === TEAM.page) return;
@@ -5203,15 +5513,18 @@ const MODEL_KIND_DUTY = {
   lipsync: "用配音修已生成镜头里的嘴型；只改嘴部区域，不改画面内容与表演。",
 };
 async function viewModels() {
+  window._CURRENT_VIEW = "models";
   try {
-    const [d, me] = await Promise.all([
+    const [d, me, us] = await Promise.all([
       api("/api/models/config"),
       api("/api/auth/me").catch(() => ({})),
+      api("/api/usage/summary").catch(() => ({})),
     ]);
     MODELS.data = d;
     MODELS.me = me || {};
+    MODELS.usage = us || {};
   } catch (e) {
-    return setMain({ title: "模型配置", body: `<div class="card empty">模型配置加载失败：${esc(e.message)}
+    return setMain({ title: "模型与预算", body: `<div class="card empty">模型配置加载失败：${esc(e.message)}
       <div style="margin-top:12px"><button class="btn" onclick="viewModels()">重试</button></div></div>` });
   }
   renderModels();
@@ -5995,9 +6308,16 @@ function renderModels() {
     ? `<div style="margin-top:10px;padding:10px 12px;border:1px solid var(--warn-line);background:var(--warn-soft);border-radius:var(--radius-md);font-size:var(--fs-sm);color:var(--warn);line-height:1.7">
         <b>当前正使用 Token Plan 套餐通道</b>：抵扣套餐 Credits，额度用尽即阻断不自动转按量；按阿里云条款限定在编程/智能体工具中交互式使用，正式批量跑剧建议点下方按量通用方案一键切换。</div>`
     : "";
+  const us = MODELS.usage || {};
+  const usageStrip = `<div class="stats" style="margin-bottom:16px">
+    <div class="stat"><div class="k">${fmtTokens(us.total_tokens || 0)}</div><div class="l">累计实耗 Token（入 ${fmtTokens(us.prompt_tokens || 0)} / 出 ${fmtTokens(us.completion_tokens || 0)}）</div></div>
+    <div class="stat"><div class="k">${us.cache_hit_rate || 0}%</div><div class="l">前缀缓存命中率（节省 ${fmtTokens(us.cached_tokens || 0)} Token）</div></div>
+    <div class="stat"><div class="k">${us.image_count || 0} 张 / ${us.video_seconds || 0}s</div><div class="l">累计出图与视频时长</div></div>
+    <div class="stat"><div class="k">${us.calls || 0}</div><div class="l">供应商真实调用次数</div></div>
+  </div>`;
   const profilesSection = `<div class="card" style="margin-bottom:16px">
     <div class="model-kind-head">
-      <div class="mk-title">${ico("sparkles")}<div><b>密钥与配置方案（1 条管 1 套 Key · 一键整体切换）</b>
+      <div class="mk-title">${ico("sparkle")}<div><b>密钥与配置方案（1 条管 1 套 Key · 一键整体切换）</b>
         <span>每次新建只生成 1 条方案（集中管理 Key、Base URL 与文本/图像/视频/语音模型），不再拆成 4 处分散修改；全局单选生效</span></div></div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <span class="pill ${coreCount === coreKinds.length ? "ok" : "gold"}">核心 ${coreCount}/${coreKinds.length}</span>
@@ -6018,13 +6338,13 @@ function renderModels() {
     </div>
   </div>`;
   setMain({
-    title: "模型配置",
+    title: "模型与预算",
     left: "<button class=\"btn ghost sm\" onclick=\"go('model-guide')\">设置指南</button>",
     top: `<div class="right">
       ${activeProfile ? `<span class="pill ${activeProfile.billing_mode === "token_plan" ? "gold" : "ok"}">当前方案：${esc(activeProfile.name)}</span>` : ""}
       <span class="pill ${coreCount === coreKinds.length ? "ok" : ""}">核心 ${coreCount}/${coreKinds.length}</span>
       <span class="pill">总计 ${available.length}/6 类</span></div>`,
-    body: `${profilesSection}
+    body: `${usageStrip}${profilesSection}
     <details style="margin:18px 0" ${profiles.length ? "" : "open"}>
       <summary style="cursor:pointer;font-weight:600;padding:8px 0">高级：按单类独立配置与混搭（核心 ${coreCount}/3 · 进阶 ${optCount}/3 · 由上方方案统一接管时无需展开）</summary>
       <p class="muted" style="font-size:var(--fs-sm);line-height:1.8;margin:6px 0 12px">
@@ -6053,21 +6373,169 @@ function renderModels() {
   }, true);
 }
 
-/* ---------- 设置与团队 ---------- */
-async function viewSettings() {
-  let me = {};
-  try { me = await api("/api/auth/me"); } catch (e) {}
+/* ---------- 设置与团队（Linear/Vercel 现代双栏 Studio 中心） ---------- */
+let SETTINGS_TAB = "appearance";
+let SETTINGS_STATE = { me: {}, health: null };
+
+async function viewSettings(tab) {
+  window._CURRENT_VIEW = "settings";
+  if (tab && ["appearance", "account", "team", "system"].includes(tab)) SETTINGS_TAB = tab;
+  const [me, health, teamData] = await Promise.all([
+    api("/api/auth/me").catch(() => ({})),
+    fetch("/health").then(r => r.ok ? r.json() : null).catch(() => null),
+    api("/api/team?limit=" + TEAM.limit + "&offset=" + ((TEAM.page - 1) * TEAM.limit)).catch(() => null),
+  ]);
+  SETTINGS_STATE = { me: me || {}, health };
+  if (teamData) {
+    TEAM.items = teamData.items || [];
+    TEAM.total = teamData.total || 0;
+    TEAM.summary = teamData.summary || {};
+    TEAM.roles = teamData.roles || {};
+    TEAM.me = me || {};
+    TEAM.pages = Math.max(1, Math.ceil(TEAM.total / TEAM.limit));
+  }
+  renderSettingsView();
+}
+
+function pickSettingsTab(tab) {
+  SETTINGS_TAB = tab;
+  renderSettingsView();
+}
+
+function renderSettingsView() {
+  const me = SETTINGS_STATE.me || {};
+  const health = SETTINGS_STATE.health;
+  const mode = localStorage.getItem("aado_theme") || "light";
+  const initial = String(me.username || "A").slice(0, 1).toUpperCase();
+  const isAdmin = me.role === "admin";
+  const roleOpts = Object.entries(TEAM.roles || {}).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join("");
+
+  const navItems = [
+    ["appearance", "外观与偏好", "sun"],
+    ["account", "账户与安全", "face"],
+    ["team", "团队与权限", "users"],
+    ["system", "系统与诊断", "pulse"],
+  ];
+
+  const themeCard = (key, label, sub, previewCls) => `
+    <button type="button" class="theme-card ${mode === key ? "on" : ""}" onclick="setTheme('${key}')">
+      <div class="theme-preview ${previewCls}">
+        <div class="tp-side"><i></i><i></i><i></i></div>
+        <div class="tp-main">
+          <div class="tp-bar"><span></span><b></b></div>
+          <div class="tp-cards"><div></div><div></div></div>
+        </div>
+      </div>
+      <div class="theme-card-foot">
+        <div><b>${label}</b><small>${sub}</small></div>
+        ${mode === key ? `<span class="pill acc" style="font-size:10px">${ico("check")}</span>` : ""}
+      </div>
+    </button>`;
+
+  let panelHtml = "";
+  if (SETTINGS_TAB === "appearance") {
+    panelHtml = `
+      <div class="setting-card">
+        <div class="setting-card-head">
+          <div><h3>界面外观主题</h3><p>选择适合当前审片环境的 Studio 视觉模式，自动同步侧栏与预览台</p></div>
+          <span class="pill acc">${{ light: "浅色 Light", dark: "深色 Dark", system: "跟随系统" }[mode] || "浅色"}</span>
+        </div>
+        <div class="theme-cards">
+          ${themeCard("light", "浅色 Studio", "高明度微暖中性灰，适合日间剧本与表格校对", "tp-light")}
+          ${themeCard("dark", "深色 Screening", "专业调色审片暗房灰，突出成片与关键帧色彩", "tp-dark")}
+          ${themeCard("system", "跟随系统", "随操作系统日夜模式自动切换", "tp-sys")}
+        </div>
+      </div>
+      <div class="setting-card">
+        <div class="setting-card-head">
+          <div><h3>效率快捷键</h3><p>全站支持键盘直达操作</p></div>
+        </div>
+        <div class="setting-row"><div><b>全局命令面板</b><small>快速搜索项目、角色与页面</small></div><code>⌘K / Ctrl+K</code></div>
+        <div class="setting-row"><div><b>聚焦列表搜索</b><small>在项目与资产页快速定位</small></div><code>/</code></div>
+        <div class="setting-row"><div><b>关闭当前弹窗</b><small>退出模态框或审片详情</small></div><code>Esc</code></div>
+      </div>`;
+  } else if (SETTINGS_TAB === "account") {
+    panelHtml = `
+      <div class="setting-card">
+        <div class="setting-card-head">
+          <div><h3>个人档案</h3><p>当前登录的工作台身份与 RBAC 角色权限</p></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;padding:6px 0 14px">
+          <div class="avatar lg">${esc(initial)}</div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <b style="font-size:16px">${esc(me.username || "admin")}</b>
+              <span class="pill acc">${esc(me.role_label || me.role || "管理员")}</span>
+              <span class="pill ok">已验证会话</span>
+            </div>
+            <div class="muted" style="font-size:var(--fs-sm);margin-top:4px">拥有权限：${isAdmin ? "全局模型配置、团队管理、全部制片与交付写入" : "项目制片与资产协作权限"}</div>
+          </div>
+        </div>
+        <div class="setting-row"><div><b>会话鉴权方式</b><small>Bearer Token 本地安全存储</small></div><span class="pill">JWT / HMAC</span></div>
+        <div class="setting-row"><div><b>角色边界</b><small>法务角色只读；管理员掌管模型 Key 与成员权限</small></div><span class="muted">${esc(me.role || "admin")}</span></div>
+      </div>
+      <div class="danger-zone">
+        <div class="setting-row" style="border:0;padding:0">
+          <div><b style="color:var(--bad)">退出当前登录</b><small>清除本机 Token 并返回登录页（不会影响云端正在进行的制片数据）</small></div>
+          <button class="btn danger-ghost" onclick="confirmDialog('确认退出登录？','退出后需重新输入用户名与密码进入制片工作台。',()=>logout(),'确认退出')">${ico("logout")} 退出登录</button>
+        </div>
+      </div>`;
+  } else if (SETTINGS_TAB === "team") {
+    panelHtml = `
+      <div class="stats" style="margin-bottom:14px">
+        <div class="stat"><div class="k">${TEAM.total || 0}</div><div class="l">成员总数</div></div>
+        <div class="stat"><div class="k">${(TEAM.summary || {}).active || 0}</div><div class="l">启用中</div></div>
+        <div class="stat"><div class="k">${(TEAM.summary || {}).admins || 0}</div><div class="l">管理员</div></div>
+        <div class="stat"><div class="k">${(TEAM.summary || {}).inactive || 0}</div><div class="l">已停用</div></div>
+      </div>
+      ${isAdmin ? `<div class="setting-card">
+        <div class="setting-card-head"><div><h3>新增团队成员</h3><p>按分工授予制片、导演、编剧、剪辑、QC 或法务角色</p></div></div>
+        <div class="toolbar" style="margin:0">
+          <input id="tm_user" placeholder="用户名" style="max-width:170px">
+          <input id="tm_pass" type="password" placeholder="初始密码（≥6 位）" style="max-width:180px">
+          <select id="tm_role" style="max-width:150px">${roleOpts}</select>
+          <button class="btn sm" onclick="createMember()">${ico("plus")} 添加成员</button>
+        </div>
+      </div>` : ""}
+      <div class="setting-card" style="padding:0;overflow:hidden">
+        <div class="table-scroll"><table>
+          <thead><tr><th>成员</th><th>角色</th><th>状态</th><th>创建时间</th>${isAdmin ? "<th>操作</th>" : ""}</tr></thead>
+          <tbody>${(TEAM.items || []).map(u => `<tr>
+            <td><div style="display:flex;align-items:center;gap:8px">
+              <span class="avatar">${esc(String(u.username || "U").slice(0, 1).toUpperCase())}</span>
+              <span>${esc(u.username)}${u.username === me.username ? ' <span class="pill acc" style="font-size:10px">我</span>' : ""}</span>
+            </div></td>
+            <td><span class="pill ${u.role === "admin" ? "gold" : ""}">${esc(u.role_label || u.role)}</span></td>
+            <td><span class="pill ${u.active ? "ok" : ""}">${u.active ? "启用" : "停用"}</span></td>
+            <td>${esc(fmtDateTime(u.created_at))}</td>
+            ${isAdmin ? `<td><button class="btn ghost sm" onclick="editMember(${u.id})">编辑</button>
+              ${u.username === me.username ? "" : `<button class="btn danger-ghost sm" style="margin-left:4px" onclick="deleteMember(${u.id})">删除</button>`}</td>` : ""}
+          </tr>`).join("") || `<tr><td colspan="5" style="text-align:center;color:var(--dim)">暂无团队成员</td></tr>`}</tbody>
+        </table></div>
+      </div>`;
+  } else {
+    panelHtml = `
+      <div class="setting-card">
+        <div class="setting-card-head">
+          <div><h3>服务健康与 API 诊断</h3><p>实时检测后端引擎、数据库连接与接口文档入口</p></div>
+          <span class="pill ${health && health.status === "ok" ? "ok" : "bad"}">${health && health.status === "ok" ? "运行正常" : "检测异常"}</span>
+        </div>
+        <div class="setting-row"><div><b>健康检查端点</b><small>实时探测 FastAPI 服务与数据库连通性</small></div><a class="btn ghost sm" href="/health" target="_blank">/health ↗</a></div>
+        <div class="setting-row"><div><b>OpenAPI 交互文档</b><small>查看全部 REST 接口契约与在线调试</small></div><a class="btn ghost sm" href="/docs" target="_blank">/docs ↗</a></div>
+        <div class="setting-row"><div><b>短剧工业化内核</b><small>500 集分季规划 · O(1) 滚动记忆 · 五维留存打分 · 四轨母版合成</small></div><span class="pill ok">v2.0 Industrial</span></div>
+      </div>`;
+  }
+
   setMain({
     title: "设置与团队",
-    top: `<div class="right"><button class="btn ghost sm" onclick="go('team')">${ico("users")} 团队成员与权限</button></div>`,
-    body: `<div class="card"><div class="kv">
-        <div class="k">登录账户</div><div>${esc(me.username || "admin")}${me.role_label ? " · " + esc(me.role_label) : ""}</div>
-        <div class="k">团队协作</div><div><button class="btn ghost sm" onclick="go('team')">打开成员与 RBAC 角色管理</button></div>
-        <div class="k">API 文档</div><div><a href="/docs" target="_blank">/docs</a></div>
-        <div class="k">健康检查</div><div><a href="/health" target="_blank">/health</a></div>
-      </div><div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" onclick="toggleTheme()">切换深色 / 浅色</button>
-        <button class="btn ghost" onclick="logout()">退出登录</button></div></div>`,
-  });
+    top: `<div class="right"><span class="pill">${esc(me.username || "admin")} · ${esc(me.role_label || me.role || "管理员")}</span></div>`,
+    body: `<div class="settings-shell">
+      <nav class="settings-nav">
+        ${navItems.map(([k, lbl, ic]) => `<button type="button" class="settings-nav-item ${SETTINGS_TAB === k ? "on" : ""}" onclick="pickSettingsTab('${k}')">${ico(ic)}<span>${lbl}</span></button>`).join("")}
+      </nav>
+      <div class="settings-body">${panelHtml}</div>
+    </div>`,
+  }, true);
 }
 
 /* ---------- 启动 ---------- */

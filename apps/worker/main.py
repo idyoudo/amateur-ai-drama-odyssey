@@ -12,8 +12,9 @@ def build_queue():
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError("缺少 DATABASE_URL（worker 需要真实 PG）")
-    engine = create_engine(url)
-    jobs_db.Base.metadata.create_all(engine)
+    engine = create_engine(url, pool_pre_ping=True)
+    jobs_db.configure_sqlite_pragmas(engine)
+    jobs_db.ensure_schema_upgrades(engine)
     return jobs_db.SqlQueue(sessionmaker(bind=engine, expire_on_commit=False))
 
 
@@ -38,10 +39,17 @@ def main():
     queue = build_queue()
     worker = Worker(queue)
     poll_ms = float(os.environ.get("WORKER_POLL_MS", "5000"))
+    last_reclaim = 0
     print("worker started (poll %dms)" % poll_ms, flush=True)
     while True:
+        now = int(time.time())
+        if now - last_reclaim >= 30:
+            reclaimed = queue.reclaim_stale(now)
+            if reclaimed:
+                print("reclaimed stale jobs=%s" % reclaimed, flush=True)
+            last_reclaim = now
         handler = handlers.make_handler(load_config(queue.session_factory))
-        job = worker.run_once(handler)
+        job = worker.run_once(handler, now=now)
         if job is None:
             time.sleep(poll_ms / 1000.0)
         else:
