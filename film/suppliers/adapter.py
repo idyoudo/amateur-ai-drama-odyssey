@@ -54,7 +54,17 @@ def make_adapter(kind, kind_cfg):
     if kind == "tts":
         return adapters.DashScopeTTSProvider(key, url, model) if is_ds else adapters.OpenAICompatTTS(key, url, model)
     if kind == "video":
-        return adapters.DashScopeVideoProvider(key, url, model) if is_ds else adapters.AsyncVideoProvider(key, url, model)
+        if is_ds:
+            return adapters.DashScopeVideoProvider(key, url, model)
+        if adapters.is_volcengine_ark_url(url, model):
+            return adapters.VolcengineSeedanceProvider(key, url, model)
+        if adapters.is_kling_url(url, model):
+            return adapters.KlingVideoProvider(key, url, model)
+        if adapters.is_vidu_url(url, model):
+            return adapters.ViduVideoProvider(key, url, model)
+        if adapters.is_google_veo_url(url, model):
+            return adapters.GoogleVeoProvider(key, url, model)
+        return adapters.AsyncVideoProvider(key, url, model)
     if kind == "music":
         return adapters.AsyncTaskProvider(key, url, model, kind="music", create_path="/music/generations")
     if kind == "lipsync":

@@ -127,6 +127,56 @@ check("Profile 校验：合法配置通过",
       sup_config.validate_profile({"name": "p1", "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
                                    "models": {"text": "qwen4-max", "video": "wan3.0-video"}}) == [])
 
+# 商业顶流视频模型适配器自动分发（Seedance / Kling / Vidu / Veo / DashScope）+ 混编路由
+from film.suppliers import adapters as sup_adapters
+
+check("火山方舟自动分发 VolcengineSeedanceProvider",
+      isinstance(adapter.make_adapter("video", {
+          "model": "doubao-seedance-2-0-pro", "api_key": "k",
+          "api_url": "https://ark.cn-beijing.volces.com/api/v3"}), sup_adapters.VolcengineSeedanceProvider))
+check("可灵自动分发 KlingVideoProvider",
+      isinstance(adapter.make_adapter("video", {
+          "model": "kling-v3", "api_key": "ak123:sk456",
+          "api_url": "https://api-beijing.klingai.com/v1"}), sup_adapters.KlingVideoProvider))
+check("可灵 AK:SK 自动签出三段式 JWT",
+      len(sup_adapters._make_kling_jwt("ak123:sk456").split(".")) == 3)
+check("生数 Vidu 自动分发 ViduVideoProvider",
+      isinstance(adapter.make_adapter("video", {
+          "model": "viduq2-pro", "api_key": "vidu-token",
+          "api_url": "https://api.vidu.cn/ent/v2"}), sup_adapters.ViduVideoProvider))
+check("Google Veo 自动分发 GoogleVeoProvider",
+      isinstance(adapter.make_adapter("video", {
+          "model": "veo-3.1-generate-001", "api_key": "AIza-demo",
+          "api_url": "https://generativelanguage.googleapis.com/v1beta"}), sup_adapters.GoogleVeoProvider))
+check("模板含可灵与 Vidu",
+      {"volcengine", "kling_official", "vidu_official", "google_gemini"} <= {t["id"] for t in sup_config.PROFILE_TEMPLATES})
+
+check("镜头分类：打斗动作 → action",
+      route.classify_shot_tier({"shot_no": 5, "prompt": "两人在雨夜激烈打斗推搡", "characters": ["甲"]})[0] == "action")
+check("镜头分类：多人同框 → multi_character",
+      route.classify_shot_tier({"shot_no": 6, "prompt": "两人对峙", "characters": ["哈利", "赫敏"]})[0] == "multi_character")
+check("镜头分类：开场第1镜 → dialogue_closeup",
+      route.classify_shot_tier({"shot_no": 1, "size": "WS", "prompt": "城市俯拍", "characters": []})[0] == "dialogue_closeup")
+check("镜头分类：近景台词 → dialogue_closeup",
+      route.classify_shot_tier({"shot_no": 8, "size": "CU", "dialogue": "你骗了我！", "characters": ["甲"]})[0] == "dialogue_closeup")
+check("镜头分类：常规空镜 → standard",
+      route.classify_shot_tier({"shot_no": 9, "size": "WS", "prompt": "夕阳下的街道", "characters": []})[0] == "standard")
+
+_profs_map = {
+    10: {"id": 10, "name": "可灵 Kling 3.0", "base_url": "https://api-beijing.klingai.com/v1",
+         "api_key": "ak:sk", "models": {"video": "kling-v3"}},
+    11: {"id": 11, "name": "空 Key 方案", "base_url": "https://api.vidu.cn/ent/v2",
+         "api_key": "", "models": {"video": "viduq2-pro"}},
+}
+_default_vid = {"model": "wan3.0-video", "api_key": "sk-ws-1", "api_url": "https://dashscope.aliyuncs.com/api/v1", "profile_name": "百炼"}
+_pol_on = {"enabled": True, "tier_profiles": {"action": 10, "multi_character": 11}, "tier_takes": {"action": 2}}
+_r_act = route.resolve_video_route({"shot_no": 4, "prompt": "激烈追逐打斗"}, _default_vid, _pol_on, _profs_map)
+check("混编路由：动作镜命中可灵且抽卡2次",
+      _r_act["routed"] is True and _r_act["video_cfg"]["model"] == "kling-v3" and _r_act["takes"] == 2)
+_r_fb = route.resolve_video_route({"shot_no": 5, "characters": ["甲", "乙"]}, _default_vid, _pol_on, _profs_map)
+check("混编路由：绑定方案缺 Key 自动降级主方案",
+      _r_fb["routed"] is False and _r_fb["fallback"] is True and _r_fb["video_cfg"]["model"] == "wan3.0-video")
+
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)

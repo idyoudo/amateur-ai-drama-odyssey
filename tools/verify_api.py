@@ -335,6 +335,36 @@ client.delete("/api/models/profiles/%d" % _d1["profile"]["id"], headers=H)
 for _left in list(client.get("/api/models/profiles", headers=H).json().get("profiles") or []):
     client.delete("/api/models/profiles/%d" % _left["id"], headers=H)
 
+# 按镜头混编路由策略 + 项目预算护栏
+_rp_get = client.get("/api/models/routing-policy", headers=H)
+check("获取全局混编路由策略", _rp_get.status_code == 200 and len(_rp_get.json().get("tiers") or []) == 4)
+_rp_put = client.put("/api/models/routing-policy", headers=H, json={
+    "enabled": True, "budget_cap_cny": 3200, "warn_pct": 75, "hard_stop": True,
+    "tier_takes": {"action": 2, "dialogue_closeup": 2},
+})
+check("保存全局混编策略与预算护栏",
+      _rp_put.status_code == 200 and _rp_put.json()["policy"]["enabled"] is True
+      and _rp_put.json()["policy"]["budget_cap_cny"] == 3200.0
+      and _rp_put.json()["policy"]["tier_takes"]["action"] == 2)
+_pb_get = client.get("/api/dramas/%d/budget-policy" % pid, headers=H)
+check("项目预算默认继承全局策略",
+      _pb_get.status_code == 200 and _pb_get.json()["policy"]["inherited"] is True
+      and _pb_get.json()["policy"]["budget_cap_cny"] == 3200.0)
+_pb_put = client.put("/api/dramas/%d/budget-policy" % pid, headers=H, json={
+    "enabled": True, "budget_cap_cny": 8888, "warn_pct": 85,
+})
+check("保存项目独立预算策略",
+      _pb_put.status_code == 200 and _pb_put.json()["policy"]["inherited"] is False
+      and _pb_put.json()["policy"]["budget_cap_cny"] == 8888.0)
+_cd = client.get("/api/dramas/%d/cost-dashboard" % pid, headers=H)
+check("成本看板含混编预估与预算策略",
+      _cd.status_code == 200 and "mixed_estimate" in _cd.json()
+      and _cd.json()["budget"]["cap_cny"] == 8888.0)
+_pb_rst = client.put("/api/dramas/%d/budget-policy" % pid, headers=H, json={"reset_to_global": True})
+check("项目预算恢复继承全局",
+      _pb_rst.status_code == 200 and _pb_rst.json()["policy"]["inherited"] is True)
+client.put("/api/models/routing-policy", headers=H, json={"enabled": False, "budget_cap_cny": 5000})
+
 # 项目详情 + 静态资源
 r = client.get("/api/dramas/%d" % pid, headers=H)
 check("项目详情 200", r.status_code == 200 and r.json()["title"] == "回声")

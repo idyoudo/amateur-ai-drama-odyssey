@@ -414,6 +414,23 @@ class ModelProfile(Base):
     updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
 
 
+class RoutingBudgetPolicy(Base):
+    """按镜头混合编队路由与预算护栏策略（scope = 'global' 或 'project:{id}'）。"""
+    __tablename__ = "routing_budget_policies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scope: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, default="global")
+    enabled: Mapped[bool] = mapped_column(default=False)
+    tier_profiles: Mapped[dict] = mapped_column(JSON, default=dict)
+    tier_takes: Mapped[dict] = mapped_column(JSON, default=dict)
+    budget_cap_cny: Mapped[float] = mapped_column(Float, default=5000.0)
+    warn_pct: Mapped[int] = mapped_column(Integer, default=80)
+    hard_stop: Mapped[bool] = mapped_column(default=True)
+    custom_unit_prices: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
 class Run(Base):
     """流水线运行记录（每次 run_pipeline 落一行，供工作台回看）。"""
     __tablename__ = "runs"

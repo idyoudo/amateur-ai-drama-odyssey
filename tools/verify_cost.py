@@ -56,6 +56,35 @@ check("重复登记拒绝", dedup.register_fingerprint(seen, "fp1") is False)
 check("重复检测", dedup.is_duplicate(seen, "fp1") is True)
 check("新指纹非重复", dedup.is_duplicate(seen, "fp2") is False)
 
+# ---------------- 混编模型单价与预算对比 ----------------
+from film.cost import confirm as c6
+
+check("参考单价：Veo > Seedance > Kling > Vidu > Wan",
+      c6.model_video_price_per_sec("veo-3.1-generate-001")
+      > c6.model_video_price_per_sec("doubao-seedance-2-0-pro")
+      > c6.model_video_price_per_sec("kling-v3")
+      > c6.model_video_price_per_sec("viduq2-pro")
+      > c6.model_video_price_per_sec("wan3.0-video"))
+check("自定义单价覆盖生效",
+      abs(c6.model_video_price_per_sec("kling-v3", {"kling-v3": 2.5}) - 2.5) < 1e-9)
+_shots = [
+    {"shot_no": 1, "duration": 5, "size": "CU", "dialogue": "真相只有一个", "characters": ["甲"]},
+    {"shot_no": 2, "duration": 5, "prompt": "雨中激烈打斗", "characters": ["甲"]},
+    {"shot_no": 3, "duration": 5, "size": "WS", "prompt": "空镜街道", "characters": []},
+    {"shot_no": 4, "duration": 5, "size": "WS", "prompt": "空镜大楼", "characters": []},
+]
+_profs = {
+    2: {"id": 2, "name": "可灵", "base_url": "https://api-beijing.klingai.com/v1", "api_key": "k", "models": {"video": "kling-v3"}},
+}
+_est = c6.estimate_mixed_fleet_cost(
+    _shots,
+    {"model": "wan3.0-video", "api_key": "k", "api_url": "https://dashscope.aliyuncs.com/api/v1", "profile_name": "百炼"},
+    {"enabled": True, "tier_profiles": {"action": 2}, "tier_takes": {"action": 1}, "budget_cap_cny": 100.0, "warn_pct": 80},
+    _profs,
+)
+check("混编预估总价正确（15s×1.0 + 5s×1.5 = 22.5）", abs(_est["mixed_total_cny"] - 22.5) < 1e-6)
+check("混编低于全片顶流且预算健康", _est["mixed_total_cny"] < _est["all_premium_cny"] and _est["budget_level"] == "ok")
+
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)
