@@ -29,7 +29,8 @@ const STAGES = [
 const _apiCache = new Map();
 const _apiInflight = new Map();
 const API_TTL_MS = 2500;
-const API_TIMEOUT_MS = 20000;
+const API_TIMEOUT_MS = 25000;
+const API_LONG_TIMEOUT_MS = 240000;
 function apiErrorText(d, status) {
   const det = d && d.detail;
   if (typeof det === "string") return det;
@@ -44,14 +45,17 @@ async function api(path, opt) {
     if (hit && Date.now() - hit.t < API_TTL_MS) return hit.v;
     if (_apiInflight.has(path)) return _apiInflight.get(path);
   }
-  opt.headers = Object.assign({}, opt.headers || {}, hasToken() ? { Authorization: "Bearer " + localStorage.getItem(TK) } : {});
+  const timeoutMs = opt.timeoutMs || (method === "GET" ? API_TIMEOUT_MS : API_LONG_TIMEOUT_MS);
+  const fetchOpt = Object.assign({}, opt);
+  delete fetchOpt.timeoutMs;
+  fetchOpt.headers = Object.assign({}, opt.headers || {}, hasToken() ? { Authorization: "Bearer " + localStorage.getItem(TK) } : {});
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const p = (async () => {
     let r;
-    try { r = await fetch(path, Object.assign({}, opt, { signal: ctrl.signal })); }
+    try { r = await fetch(path, Object.assign({}, fetchOpt, { signal: ctrl.signal })); }
     catch (e) {
-      if (e && e.name === "AbortError") throw new Error("请求超时（" + API_TIMEOUT_MS / 1000 + " 秒），请重试");
+      if (e && e.name === "AbortError") throw new Error("请求超时（" + Math.round(timeoutMs / 1000) + " 秒），请重试");
       throw new Error("网络错误，请检查服务是否运行");
     } finally { clearTimeout(timer); }
     if (r.status === 401) { logout(); throw new Error("未授权"); }
@@ -1072,15 +1076,18 @@ async function viewProject(id) {
   const isEpStage = EP_LINKED_STAGES.has(CUR.stage);
   const globalSteps = [
     { key: "casting", code: "M3", title: "角色定妆", stage: "M3 选角", tip: "整部剧共享角色圣经与定妆照，锁定后跨集防换脸" },
-    { key: "deliver", code: "M14", title: "百炼实测账单与成本", stage: "M14 成本", tip: "整部剧累计 Token、生图张数、视频秒数与预算预警" },
+    { key: "voice_delivery", code: "M14", title: "百炼实测账单与交付", stage: "M14 成本", tip: "整部剧累计 Token、生图/视频消耗与 19 项门禁状态" },
   ];
   const epSteps = [
     { key: "script", no: "①", code: "M2", title: `第 ${CUR_EP} 集剧本`, stage: "M2 剧本", tip: "审阅/编辑本集场次，或点 AI 结合原著精写本集" },
     { key: "keyframes", no: "②", code: "M4", title: `第 ${CUR_EP} 集分镜关键帧`, stage: "M4 分镜", tip: "低成本批量/单镜抽卡选定本集静态关键帧" },
-    { key: "media", no: "③", code: "M5", title: `第 ${CUR_EP} 集视频与配音`, stage: "M5 摄影", tip: "查看本集全部镜头视频进度、播放 MP4/MP3 或生视频" },
+    { key: "video", no: "③", code: "M5", title: `第 ${CUR_EP} 集视频与配音`, stage: "M5 摄影", tip: "查看本集全部镜头视频进度、播放 MP4/MP3 或生视频" },
   ];
   const stByKey = {};
   pStages.forEach(s => { stByKey[s.key] = s; });
+  const nextStageTarget = ((stByKey.script || {}).pct || 0) < 100 ? "M2 剧本"
+    : (((stByKey.casting || {}).pct || 0) < 100 ? "M3 选角"
+      : (((stByKey.keyframes || {}).pct || 0) < 100 ? "M4 分镜" : "M5 摄影"));
   const coreStages = new Set(["M2 剧本", "M3 选角", "M4 分镜", "M5 摄影", "M14 成本"]);
   const openAllStages = !coreStages.has(CUR.stage);
   setMain({
@@ -1104,7 +1111,11 @@ async function viewProject(id) {
       </div>
       <div class="progress" style="height:8px;margin-bottom:10px"><i style="width:${Math.min(100, pct)}%"></i></div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <span style="font-size:var(--fs-sm);color:var(--ink-2)"><b>当前建议：</b>${esc(p.next_step || "先锁定全剧角色定妆，再在下方按集制作剧本→分镜→视频")}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="pill" style="font-size:10px">空闲 · 需你手动点按钮推进（不后台自动扣费）</span>
+          <span style="font-size:var(--fs-sm);color:var(--ink-2)"><b>下一步建议：</b>${esc(p.next_step || "先锁定全剧角色定妆，再在下方按集制作剧本→分镜→视频")}</span>
+          <button class="btn sm" onclick="pickStage('${nextStageTarget}')">前往推进 →</button>
+        </div>
         <span class="muted" style="font-size:var(--fs-micro)">全剧累计：百炼 ${fmtTokens(u.total_tokens || 0)} Token · 生图 ${u.image_count || 0} 张 · 视频 ${u.video_seconds || 0}s · 配音 ${u.audio_chars || 0} 字</span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
@@ -1934,7 +1945,13 @@ async function renderCast() {
   const box = $("#castview"); if (!box) return;
   const chars = await api("/api/dramas/" + CUR.id + "/characters");
   if (!chars.length) { box.innerHTML = `<div class="muted">尚无角色，先运行流水线。</div>`; return; }
-  box.innerHTML = `<div class="muted" style="margin-bottom:12px">角色圣经 + 真实定妆照 = 跨镜头不换脸的唯一视觉锚点；锁定后分镜生图会自动挂载参考图。</div>
+  const pendingChars = chars.filter(c => !/^https?:\/\//i.test(c.portrait_url || ""));
+  const lockedCount = chars.length - pendingChars.length;
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <div class="muted">已定妆 <b>${lockedCount}/${chars.length}</b> 人 · 角色定妆照由你手动触发生成，锁定后分镜生图会自动挂载参考图防换脸。</div>
+      ${pendingChars.length ? `<button class="btn sm" id="btn_cast_batch" onclick="genAllPendingPortraits()">${ico("sparkle")} 一键并发生成剩余 ${pendingChars.length} 名角色定妆照</button>` : `<span class="pill ok">✓ 全部角色已锁定定妆照</span>`}
+    </div>
     ${chars.map(c => {
       const bib = c.bible || {}, per = bib.persona || {}, vis = bib.visual || {};
       const hasImg = /^https?:\/\//i.test(c.portrait_url || "");
@@ -1969,19 +1986,65 @@ async function renderCast() {
         <div class="k">二元清单</div><div>三视图齐备 · 五官一致 · 无真人相似风险 · 嵌入已入库</div>
       </div></div>`;
 }
+async function genAllPendingPortraits() {
+  const chars = await api("/api/dramas/" + CUR.id + "/characters");
+  const pending = chars.filter(c => !/^https?:\/\//i.test(c.portrait_url || ""));
+  if (!pending.length) return toast("所有角色都已有真实定妆照");
+  const names = pending.map(c => c.name).join("、");
+  confirmDialog(
+    `确认一键并发生成 ${pending.length} 名角色的定妆照？`,
+    `待生成角色：${names}`,
+    async () => {
+      const b = $("#btn_cast_batch");
+      const t0 = Date.now();
+      let done = 0;
+      const tick = setInterval(() => {
+        if (b) { b.disabled = true; b.textContent = `并发生成中（${done}/${pending.length} · ${Math.round((Date.now() - t0) / 1000)}s）…`; }
+      }, 500);
+      pending.forEach(c => {
+        const cb = $("#cport_" + c.id);
+        if (cb) { cb.disabled = true; cb.textContent = "定妆生成中…"; }
+      });
+      const res = await Promise.allSettled(pending.map(async c => {
+        await api(`/api/dramas/${CUR.id}/characters/${c.id}/portrait`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ view: "sheet" }), timeoutMs: 240000,
+        });
+        done += 1;
+        const cb = $("#cport_" + c.id);
+        if (cb) cb.textContent = "✓ 已完成";
+      }));
+      clearInterval(tick);
+      const ok = res.filter(r => r.status === "fulfilled").length;
+      const fail = res.length - ok;
+      toast(fail ? `已完成 ${ok} 人，${fail} 人失败（可单独重试）` : `全部 ${ok} 名角色定妆照已生成并锁定！`);
+      viewProject(CUR.id);
+    },
+    `确认并发生成（${pending.length} 张）`,
+    [
+      `<b>调用模型：</b><code>wan2.7-image-pro</code>（消耗 <b>${pending.length} 次</b>生图额度）。`,
+      "<b>并发加速：</b>同时提交全部角色，预计约 <b>35–60 秒</b>全部出图，比逐个点快 3 倍。",
+      "<b>完成后：</b>顶部「角色定妆」进度条会自动刷新到 100%。",
+    ]
+  );
+}
 async function genCharPortrait(charId, charName) {
   confirmDialog(
     `确认为「${charName || "该角色"}」生成真实定妆照？`,
     "将根据角色圣经的外貌与服装锁定词生成基准定妆图，作为全剧跨镜头不换脸的唯一视觉锚点。",
     async () => {
-      const b = $("#cport_" + charId); if (b) { b.disabled = true; b.textContent = "定妆生成中…"; }
+      const b = $("#cport_" + charId);
+      const t0 = Date.now();
+      const tick = setInterval(() => { if (b) { b.disabled = true; b.textContent = "定妆生成中 " + Math.round((Date.now() - t0) / 1000) + "s…"; } }, 500);
       try {
         await api(`/api/dramas/${CUR.id}/characters/${charId}/portrait`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: "sheet" }),
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ view: "sheet" }), timeoutMs: 240000,
         });
+        clearInterval(tick);
         toast("已生成并锁定角色定妆照（后续分镜将自动参考此图）");
-        renderCast();
-      } catch (e) { toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成真实定妆照"; } }
+        viewProject(CUR.id);
+      } catch (e) { clearInterval(tick); toast("" + e.message); if (b) { b.disabled = false; b.textContent = "生成真实定妆照"; } }
     },
     "确认生成定妆照",
     [
