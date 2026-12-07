@@ -1047,7 +1047,12 @@ async function viewProject(id) {
   CUR.spec = p.delivery_spec || {};
   const stages = (run && run.stages) || [];
   const byName = {}; stages.forEach(s => byName[s.stage] = s);
-  if (!CUR.stage || !STAGES.some(s => s[0] === CUR.stage)) CUR.stage = "M2 剧本";
+  const pStages = p.progress_stages || [];
+  const stByKey = {};
+  pStages.forEach(s => { stByKey[s.key] = s; });
+  if (!CUR.stage || !STAGES.some(s => s[0] === CUR.stage)) {
+    CUR.stage = ((stByKey.video || {}).pct || 0) > 0 ? "M5 摄影" : "M2 剧本";
+  }
 
   const stepCard = (name) => {
     const code = (name.match(/^M\d+/) || [""])[0] || name;
@@ -1069,117 +1074,74 @@ async function viewProject(id) {
   const aspect = (p.delivery_spec || {}).master || "";
   const sm = p.source_meta || {};
   const pct = Number(p.progress_pct || 0);
-  const pStages = p.progress_stages || [];
   const u = p.usage || {};
   const srcRow = sm.type === "novel" ? `<div class="k">改编来源</div><div>《${esc(sm.title || p.title)}》${
     sm.author ? " · " + esc(sm.author) : ""}${sm.words_wan ? " · 原作 " + esc(sm.words_wan) + " 万字" : ""}${
     sm.chapters ? " / " + esc(sm.chapters) + " 章" : ""}${sm.filename ? " · " + esc(sm.filename) : ""}</div>`
     : `<div class="k">创作来源</div><div>原创剧本</div>`;
-  const EP_LINKED_STAGES = new Set(["M2 剧本", "M4 分镜", "M5 摄影"]);
-  const isEpStage = EP_LINKED_STAGES.has(CUR.stage);
-  const globalSteps = [
-    { key: "casting", code: "M3", title: "角色定妆", stage: "M3 选角", tip: "整部剧共享角色圣经与定妆照，锁定后跨集防换脸" },
-    { key: "voice_delivery", code: "M14", title: "百炼实测账单与交付", stage: "M14 成本", tip: "整部剧累计 Token、生图/视频消耗与 19 项门禁状态" },
-  ];
-  const epSteps = [
-    { key: "script", no: "①", code: "M2", title: `第 ${CUR_EP} 集剧本`, stage: "M2 剧本", tip: "审阅/编辑本集场次，或点 AI 结合原著精写本集" },
-    { key: "keyframes", no: "②", code: "M4", title: `第 ${CUR_EP} 集分镜关键帧`, stage: "M4 分镜", tip: "低成本批量/单镜抽卡选定本集静态关键帧" },
-    { key: "video", no: "③", code: "M5", title: `第 ${CUR_EP} 集视频与配音`, stage: "M5 摄影", tip: "查看本集全部镜头视频进度、播放 MP4/MP3 或生视频" },
-  ];
-  const stByKey = {};
-  pStages.forEach(s => { stByKey[s.key] = s; });
-  const nextStageTarget = ((stByKey.script || {}).pct || 0) < 100 ? "M2 剧本"
-    : (((stByKey.casting || {}).pct || 0) < 100 ? "M3 选角"
-      : (((stByKey.keyframes || {}).pct || 0) < 100 ? "M4 分镜" : "M5 摄影"));
+
+  const totalEps = Math.max(1, Number(p.episodes || 6));
   const coreStages = new Set(["M2 剧本", "M3 选角", "M4 分镜", "M5 摄影", "M14 成本"]);
   const openAllStages = !coreStages.has(CUR.stage);
+  const tabBtn = (stage, label, badgeId, badgeHtml) => {
+    const on = CUR.stage === stage;
+    return `<button class="btn ${on ? "" : "ghost"} sm" style="gap:6px" onclick="pickStage('${stage}')">${label}${badgeId ? `<span id="${badgeId}">${badgeHtml || ""}</span>` : (badgeHtml || "")}</button>`;
+  };
   setMain({
     title: esc(p.title),
     top: `<div class="right">
-        <button class="btn ghost sm" id="runbtn" title="校验 19 项门禁并同步剧本与分镜（点击后先弹出确认说明）">${ico("play")} 运行流水线</button>
         <button class="btn sm" id="kitbtn" title="免费打包下载当前第 ${CUR_EP} 集剧本、SRT 字幕、已生成图片/视频/配音清单">${ico("download")} 导出第 ${CUR_EP} 集剪辑包</button>
-        <button class="btn ghost sm" id="morebtn" title="项目基础设置、爆款结构体检、营销素材与高级操作">${ico("gear")} 设置与工具</button></div>`,
+        <button class="btn ghost sm" id="runbtn" title="校验 19 项门禁并补齐缺失分集（保护已有真实素材，点击先确认）">${ico("play")} 运行流水线</button>
+        <button class="btn ghost sm" id="morebtn" title="项目设置、结构体检、营销素材与一键全流程">${ico("gear")} 设置与工具</button></div>`,
     body: `
-    <!-- 区域一：整部剧级（全剧共享 · 切集不变） -->
-    <div class="card" style="margin-bottom:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="pill" style="font-size:11px">整部剧 · 全剧共享（切集不变）</span>
-          <b style="font-size:var(--fs-table)">项目综合进度</b>
-          <span class="pill ${pct >= 80 ? "ok" : "gold"}">${pct}%</span>
-          <span class="pill">${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</span>
-          <span class="pill gold">${esc(p.rating || "")} · ${esc(p.genre || "")}</span>
+    <!-- 紧凑业务导航栏：首屏 80% 面积直接留给视频 / 分镜图 / 角色 / 剧本 -->
+    <div class="card" style="padding:12px 14px;margin-bottom:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <button class="btn ghost sm" style="padding:0 8px" ${CUR_EP <= 1 ? "disabled" : ""} onclick="pickEp(${id},${Math.max(1, CUR_EP - 1)})" title="上一集">◀</button>
+          <select id="ep_select" style="height:32px;padding:0 10px;width:auto;min-width:136px;font-size:var(--fs-sm);font-weight:600" onchange="pickEp(${id}, parseInt(this.value, 10))">
+            ${Array.from({ length: totalEps }, (_, i) => i + 1).map(n => `<option value="${n}" ${n === CUR_EP ? "selected" : ""}>第 ${n} 集</option>`).join("")}
+          </select>
+          <button class="btn ghost sm" style="padding:0 8px" ${CUR_EP >= totalEps ? "disabled" : ""} onclick="pickEp(${id},${Math.min(totalEps, CUR_EP + 1)})" title="下一集">▶</button>
+          ${tabBtn("M2 剧本", "剧本", "tab_sc_cnt", "")}
+          ${tabBtn("M4 分镜", "分镜图", "tab_kf_cnt", "")}
+          ${tabBtn("M5 摄影", "视频与配音", "tab_vid_cnt", "")}
         </div>
-        <span class="muted" style="font-size:var(--fs-micro)">创建 ${fmtTime(p.created_at)} · 更新 ${fmtTime(p.updated_at)}${p.last_run_at ? " · 最近运行 " + fmtTime(p.last_run_at) : ""}</span>
-      </div>
-      <div class="progress" style="height:8px;margin-bottom:10px"><i style="width:${Math.min(100, pct)}%"></i></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="pill" style="font-size:10px">空闲 · 需你手动点按钮推进（不后台自动扣费）</span>
-          <span style="font-size:var(--fs-sm);color:var(--ink-2)"><b>下一步建议：</b>${esc(p.next_step || "先锁定全剧角色定妆，再在下方按集制作剧本→分镜→视频")}</span>
-          <button class="btn sm" onclick="pickStage('${nextStageTarget}')">前往推进 →</button>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="muted" style="font-size:11px;margin-right:2px">全剧：</span>
+          ${tabBtn("M3 选角", `角色定妆 <span class="muted" style="font-size:11px">${p.characters_locked || 0}/${p.characters_total || 0}</span>`, "", "")}
+          ${tabBtn("M14 成本", `账单与进度 <span class="muted" style="font-size:11px">${pct}%</span>`, "", "")}
         </div>
-        <span class="muted" style="font-size:var(--fs-micro)">全剧累计：百炼 ${fmtTokens(u.total_tokens || 0)} Token · 生图 ${u.image_count || 0} 张 · 视频 ${u.video_seconds || 0}s · 配音 ${u.audio_chars || 0} 字</span>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
-        ${globalSteps.map(gs => {
-          const st = stByKey[gs.key] || { pct: 0, detail: "0% · 待开始" };
-          const isCur = CUR.stage === gs.stage;
-          return `<div class="card click" style="padding:10px 12px;${isCur ? "border-color:var(--accent);background:var(--surface-3)" : ""}" onclick="pickStage('${gs.stage}')">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-              <b style="font-size:var(--fs-sm)">${gs.code} · ${gs.title}</b>
-              <span class="pill" style="font-size:10px">全剧共享 · ${st.pct}%</span>
-            </div>
-            <div class="progress" style="margin-bottom:5px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
-            <div style="font-size:11px;color:var(--ink-2);margin-bottom:2px">${esc(st.detail)}</div>
-            <div class="muted" style="font-size:11px">${esc(gs.tip)}</div>
-          </div>`;
-        }).join("")}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px solid var(--line);font-size:12px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--dim)">
+          <span>${p.episodes} 集 × ${dur}${aspect ? " · " + esc(aspect) : ""}</span>
+          <span>·</span>
+          <span>全剧进度 <b style="color:var(--ink)">${pct}%</b></span>
+          <span>·</span>
+          <span>${esc(p.next_step || "")}</span>
+        </div>
+        <div id="ep_quick_jump" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="muted" style="font-size:11px">百炼累计 ${fmtTokens(u.total_tokens || 0)} Token · ${u.image_count || 0} 图 · ${u.video_seconds || 0}s 视频</span>
+        </div>
       </div>
     </div>
 
-    ${!isEpStage ? `<div id="stagedetail" style="margin-bottom:18px"></div>` : ""}
+    <!-- 主业务工作区（首屏直出：视频播放器 / 分镜画廊 / 角色定妆照 / 剧本编辑） -->
+    <div id="stagedetail" style="margin-bottom:18px"></div>
 
-    <!-- 区域二：分集制作工作区（本框内全部随点击「第 X 集」实时联动） -->
-    <div style="border:1.5px solid var(--line-strong);border-radius:var(--radius-lg);padding:16px 18px;background:var(--surface);margin-bottom:18px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="pill gold" style="font-size:11px">分集联动区 · 当前第 ${CUR_EP} 集</span>
-          <b style="font-size:var(--fs-table)">单集制作工作台</b>
-          <span class="muted" style="font-size:var(--fs-sm)">点击下方任意集数，本框内的「本集统计 + M2 剧本 + M4 分镜 + M5 视频与配音」会同步切换</span>
-        </div>
-        <button class="btn ghost sm" onclick="downloadProductionKit()">${ico("download")} 导出第 ${CUR_EP} 集剪辑包</button>
-      </div>
-      <div id="epbar" style="margin-bottom:14px"></div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px">
-        ${epSteps.map(es => {
-          const st = stByKey[es.key] || { pct: 0, detail: "0% · 待开始" };
-          const isCur = CUR.stage === es.stage;
-          return `<div class="card click" style="padding:10px 12px;${isCur ? "border-color:var(--accent);background:var(--surface-3)" : ""}" onclick="pickStage('${es.stage}')">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-              <b style="font-size:var(--fs-sm)">${es.no} ${es.code} · ${es.title}</b>
-              <span class="pill ${isCur ? "gold" : ""}" style="font-size:10px">${isCur ? "当前查看" : "联动第 " + CUR_EP + " 集"}</span>
-            </div>
-            <div class="progress" style="margin-bottom:5px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
-            <div class="muted" style="font-size:11px;line-height:1.45">${esc(es.tip)}</div>
-          </div>`;
-        }).join("")}
-      </div>
-      <div class="stats" id="projstats" style="margin-bottom:14px"></div>
-      ${isEpStage ? `<div id="stagedetail"></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:8px 2px">当前上方正在查看全剧共享模块（${esc(CUR.stage)}）；点击上方 ① M2 / ② M4 / ③ M5 卡片或任意集数，即可切回本框查看 <b>第 ${CUR_EP} 集</b> 专属内容。</div>`}
-    </div>
-
-    <!-- 区域三：整部剧高级设置与治理（折叠 · 全剧级，切集不变） -->
-    <details class="params" id="projinfo" style="margin:14px 0">
-      <summary>整部剧概览、百炼累计消耗与交付规格（全剧级 · 切集不变） <span class="muted">· Token ${fmtTokens(u.total_tokens || 0)} · 门禁 ${passed}/${total}</span></summary>
-      <div style="margin-top:12px">
-        <div class="stats" style="margin-bottom:14px">
-          <div class="stat"><div class="k">${fmtTokens(u.total_tokens || 0)}</div><div class="l">全剧百炼总 Token（入 ${fmtTokens(u.prompt_tokens || 0)} / 出 ${fmtTokens(u.completion_tokens || 0)}）</div></div>
-          <div class="stat"><div class="k">${u.cache_hit_rate || 0}%</div><div class="l">全剧提示词缓存命中（省 ${fmtTokens(u.cached_tokens || 0)}）</div></div>
-          <div class="stat"><div class="k">${u.image_count || 0} 张 / ${u.video_seconds || 0}s</div><div class="l">全剧真实生图张数 / 视频秒数</div></div>
-          <div class="stat"><div class="k">${u.calls || 0} 次</div><div class="l">全剧实调次数 · 配音 ${u.audio_chars || 0} 字 · 耗时 ${((u.total_elapsed_ms || 0) / 1000).toFixed(1)}s</div></div>
-        </div>
-        <div class="card">
+    <!-- 底部折叠：项目详情、模型路由与全部 19 个专业治理模块 -->
+    <details class="params" id="projadv" style="margin:14px 0" ${openAllStages ? "open" : ""}>
+      <summary>项目详情、模型路由与全部 19 个专业模块（M1–M19 · 已通过 ${passed}/${total}） <span class="muted">· 高级/审核按需展开</span></summary>
+      <div style="margin-top:14px">
+        <div class="card" style="margin-bottom:14px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px">
+            ${pStages.map(st => `<div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px">
+              <div style="display:flex;justify-content:space-between;font-size:var(--fs-micro);margin-bottom:4px">
+                <b>${esc(st.label)}</b><span>${st.pct}%</span></div>
+              <div class="progress" style="margin-bottom:4px"><i style="width:${Math.min(100, st.pct)}%"></i></div>
+              <div class="muted" style="font-size:11px">${esc(st.detail)}</div></div>`).join("")}
+          </div>
           <div class="kv">
             <div class="k">Logline</div><div>${esc(p.logline)}</div>
             <div class="k">目标平台与分级</div><div>${esc(p.platform || "—")} · ${esc(p.genre || "—")} · ${esc(p.rating || "—")}${p.hit_formula ? " · 推荐配方：" + esc(p.hit_formula) : ""}</div>
@@ -1190,85 +1152,66 @@ async function viewProject(id) {
             <div class="k">流水线门禁</div><div>${run ? `<span class="pill ${run.summary.deliverable ? "ok" : "bad"}">${passed}/${total} 阶段通过 ${run.summary.deliverable ? "· 可交付" : ""}</span>` : `<span class="pill">尚未运行</span>`}</div>
           </div>
         </div>
+        <details class="params" id="modelrouting" style="margin:12px 0">
+          <summary>项目专属模型路由（可选 · 默认已继承全局百炼最强模型）</summary>
+          <div id="mroutebody" style="margin-top:12px">加载中…</div>
+        </details>
+        <div style="margin-top:14px">${stepper}</div>
       </div>
-    </details>
-    <details class="params" id="modelrouting" style="margin:14px 0">
-      <summary>项目专属模型路由（全剧生效 · 高级） <span class="muted">· 默认已继承你配置的百炼最强模型，一般无需修改</span></summary>
-      <div id="mroutebody" style="margin-top:12px">加载中…</div>
-    </details>
-    <details class="params" id="allstages" style="margin:14px 0" ${openAllStages ? "open" : ""}>
-      <summary>专业治理与全部 19 个影视模块（M1–M19 · 全剧门禁） <span class="muted">· 已通过 ${passed}/${total} · 审核/合规/时间线/VFX 按需展开</span></summary>
-      <div style="margin-top:12px">${stepper}</div>
     </details>`,
   }, true);
   $("#runbtn").onclick = () => confirmDialog(
     "确认运行流水线？",
-    "此操作会校验全部 19 项影视交付门禁，并初始化/刷新第 1 集剧本与分镜表。",
+    "此操作会校验全部 19 项影视交付门禁，并补齐缺失分集；已生成真实图片/视频/配音或已 AI 精写的分集将自动受保护不被覆盖。",
     () => runPipeline(id),
     "确认运行",
     [
-      "<b>模型消耗：</b>若关联小说且需要重写第 1 集，将调用 <code>qwen4-max</code>（约耗时 35–45 秒，消耗约 3k–5k Token）。",
-      "<b>安全保护：</b>不会自动生视频或烧生图额度，已锁定的真实角色定妆照会自动保留。",
-      "<b>提示：</b>若你只需精写某一集，建议直接在下方「① 剧本定稿」里点单集 AI 精写。",
+      "<b>安全保护：</b>已有真实定妆照、关键帧、视频与配音的分集不会丢失。",
+      "<b>模型消耗：</b>仅当第 1 集尚未初始化时会调用 <code>qwen4-max</code>（约 3k–5k Token）。",
     ]
   );
   $("#kitbtn").onclick = () => downloadProductionKit();
   $("#morebtn").onclick = () => openProjectTools(p, id);
   renderStageDetail(byName[CUR.stage], CUR.stage);
-  renderModelRouting(id);
-  // 分集看板（每集卡片：镜数 + 集内剧本场数；分集多时按页展示）
+  // 懒加载模型路由（仅展开时请求，减少切换页面冗余请求）
+  const mrEl = $("#modelrouting");
+  if (mrEl) mrEl.addEventListener("toggle", () => { if (mrEl.open && !mrEl.dataset.loaded) { mrEl.dataset.loaded = "1"; renderModelRouting(id); } });
+  // 填充当前分集下拉选项明细（每集镜数/场数）
   loadEpisodeBoard(id);
-  // 制作统计（异步，按当前集联动）
+  // 异步更新导航栏本集徽标与「立即看视频」快捷入口
   api("/api/dramas/" + id + "/shots?episode=" + CUR_EP).then(sh => {
     const gen = sh.filter(x => x.status === "已生成" || x.status === "已选定" || isMediaUrl(x.image_key)).length;
     const vid = sh.filter(x => isMediaUrl((x.continuity || {}).video_url)).length;
-    const pct = sh.length ? Math.round(gen / sh.length * 100) : 0;
-    const el = $("#projstats"); if (el) el.innerHTML = `
-      <div class="stat"><div class="k">${sh.length}</div><div class="l">第 ${CUR_EP} 集镜头总数</div></div>
-      <div class="stat"><div class="k">${gen}</div><div class="l">第 ${CUR_EP} 集已有关键帧</div></div>
-      <div class="stat"><div class="k">${vid}</div><div class="l">第 ${CUR_EP} 集已有视频</div></div>
-      <div class="stat"><div class="k">${pct}%</div><div class="l">第 ${CUR_EP} 集关键帧完成度</div>
-        <div class="progress" style="margin-top:8px"><i style="width:${pct}%"></i></div></div>`;
-  }).catch(e => {
-    const el = $("#projstats");
-    if (el) el.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--bad);font-size:var(--fs-sm)">镜头统计加载失败：${esc(e.message)}
-      <button class="btn ghost sm" style="margin-left:8px" onclick="viewProject(${id})">重试</button></div>`;
-  });
+    const aud = sh.filter(x => isMediaUrl((x.continuity || {}).voice_url)).length;
+    const kfEl = $("#tab_kf_cnt");
+    if (kfEl) kfEl.innerHTML = `<span style="opacity:.75;font-size:11px">${gen}/${sh.length}</span>`;
+    const vidEl = $("#tab_vid_cnt");
+    if (vidEl) vidEl.innerHTML = vid > 0
+      ? `<span class="pill ok" style="font-size:10px;padding:1px 6px">${vid} 视频</span>`
+      : `<span style="opacity:.75;font-size:11px">${vid}视频·${aud}配音</span>`;
+    const qj = $("#ep_quick_jump");
+    if (qj && vid > 0 && CUR.stage !== "M5 摄影") {
+      qj.innerHTML = `<button class="btn sm" style="height:26px;font-size:11px" onclick="pickStage('M5 摄影')">▶ 立即看本集 ${vid} 段成片视频</button>`;
+    }
+  }).catch(() => {});
   window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); viewProject(id); };
   replaceHash(hashFor("project", id, CUR.stage));
 }
 const EPBOARD = { project_id: null, page: 1, limit: 30, episodes: 0 };
 async function loadEpisodeBoard(id) {
-  const bar = $("#epbar"); if (!bar) return;
-  if (EPBOARD.project_id !== String(id)) { EPBOARD.project_id = String(id); EPBOARD.page = 1; }
+  const sel = $("#ep_select"); if (!sel) return;
   let ep;
   try { ep = await api("/api/dramas/" + id + "/episodes"); }
-  catch (e) {
-    bar.innerHTML = `<div class="muted" style="color:var(--bad);font-size:var(--fs-sm)">分集看板加载失败：${esc(e.message)}
-      <button class="btn ghost sm" style="margin-left:8px" onclick="loadEpisodeBoard(${id})">重试</button></div>`;
-    return;
-  }
-  EPBOARD.episodes = ep.episodes || 6;
-  const pages = Math.max(1, Math.ceil(EPBOARD.episodes / EPBOARD.limit));
-  if (EPBOARD.page > pages) EPBOARD.page = pages;
-  const start = (EPBOARD.page - 1) * EPBOARD.limit + 1;
-  const end = Math.min(EPBOARD.episodes, EPBOARD.page * EPBOARD.limit);
-  const cards = [];
-  for (let n = start; n <= end; n++) {
-    const cnt = ep.breakdown[String(n)] || 0;
+  catch (e) { return; }
+  const total = ep.episodes || 6;
+  sel.innerHTML = Array.from({ length: total }, (_, i) => i + 1).map(n => {
+    const cnt = (ep.breakdown || {})[String(n)] || 0;
     const sc = (ep.scenes || {})[String(n)] || 0;
-    cards.push(`<div class="card click" style="padding:8px 10px;${n === CUR_EP ? "border-color:var(--accent);background:var(--surface-3)" : ""}" onclick="pickEp(${id},${n})">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
-        <b style="font-size:var(--fs-sm)">第 ${n} 集</b>
-        ${n === CUR_EP ? '<span class="pill gold" style="font-size:10px">联动中</span>' : ""}</div>
-      <div class="muted" style="font-size:11px;margin-top:4px">${cnt} 镜 · ${sc} 场</div></div>`);
-  }
-  bar.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:8px">
-      <div style="font-size:var(--fs-meta);color:var(--dim)">共 ${EPBOARD.episodes} 集 · 点击任意集数切换联动内容</div>
-      ${pages > 1 ? `<span class="muted" style="font-size:var(--fs-sm)">第 ${start}–${end} 集</span>` : ""}
-    </div>
-    <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:8px">${cards.join("")}</div>
-    ${pages > 1 ? pagerBar({ total: EPBOARD.episodes, page: EPBOARD.page, pages, limit: EPBOARD.limit }, "epBoardPage") : ""}`;
+    return `<option value="${n}" ${n === CUR_EP ? "selected" : ""}>第 ${n} 集（${sc}场 · ${cnt}镜）</option>`;
+  }).join("");
+  const scEl = $("#tab_sc_cnt");
+  const curSc = (ep.scenes || {})[String(CUR_EP)] || 0;
+  if (scEl && curSc) scEl.innerHTML = `<span style="opacity:.75;font-size:11px">${curSc}场</span>`;
 }
 async function epBoardPage(n) {
   const pages = Math.max(1, Math.ceil(EPBOARD.episodes / EPBOARD.limit));
@@ -1431,49 +1374,55 @@ async function renderMediaGallery() {
 
   const pgMedia = pgTasks.filter(t => isMediaUrl(t.result_key) && (/视频|配音|音频|video|tts/i.test(t.kind || "") || /\.(mp4|mov|webm|mp3|wav)(\?|$)/i.test(t.result_key || "")));
 
-  const readySection = (withVideo.length || withVoice.length)
-    ? `<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr));margin-bottom:18px">
-        ${shots.filter(s => isMediaUrl((s.continuity || {}).video_url) || isMediaUrl((s.continuity || {}).voice_url)).map(s => {
-          const cont = s.continuity || {};
-          const vUrl = cont.video_url || "", aUrl = cont.voice_url || "";
-          return `<div class="card" style="padding:12px">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-              <b>镜 ${s.shot_no} · 场 ${s.scene_no}</b>
-              <button class="btn ghost sm" onclick="sbOpen('${s.id}', ${s.shot_no})">导演台</button>
-            </div>
-            ${isMediaUrl(vUrl) ? `<video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:240px;border-radius:8px;background:#000;margin-bottom:8px"></video>
-              <div style="margin-bottom:8px"><a class="btn ghost sm" href="${esc(vUrl)}" target="_blank">下载 MP4</a></div>` : ""}
-            ${isMediaUrl(aUrl) ? `<audio src="${esc(aUrl)}" controls style="width:100%;margin-bottom:6px"></audio>
-              <div><a class="btn ghost sm" href="${esc(aUrl)}" target="_blank">下载配音 MP3</a></div>` : ""}
-            <div class="muted" style="font-size:11px;margin-top:6px">${esc((s.dialogue || s.prompt || "").slice(0, 70))}</div>
-          </div>`;
-        }).join("")}
+  const videoReadySection = withVideo.length
+    ? `<div style="margin-bottom:18px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <h3 style="margin:0;font-size:var(--fs-table)">本集已生成视频（${withVideo.length} 段 · 点击直接播放）</h3>
+          <span class="muted" style="font-size:var(--fs-meta)">另有 ${withVoice.length} 条台词配音可在下方镜头表试听</span>
+        </div>
+        <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr))">
+          ${withVideo.map(s => {
+            const cont = s.continuity || {};
+            const vUrl = cont.video_url || "", aUrl = cont.voice_url || "";
+            return `<div class="card" style="padding:12px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <b>镜 ${s.shot_no} · 场 ${s.scene_no}</b>
+                <div style="display:flex;gap:6px">
+                  <a class="btn ghost sm" href="${esc(vUrl)}" target="_blank">下载 MP4</a>
+                  <button class="btn ghost sm" onclick="sbOpen('${s.id}', ${s.shot_no})">导演台</button>
+                </div>
+              </div>
+              <video src="${esc(vUrl)}" controls playsinline style="width:100%;max-height:280px;border-radius:8px;background:#000;margin-bottom:8px"></video>
+              ${isMediaUrl(aUrl) ? `<audio src="${esc(aUrl)}" controls style="width:100%;margin-bottom:6px"></audio>` : ""}
+              <div class="muted" style="font-size:12px">${esc(s.dialogue || (s.prompt || "").slice(0, 70))}</div>
+            </div>`;
+          }).join("")}
+        </div>
       </div>`
-    : `<div class="card" style="margin-bottom:18px;border-style:dashed">
+    : `<div class="card" style="margin-bottom:16px;border-style:dashed">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
           <div>
-            <b style="font-size:var(--fs-table)">第 ${CUR_EP} 集当前视频进度：0 / ${shots.length} 镜（0%）</b>
-            <div class="muted" style="font-size:var(--fs-sm);margin-top:6px;line-height:1.7">
-              本集还没有生成镜头级视频。操作顺序：<b>① 先在 M4 分镜给镜头出静态关键帧</b> → <b>② 点下方任意镜头的「打开导演台」点「用当前关键帧生视频」</b>，完成后就会直接在这里播放。
+            <b style="font-size:var(--fs-table)">第 ${CUR_EP} 集尚未生成镜头视频（0 / ${shots.length} 镜）</b>
+            <div class="muted" style="font-size:var(--fs-sm);margin-top:4px">
+              先在「分镜图」选好静态画面，再点下方任意镜头的「打开导演台 → 用当前关键帧生视频」，完成后就会直接置顶在这里播放。
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn ghost sm" onclick="pickStage('M4 分镜')">去 M4 分镜出关键帧</button>
-            ${shots.length ? `<button class="btn sm" onclick="sbOpen('${shots[0].id}', ${shots[0].shot_no})">${ico("film")} 打开第 1 镜导演台</button>` : `<button class="btn sm" onclick="genShots()">先派生分镜表</button>`}
+            <button class="btn ghost sm" onclick="pickStage('M4 分镜')">去分镜图选图</button>
+            ${shots.length ? `<button class="btn sm" onclick="sbOpen('${shots[0].id}', ${shots[0].shot_no})">${ico("film")} 打开第 1 镜生视频</button>` : `<button class="btn sm" onclick="genShots()">先派生分镜表</button>`}
           </div>
         </div>
       </div>`;
 
   const shotListSection = shots.length
     ? `<div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 10px;flex-wrap:wrap;gap:8px">
-        <h3 style="margin:0;font-size:var(--fs-table)">第 ${CUR_EP} 集全部分镜视频进度（共 ${shots.length} 镜）</h3>
+        <h3 style="margin:0;font-size:var(--fs-table)">第 ${CUR_EP} 集全部分镜视频与配音清单（${shots.length} 镜）</h3>
         <div style="display:flex;gap:8px">
-          ${pendingVideo.length ? `<button class="btn ghost sm" onclick="refreshAllPendingVideos()">刷新 ${pendingVideo.length} 个渲染中视频</button>` : ""}
-          <button class="btn ghost sm" onclick="downloadProductionKit()">${ico("download")} 导出本集剪辑包</button>
+          ${pendingVideo.length ? `<button class="btn sm" onclick="refreshAllPendingVideos()">刷新 ${pendingVideo.length} 个渲染中视频</button>` : ""}
         </div>
       </div>
-      <div class="card" style="padding:0;margin-bottom:18px"><div class="table-scroll"><table>
-        <thead><tr><th>镜头</th><th>关键帧状态</th><th>视频状态</th><th>配音状态</th><th>台词/画面概要</th><th>操作</th></tr></thead>
+      <div class="card" style="padding:0;margin-bottom:16px"><div class="table-scroll"><table>
+        <thead><tr><th>镜头</th><th>关键帧</th><th>视频状态</th><th>台词配音</th><th>台词/画面概要</th><th>操作</th></tr></thead>
         <tbody>${shots.map(s => {
           const cont = s.continuity || {};
           const hasImg = isMediaUrl(s.image_key);
@@ -1482,21 +1431,21 @@ async function renderMediaGallery() {
           const hasV = isMediaUrl(cont.video_url);
           const hasA = isMediaUrl(cont.voice_url);
           const vPillCls = vSt === "生成中" ? "gold" : (vSt === "失败" ? "bad" : (hasV ? "ok" : ""));
-          const vPillTxt = vSt === "生成中" ? "云端渲染中" : (vSt === "失败" ? "生成失败" : (hasV ? "已完成" : "0 · 待生视频"));
+          const vPillTxt = vSt === "生成中" ? "云端渲染中" : (vSt === "失败" ? "生成失败" : (hasV ? "已完成" : "待生视频"));
           return `<tr>
             <td><b>镜 ${s.shot_no}</b> <span class="muted">场 ${s.scene_no} · ${s.duration}s</span></td>
-            <td><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有关键帧" : "0 · 待出图"}</span></td>
+            <td><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有图" : "待出图"}</span></td>
             <td><span class="pill ${vPillCls}" style="font-size:11px">${vPillTxt}</span>
               ${vErr ? `<div style="color:var(--bad);font-size:11px;margin-top:4px;max-width:220px;line-height:1.45">${esc(vErr)}</div>` : ""}</td>
-            <td><span class="pill ${hasA ? "ok" : ""}" style="font-size:11px">${hasA ? "已配音" : "0 · 待配音"}</span></td>
-            <td class="muted" style="max-width:260px;font-size:12px">${esc((s.dialogue || s.prompt || "—").slice(0, 48))}</td>
+            <td>${hasA ? `<audio src="${esc(cont.voice_url)}" controls style="height:28px;max-width:170px"></audio>` : `<span class="muted" style="font-size:11px">未配音</span>`}</td>
+            <td class="muted" style="max-width:240px;font-size:12px">${esc((s.dialogue || s.prompt || "—").slice(0, 48))}</td>
             <td style="white-space:nowrap">
               ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${s.id}')">刷新</button> ` : ""}
-              <button class="btn ${hasV ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "查看原因/重试" : (hasV ? "播放/重做" : "打开导演台")}</button>
+              <button class="btn ${hasV ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "查看/重试" : (hasV ? "重做" : "生视频/配音")}</button>
             </td>
           </tr>`;
         }).join("")}</tbody></table></div></div>`
-    : `<div class="muted" style="margin-bottom:16px">本集尚无分镜表（0 镜）。先点「去 M4 分镜」或「运行流水线」生成分镜。</div>`;
+    : `<div class="muted" style="margin-bottom:16px">本集尚无分镜表（0 镜）。先点「分镜图」或「运行流水线」生成分镜。</div>`;
 
   const pgSection = pgMedia.length
     ? `<details class="params" style="margin-top:14px">
@@ -1529,15 +1478,15 @@ async function renderMediaGallery() {
     : "";
 
   box.innerHTML = `
-    <div class="stats" style="margin-bottom:16px">
-      <div class="stat"><div class="k">${withVideo.length} / ${shots.length}</div><div class="l">本集已生成视频（${vPct}%）</div>
-        <div class="progress" style="margin-top:6px"><i style="width:${vPct}%"></i></div></div>
-      <div class="stat"><div class="k">${pendingVideo.length}</div><div class="l">云端渲染中视频</div></div>
-      <div class="stat"><div class="k">${withVoice.length} / ${shots.length}</div><div class="l">本集已生成配音（${aPct}%）</div>
-        <div class="progress" style="margin-top:6px"><i style="width:${aPct}%"></i></div></div>
-      <div class="stat"><div class="k">${withImg.length} / ${shots.length}</div><div class="l">已有关键帧（生视频前置）</div></div>
+    ${videoReadySection}
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:var(--fs-sm);color:var(--dim);margin-bottom:12px">
+      <span>本集视频 <b style="color:var(--ink)">${withVideo.length}/${shots.length}</b>（${vPct}%）</span>
+      <span>·</span>
+      <span>配音 <b style="color:var(--ink)">${withVoice.length}/${shots.length}</b>（${aPct}%）</span>
+      <span>·</span>
+      <span>关键帧 <b style="color:var(--ink)">${withImg.length}/${shots.length}</b></span>
+      ${pendingVideo.length ? `<span>·</span><span class="pill gold" style="font-size:11px">${pendingVideo.length} 个云端渲染中</span>` : ""}
     </div>
-    ${readySection}
     ${shotListSection}
     ${pgSection}`;
 }
@@ -1579,7 +1528,6 @@ async function renderStoryboard() {
         <button class="btn ghost sm" onclick="sbSelect('none')">取消</button>
         <button class="btn ghost sm" onclick="sbSelect('pending')">选未生成</button>
         <button class="btn sm" onclick="sbBatch()">${ico("sparkle")} 批量生成所选</button>
-        <button class="btn ghost sm" onclick="downloadProductionKit()">${ico("download")} 导出剪辑素材包</button>
       </div>
     </div>
     <div class="cards" id="sbshots" style="grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">
