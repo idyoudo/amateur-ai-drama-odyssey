@@ -180,8 +180,8 @@ const ICONS = {
 };
 function ico(name, cls) {
   const p = ICONS[name] || ICONS.box;
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ` +
-    `stroke-linecap="round" stroke-linejoin="round"${cls ? ` class="${cls}"` : ""}>${p}</svg>`;
+  return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ` +
+    `stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;flex-shrink:0"${cls ? ` class="${cls}"` : ""}>${p}</svg>`;
 }
 
 /* ---------- 外壳（带文字标签的侧边栏） ---------- */
@@ -1467,11 +1467,12 @@ async function renderMediaGallery() {
   if (EP_PLAYER.idx >= EP_PLAYER.shots.length) EP_PLAYER.idx = 0;
 
   const composedEp = ((CUR && CUR.source_meta && CUR.source_meta.composed_episodes) || {})[String(CUR_EP)] || null;
-  const composedSection = composedEp && isMediaUrl(composedEp.url)
+  const hasComposed = Boolean(composedEp && isMediaUrl(composedEp.url));
+  const composedSection = hasComposed
     ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:16px;border-color:var(--ok);background:linear-gradient(180deg, rgba(16,185,129,.05), transparent)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
           <div>
-            <b style="font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集完整合成成片（MP4 · ${composedEp.clips}/${composedEp.total_shots} 镜 · ${Math.round(composedEp.duration_sec || 0)} 秒）</b>
+            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集完整合成成片（MP4 · ${composedEp.clips}/${composedEp.total_shots} 镜 · ${Math.round(composedEp.duration_sec || 0)} 秒）</b>
             <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">
               已合并配音 ${composedEp.voice_clips || 0} 条 · 烧录中文字幕 ${composedEp.subtitle_clips || 0} 句 · ${composedEp.width || 720}×${composedEp.height || 1280} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 合成于 ${esc(composedEp.composed_at || "")}
             </div>
@@ -1487,11 +1488,11 @@ async function renderMediaGallery() {
       </div>`
     : "";
 
-  const theaterPlayerSection = withVideo.length
-    ? `${composedSection}<div class="card" id="ep_theater_card" style="margin-bottom:18px;padding:16px;border-color:var(--accent)">
+  const theaterInner = withVideo.length
+    ? `<div class="card" id="ep_theater_card" style="margin-bottom:18px;padding:16px;border-color:var(--accent)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
           <div>
-            <b style="font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集短剧连播预览台（${withVideo.length} 段成片 · 按镜序自动连播）</b>
+            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-table)">${ico("film")} 第 ${CUR_EP} 集短剧连播预览台（${withVideo.length} 段成片 · 按镜序自动连播）</b>
             <div class="muted" style="font-size:var(--fs-meta);margin-top:2px">浏览器按镜序即时连播预览，也可点右侧按钮由服务端 ffmpeg 合成带配音与中文字幕的单一成片 MP4。</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1521,6 +1522,12 @@ async function renderMediaGallery() {
           ${EP_PLAYER.shots.map((s, i) => `<button class="btn ${i === EP_PLAYER.idx ? "" : "ghost"} sm" data-epidx="${i}" onclick="epPlayerJump(${i}, true)" style="padding:3px 9px;font-size:11px">镜 ${s.shot_no}${s.dialogue ? " · 词" : ""}</button>`).join("")}
         </div>
       </div>`
+    : "";
+
+  const theaterPlayerSection = withVideo.length
+    ? (hasComposed
+        ? `${composedSection}<details style="margin-bottom:18px"><summary class="muted" style="cursor:pointer;font-size:var(--fs-sm);padding:6px 2px">展开分镜逐段连播预览台（${withVideo.length} 段 · 调试单镜衔接）</summary><div style="margin-top:8px">${theaterInner}</div></details>`
+        : theaterInner)
     : "";
 
   const videoReadySection = withVideo.length
