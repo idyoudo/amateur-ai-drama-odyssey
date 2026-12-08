@@ -6719,14 +6719,41 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 continue
             if not force and media_cache.is_media_url(loc.get("image_key")):
                 continue
+            loc_name_str = str(loc.get("name") or "").strip()
+            loc_anchor_str = str(loc.get("visual_anchor") or loc_name_str).strip()
+            loc_probe = loc_name_str + " " + loc_anchor_str
+            is_indoor_loc = any(k in loc_probe for k in (
+                "室内", "内景", "房间", "卧室", "厨房", "客厅", "办公室", "会议室",
+                "审讯室", "走廊", "教室", "礼堂", "大厅", "书房", "病房", "车内", "店内",
+            ))
+            is_water_loc = (not is_indoor_loc) and any(k in loc_probe for k in (
+                "河", "湖", "江", "海", "溪", "水岸", "岸边", "水库", "码头", "渡口", "池塘", "水面",
+            ))
+            if is_water_loc:
+                scale_clause = (
+                    "电影级广角大景深开阔构图：前景为宽敞岸边与核心陈设，中景为开阔舒展的大片水域（波光粼粼、空间纵深充足），"
+                    "远景为朦胧远岸与开阔天空层次，严禁将水域压缩成狭小溪沟或两侧夹岸紧逼"
+                )
+                loc_neg = _DEFAULT_NEG_PROMPT + ", 狭小溪沟, 水坑, 画面逼仄, 两岸紧逼"
+            elif not is_indoor_loc:
+                scale_clause = (
+                    "电影级广角全景大景深构图：前、中、远三层空间纵深开阔大气，环境尺度舒展留白充裕，严禁压缩成狭窄局促角落"
+                )
+                loc_neg = _DEFAULT_NEG_PROMPT + ", 狭窄局促, 空间逼仄"
+            else:
+                scale_clause = (
+                    "电影级广角室内全景构图：完整展现房间纵深、建筑结构、道具陈设与固定主光方向，留足人物调度空间，严禁贴墙压迫"
+                )
+                loc_neg = _DEFAULT_NEG_PROMPT
             prompt = (
-                "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），%s。"
+                "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），%s。%s。"
                 "场景：%s。环境陈设：%s。光照与时段：%s，%s/%s。"
             ) % (
                 preset["prompt_clause"],
                 loc_aspect_label,
-                loc.get("name") or "",
-                loc.get("visual_anchor") or loc.get("name") or "",
+                scale_clause,
+                loc_name_str,
+                loc_anchor_str,
                 loc.get("lighting") or "电影级戏剧主光",
                 loc.get("time_of_day") or "日",
                 loc.get("weather") or "阴",
@@ -6735,7 +6762,7 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 try:
                     sub = img_ad.submit({
                         "prompt": prompt,
-                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "negative_prompt": loc_neg,
                         "reference_images": [],
                         "n": 1,
                         "size": loc_size,

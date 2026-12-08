@@ -50,3 +50,4 @@
 | 2026-12-08 | Agent | 完成 M4-T05：深度审计修复 `director_storyboard.py`（数组 JSON 解包、两阶段精确人名匹配、6 轮对白与 3 角色保留、`lighting` 不截断）、`preflight_qc.py`（修复 Q1/Q2/Q7 误杀与 Q3/Q5/Q6 漏报）、`batch_shots`（拒绝空 URL 写 `mock/` 假成功 + 保全场景图 + 传 `size`）与前端 `sbBatch` 同场串行接力（`verify_pipeline_reliability.py` 26/26） |
 | 2026-12-08 | Agent | 完成 M4-T06：根治场景一致性塌方——`resolve_lighting_script` 为日间连续场景锁死恒定 5400K 自然日光；`batch_shots` 与 `generate_location_anchors` 升级为 `1080*1920` 真 9:16 尺寸消除 `wan2.7-image-pro` 多图退化 1:1 方图被裁 44% 缺陷；空镜场景母图恒居图 1 并显式绑定图 1/图 2/图 3 杜绝双胞胎克隆分身 |
 | 2026-12-08 | Agent | 完成 M4-T07（5 人盲选 P0 工程硬伤 E2/E3）：`director_storyboard.py` 修复室内日戏误注日光、落地同地调色锁与道具/180° 视线锚点、升级 `_llm_scene_shots` 至 `max_tokens=3200` + 1 次 JSON 纠错重试与标点归一语气匹配；`preflight_qc.py` 补全 `photoreal` 样式词并拦截单字误配（`verify_engineering_p0.py` 41/41） |
+| 2026-12-08 | Agent | 线上实看闭环加固：`generate_location_anchors` 为水域/户外/室内定景母图强制广角大景深开阔构图（并附加狭窄水沟负向词），`director_storyboard.py` 第 1 场首镜统一使用 `WS` 全景建立空间避免人物裁边与窄景 |

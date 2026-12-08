@@ -342,6 +342,13 @@ clauses = compose_mod._split_dialogue_clauses("这是一句非常非常长而且
 check("E5: _split_dialogue_clauses 切分超长无标点台词",
       len(clauses) >= 3 and all(len(c) <= 16 for c in clauses),
       str(clauses))
+clauses_short_interj = compose_mod._split_dialogue_clauses("啊？这么大的鱼，够炖一大锅呢！", max_chars=13)
+check("E5: 极短叹词(<=3字)与下句合并显示不闪烁碎卡",
+      len(clauses_short_interj) == 1 and "啊？" in clauses_short_interj[0],
+      str(clauses_short_interj))
+check("E2: 开场首镜(scene_idx=0)采用 WS 广角全景建立空间不裁人",
+      bool(s1_shots) and s1_shots[0].get("size") == "WS",
+      str(s1_shots[0].get("size") if s1_shots else None))
 
 with tempfile.TemporaryDirectory(prefix="aado_p0_test_") as td:
     # ASS 字幕格式与 40ms 零重叠审计

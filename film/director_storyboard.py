@@ -273,9 +273,9 @@ def _deterministic_scene_shots(
     result = str(sc.get("result") or "").strip()
 
     raw_beats: List[Dict[str, Any]] = []
-    # 1. 开场建立空间与起手动作镜（最多带 3 位核心角色，避免第 3 位在场角色丢失）
+    # 1. 开场建立空间与起手动作镜（统一 WS 全景大景深建立环境尺度，避免第 1 镜人物裁边或空间局促）
     raw_beats.append({
-        "size": "WS" if scene_idx > 0 else "MS",
+        "size": "WS",
         "angle": "eye_level",
         "move": "推" if scene_idx == 0 else "移",
         "characters": sc_chars[:3],

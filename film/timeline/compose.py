@@ -178,9 +178,19 @@ def _split_dialogue_clauses(text, max_chars=13):
                 merged[-1] += p
             else:
                 merged.append(p)
+    # 避免把 <=3 字的极短叹词（如「嘿！」「啊？」「嗯。」）拆成一闪而过的孤立碎卡
+    compact = []
+    for seg in (merged if merged else [t]):
+        if compact and len(compact[-1]) <= 3 and len(compact[-1]) + len(seg) <= max_chars + 4:
+            compact[-1] = compact[-1] + seg
+        elif compact and len(seg) <= 3 and len(compact[-1]) + len(seg) <= max_chars + 4:
+            compact[-1] = compact[-1] + seg
+        else:
+            compact.append(seg)
+
     # 对无标点超长分句做等长安全切分，避免单卡字幕爆行或挤压超出安全区
     chunked = []
-    for seg in (merged if merged else [t]):
+    for seg in compact:
         if len(seg) > max_chars + 3:
             n_parts = max(2, min(4, int((len(seg) + max_chars - 1) // max_chars)))
             step = int((len(seg) + n_parts - 1) // n_parts)
@@ -225,13 +235,14 @@ def _detect_speech_islands(wav_path, fallback_start, fallback_end):
         ref_level = float(np.percentile(rms, 90)) if len(rms) else 0.0
         if ref_level < 0.006:
             return fallback_start, fallback_end, []
-        thr = max(0.006, ref_level * 0.20)
-        active = np.where(rms >= thr)[0]
+        edge_thr = max(0.004, ref_level * 0.08)
+        thr = max(0.006, ref_level * 0.16)
+        active = np.where(rms >= edge_thr)[0]
         if not len(active):
             return fallback_start, fallback_end, []
         first_i, last_i = int(active[0]), int(active[-1])
-        st = max(0.01, float(first_i) * 0.02 - 0.02)
-        ed = min(float(len(speech_sig)) / float(sr) - 0.02, float(last_i + 1) * 0.02 + 0.06)
+        st = max(0.01, float(first_i) * 0.02 - 0.04)
+        ed = min(float(len(speech_sig)) / float(sr) - 0.02, float(last_i + 1) * 0.02 + 0.10)
         if ed - st < 0.30:
             return fallback_start, fallback_end, []
 
@@ -264,9 +275,9 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
 def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False):
     """生成广播级竖屏安全区真同步分句字幕：WrapStyle=2 + 22% 安全区 + 避头点 + 严格 >=40ms 零重叠。"""
     font_name = _detect_cjk_font()
-    font_size = max(28, int(min(width, height) * 0.054))
-    margin_v = max(130, int(height * 0.22)) if height >= width else max(48, int(height * 0.10))
-    margin_lr = max(44, int(width * 0.08))
+    font_size = max(34, int(min(width, height) * 0.068))
+    margin_v = max(130, int(height * 0.21)) if height >= width else max(48, int(height * 0.10))
+    margin_lr = max(40, int(width * 0.07))
     max_chars = 13 if height >= width else 24
     clauses = _split_dialogue_clauses(dialogue, max_chars=max_chars)
     st_f = max(0.01, float(start_sec))
@@ -329,10 +340,10 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H00121212,&H66000000,"
-        "-1,0,0,0,100,100,1,0,1,3.2,1.6,2,%d,%d,%d,1\n"
-        "Style: VoiceOver,%s,%d,&H00B8EEFF,&H000000FF,&H00121212,&H66000000,"
-        "0,-1,0,0,100,100,1,0,1,2.8,1.4,2,%d,%d,%d,1\n"
+        "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H000D0D0D,&H80000000,"
+        "-1,0,0,0,100,100,1,0,1,4.2,2.4,2,%d,%d,%d,1\n"
+        "Style: VoiceOver,%s,%d,&H00B8EEFF,&H000000FF,&H000D0D0D,&H80000000,"
+        "0,-1,0,0,100,100,1,0,1,3.6,2.0,2,%d,%d,%d,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -729,7 +740,9 @@ def compute_clip_retiming(
     if voice_dur > 0:
         needed = voice_offset + voice_dur + 0.12
         if needed <= avail_dur:
-            out_dur = max(target_sec, needed)
+            # 对白镜紧跟说完后的 0.32s 气口切镜，避免人说完后字幕消失还要空呆 1 秒
+            tight_dur = max(1.8, min(target_sec, needed + 0.32))
+            out_dur = max(tight_dur, needed)
             return min(avail_dur, out_dur), trim_head, v_scale, a_tempo
         new_head = 0.0 if is_audio_driven else max(0.0, min(0.06, raw_dur - needed))
         max_raw_span = max(1.4, raw_dur - new_head)
@@ -821,7 +834,7 @@ def compose_episode_mp4(
 
     voice_count = 0
     sub_count = 0
-    sub_audit_failed = 0
+    sub_audit_failed = []
     segments_meta = []
 
     with tempfile.TemporaryDirectory(prefix="aado_compose_") as tmpdir:
@@ -983,16 +996,17 @@ def compose_episode_mp4(
                 pauses = []
                 if (use_native_audio and v_info["has_audio"]) or apath:
                     sub_start, sub_end, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
-                    sub_end = min(out_dur - 0.03, max(sub_end, sub_start + 0.50))
+                    # 广电/短剧阅读驻留（reading hold）：尾音落定后多保留 0.35s 直至切镜前 0.04s，彻底杜绝「说着说着字幕提前没了」
+                    sub_end = min(out_dur - 0.04, max(sub_end + 0.35, fb_end + 0.12, sub_start + 0.65))
                 else:
-                    sub_start, sub_end = fb_start, fb_end
+                    sub_start, sub_end = fb_start, min(out_dur - 0.04, fb_end + 0.25)
                 ass_txt = _write_clip_ass(
                     ass_file, dialogue, sub_start, sub_end, w, h,
                     pauses=pauses, is_voice_over=bool(clip.get("voice_over")),
                 )
                 from film.qc import clip_qc as _cqc
                 if not _cqc.check_ass_non_overlap(ass_txt, min_gap_sec=0.04)["ok"]:
-                    sub_audit_failed += 1
+                    sub_audit_failed.append(clip.get("shot_no") or (idx + 1))
                 esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
                 vf_parts.append("ass='%s'" % esc_ass)
                 sub_count += 1
@@ -1134,7 +1148,7 @@ def compose_episode_mp4(
         "clips": len(valid),
         "voice_clips": voice_count,
         "subtitle_clips": sub_count,
-        "subtitle_audit_ok": (sub_audit_failed == 0),
+        "subtitle_audit_ok": (len(sub_audit_failed) == 0),
         "subtitle_audit_failed": sub_audit_failed,
         "width": w,
         "height": h,
