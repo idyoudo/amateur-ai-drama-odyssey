@@ -57,21 +57,33 @@ def _guess_ext(url, content_type, default_ext):
     return default_ext
 
 
-def persist_remote_media(url, kind="image", default_ext=".png", timeout=90):
-    """拉取远程临时媒体并按 sha256 原子落盘，返回稳定 `/media/...` 路径；失败回退原 URL。"""
+def persist_remote_media(url, kind="image", default_ext=".png", timeout=90, retries=3, strict=False):
+    """拉取远程临时媒体并按 sha256 原子落盘，带指数退避重试；strict=True 时失败抛错绝不把 24h 过期链接写入库。"""
+    import time as _t
     s = str(url or "").strip()
     if not s or s.startswith("/media/") or not is_remote_url(s):
         return s
     k = kind if kind in _SAFE_KINDS else "media"
-    try:
-        import httpx
-        with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as client:
-            r = client.get(s)
-            if r.status_code != 200 or not r.content:
-                return s
-            data = r.content
-            ext = _guess_ext(s, r.headers.get("content-type", ""), default_ext)
-    except Exception:  # noqa: BLE001
+    data = b""
+    ext = default_ext
+    last_err = ""
+    for att in range(max(1, int(retries))):
+        try:
+            import httpx
+            with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as client:
+                r = client.get(s)
+                if r.status_code == 200 and r.content:
+                    data = r.content
+                    ext = _guess_ext(s, r.headers.get("content-type", ""), default_ext)
+                    break
+                last_err = "HTTP %d (bytes=%d)" % (r.status_code, len(r.content or b""))
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)[:120]
+        if att + 1 < retries:
+            _t.sleep(min(6.0, 0.8 * (2 ** att)))
+    if not data:
+        if strict:
+            raise RuntimeError("远程媒体持久化下载失败(%s)：%s" % (k, last_err or "空响应"))
         return s
 
     digest = hashlib.sha256(data).hexdigest()
@@ -86,11 +98,13 @@ def persist_remote_media(url, kind="image", default_ext=".png", timeout=90):
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             os.replace(tmp, dst)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+            if strict:
+                raise RuntimeError("本地媒体原子落盘失败：%s" % str(e)[:120])
             return s
     return "/media/%s/%s/%s" % (k, digest[:2], fname)
 

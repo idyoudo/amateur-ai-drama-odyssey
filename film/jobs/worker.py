@@ -33,10 +33,30 @@ class Worker:
         self.heartbeat_sec = heartbeat_sec
 
     def run_once(self, handler, now=0):
+        import threading
+        import time as _t
         job = self.queue.claim(now)
         if job is None:
             return None
         jid, epoch = _job_id(job), _job_epoch(job)
+        stop_hb = threading.Event()
+        hb_thread = None
+        if self.heartbeat_sec and float(self.heartbeat_sec) > 0 and hasattr(self.queue, "heartbeat"):
+            interval = max(0.05, float(self.heartbeat_sec))
+            use_real_clock = (now > 1000000000)
+
+            def _hb_loop():
+                t_start = _t.time()
+                while not stop_hb.wait(interval):
+                    hb_now = int(_t.time()) if use_real_clock else int(now + (_t.time() - t_start))
+                    try:
+                        self.queue.heartbeat(jid, epoch, hb_now)
+                    except Exception:  # noqa: BLE001
+                        # 租约已被新 worker 抢占或任务已结束，立刻退出心跳线程
+                        break
+
+            hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+            hb_thread.start()
         try:
             result = handler(job)
             checkpoint = result if isinstance(result, dict) else None
@@ -46,7 +66,14 @@ class Worker:
         except JobError as e:
             self.queue.fail(jid, epoch, e.error_class, e.error_code)
         except Exception as e:  # noqa: BLE001
-            self.queue.fail(jid, epoch, "system", str(e)[:64])
+            try:
+                self.queue.fail(jid, epoch, "system", str(e)[:64])
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            stop_hb.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
         return job
 
     def run_until_empty(self, handler, now=0, max_jobs=1000):

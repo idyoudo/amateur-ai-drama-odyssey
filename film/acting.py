@@ -72,20 +72,57 @@ def get_speaker_vocal_timbre(voice_key: str = "", char_persona: str = "") -> str
     return ""
 
 
-def apply_vocal_timbre_shift(in_path: str, out_path: str, pitch_ratio: float = 1.0) -> bool:
-    """用 FFmpeg asetrate+aresample+atempo 对儿童/多角色声道做保速微变调（无机械怪音），拉出真实 8 岁童声与多角色区分度。"""
+def apply_vocal_timbre_shift(in_path: str, out_path: str, pitch_ratio: float = 1.0, trim_silence: bool = True) -> bool:
+    """用 FFmpeg 做头尾静音修剪与保速声道微变调（带 timeout 护栏，防僵死）。"""
     import shutil
     import subprocess
     r = float(pitch_ratio or 1.0)
-    if abs(r - 1.0) < 0.025 or not shutil.which("ffmpeg"):
+    need_pitch = abs(r - 1.0) >= 0.025
+    if (not need_pitch and not trim_silence) or not shutil.which("ffmpeg"):
         return False
     r = max(0.85, min(1.22, r))
     inv = 1.0 / r
-    # 先 48kHz 重采样再 asetrate 保速提/降音高，输出高质量 MP3
-    af = "aresample=48000,asetrate=%.1f,aresample=48000,atempo=%.5f" % (48000.0 * r, inv)
+    filters = ["aresample=48000"]
+    if trim_silence:
+        # 温和修剪前导冗余静音，保留自然气口
+        filters.append("silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB")
+    if need_pitch:
+        filters.append("asetrate=%.1f,aresample=48000,atempo=%.5f" % (48000.0 * r, inv))
+    af = ",".join(filters)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", in_path, "-af", af, "-c:a", "libmp3lame", "-q:a", "2", out_path]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     return res.returncode == 0
+
+
+_STAGE_DIR_RE = re.compile(r"[（(【\[*]([^）)】\]*]{1,24})[）)】\]*]")
+_SPEAKER_PREFIX_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9·]{1,10}\s*[：:]\s*")
+
+
+def normalize_tts_text(raw_text: str) -> Tuple[str, str, str]:
+    """清洗对白文本（E4）：剥离（冷笑）/[压低声音] 等舞台指示进入演技提示词，绝不让 TTS 念出括号文字！
+
+    返回 (tts_text, subtitle_text, extracted_cues)。
+    """
+    s = " ".join(str(raw_text or "").strip().split())
+    if not s:
+        return "", "", ""
+    s = _SPEAKER_PREFIX_RE.sub("", s).strip()
+    cues: List[str] = []
+
+    def _cap(m):
+        inner = m.group(1).strip()
+        if inner:
+            cues.append(inner)
+        return ""
+
+    clean = _STAGE_DIR_RE.sub(_cap, s)
+    clean = re.sub(r"\.{3,}|…{2,}", "……", clean)
+    clean = re.sub(r"[！!]{3,}", "！！", clean)
+    clean = re.sub(r"[？?]{3,}", "？？", clean)
+    clean = " ".join(clean.split()).strip("，、 ")
+    sub_txt = clean or s
+    tts_txt = re.sub(r"[\"“”'‘’《》<>]", "", sub_txt).strip() or sub_txt
+    return tts_txt, sub_txt, "、".join(cues)[:60]
 
 # CosyVoice v2/v3 官方严格情感标签映射（格式必须为 "你说话的情感是<val>。"）
 _EMOTION_RULES = [
@@ -95,6 +132,7 @@ _EMOTION_RULES = [
     (("厌恶", "鄙夷", "冷笑", "嘲讽", "嘲弄", "尖酸", "轻蔑", "不屑", "嫌弃"), "disgusted", 0.98, "嘴角冷峭上扬、目光轻蔑锐利"),
     (("悲伤", "哽咽", "痛苦", "绝望", "委屈", "低落", "失落", "哀求", "伤心"), "sad", 0.90, "眼眶微红、神情隐忍克制、语调沉痛"),
     (("高兴", "喜悦", "得意", "狂喜", "欣喜", "微笑", "释然", "大笑", "爽快"), "happy", 1.06, "眉眼舒展、神采飞扬、语气明快"),
+    (("温柔", "温和", "柔声", "轻柔", "温暖", "暖心", "亲切", "慈祥"), "happy", 0.96, "眉眼柔和、语气温暖轻柔、自然真诚"),
 ]
 
 # 书稿朗诵腔 / 旁白总结腔黑名单（精准命中第三人称旁白与说教播音腔，不误杀自然口语）
@@ -106,47 +144,64 @@ BOOK_READING_PATTERNS = (
 )
 
 
+_RELATIONAL_FEMALE_NOISE_RE = re.compile(r"(?:保护|寻找|照顾|为了|失去|思念|救出|面对)\s*(?:女儿|母亲|妈妈|妻子|姐姐|妹妹|女友|女孩)")
+_RELATIONAL_MALE_NOISE_RE = re.compile(r"(?:保护|寻找|照顾|为了|失去|思念|救出|面对)\s*(?:儿子|父亲|爸爸|丈夫|哥哥|弟弟|男友|男孩)")
+
+
 def pick_distinct_voice(char_info: Dict[str, Any], used_voices: Optional[List[str]] = None) -> str:
-    """为角色分配差异化真实音色（优先匹配年龄/性别/性格，避免多角色撞音）。"""
+    """为角色分配差异化真实音色（优先读取显式 gender/age，解耦年龄与性别防止女童被误配男童音）。"""
     used = list(used_voices or [])
     raw_voice = str(char_info.get("voice_key") or "").strip()
     valid_keys = {v["voice_key"] for v in VOICE_ARCHETYPE_POOL}
 
-    probe = " ".join(str(char_info.get(k) or "") for k in (
+    explicit_gender = str(char_info.get("gender") or "").strip().lower()
+    probe_raw = " ".join(str(char_info.get(k) or "") for k in (
         "name", "archetype", "appearance", "speech_style", "flaw_contrast", "obsession"
     ))
-    # 判断大致性别/年龄倾向
-    is_boy = any(w in probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "少年", "男孩", "小男孩", "儿童", "孩子", "哈利", "罗恩", "达力"))
-    is_female = any(w in probe for w in ("女", "少女", "阿姨", "母亲", "妈妈", "姐妹", "佩妮", "赫敏", "小姐", "女士"))
+    probe = _RELATIONAL_FEMALE_NOISE_RE.sub("", _RELATIONAL_MALE_NOISE_RE.sub("", probe_raw))
+
+    is_female = (
+        explicit_gender in ("female", "f", "女", "女性")
+        or any(w in probe for w in ("女性", "女童", "小女孩", "女孩", "少女", "女主", "女强人", "阿姨", "母亲", "妈妈", "小姐", "女士", "姑姑", "奶奶", "姐妹", "双马尾", "长发女"))
+    )
+    is_male_explicit = (
+        explicit_gender in ("male", "m", "男", "男性")
+        or any(w in probe for w in ("男性", "男童", "小男孩", "男孩", "少年", "男主", "大叔", "叔叔", "大汉", "糙汉", "父亲", "爸爸", "爷爷", "老板"))
+    )
+    is_child_age = any(w in probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "儿童", "小孩", "孩子", "小学生", "顽童"))
+    # 关键修复（E4）：先判性别再判童龄，11 岁女孩走清澈女声/少女，绝不再错配男童！
+    is_boy = (not is_female) and (
+        any(w in probe for w in ("男童", "小男孩", "男孩", "少年", "顽童"))
+        or (is_child_age and (is_male_explicit or not is_female))
+    )
 
     scored: List[Tuple[int, str]] = []
     for item in VOICE_ARCHETYPE_POOL:
         vk = item["voice_key"]
         score = 0
-        if is_boy and item["gender"] == "boy":
-            score += 30
-        elif is_female and item["gender"] == "female":
-            score += 28
-        elif (not is_female and not is_boy) and item["gender"] == "male":
-            score += 18
-        elif is_female and item["gender"] != "female":
-            score -= 25
-        elif not is_female and item["gender"] == "female":
-            score -= 20
+        if is_female:
+            score += 32 if item["gender"] == "female" else -28
+            if is_child_age and vk == "longanlingxin":
+                score += 12
+        elif is_boy:
+            score += 32 if item["gender"] == "boy" else (-22 if item["gender"] == "female" else -6)
+        else:
+            score += 18 if item["gender"] == "male" else -22
 
         for tag in item["tags"]:
             if tag in probe:
                 score += 8
-        # 如果该音色已被其他角色占用，大幅降权确保角色声音差异化
         used_cnt = used.count(vk)
         score -= used_cnt * 16
-        # 若原配置已指定合法且未撞音的音色，小幅尊重
         if raw_voice and raw_voice == vk and vk in valid_keys and used_cnt == 0:
             score += 6
         scored.append((score, vk))
 
     scored.sort(key=lambda x: -x[0])
     return scored[0][1] if scored else "longanlufeng"
+
+
+_NEGATED_EMO_RE = re.compile(r"(?:别|不要|不用|不必|没|不是|切勿|莫)\s*(?:发火|生气|害怕|慌张|紧张|哭|难过|伤心|生气|激动|愤怒)")
 
 
 def resolve_vocal_acting(
@@ -156,20 +211,27 @@ def resolve_vocal_acting(
     char_persona: str = "",
     voice_key: str = "",
 ) -> Dict[str, Any]:
-    """将中文戏剧表演情绪编译为 CosyVoice / Qwen-Audio-3.0 情感演戏 instruction、语速 rate 与表演提示。"""
-    probe = " ".join([str(emotion or ""), str(vocal_delivery or ""), str(dialogue or "")])
+    """将中文戏剧表演情绪编译为情感演戏 instruction、语速 rate 与表演提示（优先显式情绪与语气，忽略否定词误触发）。"""
+    emo_probe = " ".join([str(emotion or ""), str(vocal_delivery or "")]).strip()
+    dlg_probe = _NEGATED_EMO_RE.sub("", str(dialogue or ""))
     emo_code = "neutral"
     rate = 1.02
     visual_cue = "眼神聚焦对手、口型自然清晰、情绪饱满递进"
 
-    for kws, code, spd, vcue in _EMOTION_RULES:
-        if any(k in probe for k in kws):
-            emo_code = code
-            rate = spd
-            visual_cue = vcue
+    matched_rule = False
+    for target_probe in (emo_probe, dlg_probe):
+        if not target_probe:
+            continue
+        for kws, code, spd, vcue in _EMOTION_RULES:
+            if any(k in target_probe for k in kws):
+                emo_code = code
+                rate = spd
+                visual_cue = vcue
+                matched_rule = True
+                break
+        if matched_rule:
             break
-    else:
-        # 根据标点符号兜底判断急迫/爆发感
+    if not matched_rule:
         dl = str(dialogue or "")
         if "？！" in dl or "!?" in dl or dl.count("！") >= 2 or dl.count("!") >= 2:
             emo_code = "angry"
@@ -217,11 +279,17 @@ def compile_performance_video_prompt(
     end_state: str = "",
     speaker_timbre: str = "",
     native_speech: bool = True,
+    move: str = "",
+    target_sec: float = 0.0,
+    compact_i2v: bool = False,
 ) -> str:
-    """将静态分镜图提示词编译为「动作无缝衔接 + 声线精准 + 严禁画面字幕」演戏级动态视频导演指令。"""
+    """将分镜编译为「动作无缝衔接 + 声线精准 + 严禁画面字幕 + 尊重固定机位」演戏级动态视频导演指令。"""
     from film import safety as safety_mod
     base = str(base_prompt or "").strip().rstrip("。")
-    dl = str(dialogue or "").strip()
+    # 精简 I2V 模式：首帧已像素锁死背景与服装，只保留关键动作与景别，避免 800 字冗余淹没运动词
+    if compact_i2v and len(base) > 160:
+        base = base[:160].rstrip("，、 ")
+    _, dl, _ = normalize_tts_text(str(dialogue or ""))
     ps = safety_mod.scrub_ip_names(str(prev_state or "").strip().rstrip("。"))
     es = safety_mod.scrub_ip_names(str(end_state or "").strip().rstrip("。"))
     bridge_parts = []
@@ -229,17 +297,22 @@ def compile_performance_video_prompt(
         bridge_parts.append("严格承接首帧与上一镜动作【%s】顺滑起步" % ps[:44])
     if es:
         bridge_parts.append("本镜收尾动作稳定定格于【%s】供下一镜自然衔接" % es[:44])
+    if target_sec and float(target_sec) >= 1.5:
+        bridge_parts.append("前%.1f秒内完成核心动作与台词节拍" % min(4.5, float(target_sec)))
     bridge_clause = "，".join(bridge_parts)
     no_text_guard = "纯净无文字电影画面，严禁在画面中生成任何中英文字幕、文字气泡、花字或水印"
+    is_locked_cam = (str(move or "").strip() == "固定") or ("固定运镜" in base)
 
     if not dl:
-        # 无台词纯动作/反应镜：强化物理运动连贯性与前后镜衔接
         parts = []
         if physical_beat:
             parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。")))
         if bridge_clause:
             parts.append(bridge_clause)
-        parts.append("电影感连续实拍级动态运镜，人物动作连贯自然、呼吸与微表情真实流动，严禁画面静止凝固")
+        if is_locked_cam:
+            parts.append("固定机位稳拍，人物动作、呼吸与微表情真实自然流动，严禁画面静止凝固")
+        else:
+            parts.append("电影感连续实拍级动态运镜，人物动作连贯自然、呼吸与微表情真实流动，严禁画面静止凝固")
         parts.append(no_text_guard)
         motion_clause = "，".join(p for p in parts if p)
         return "%s。动态表演：%s。" % (base, motion_clause) if base else motion_clause + "。"
@@ -257,6 +330,8 @@ def compile_performance_video_prompt(
     timbre_txt = ("用%s" % str(speaker_timbre).strip()) if str(speaker_timbre or "").strip() else ""
 
     perf_parts = []
+    if is_locked_cam:
+        perf_parts.append("固定机位稳拍")
     if bridge_clause:
         perf_parts.append(bridge_clause)
     if audio_driven:

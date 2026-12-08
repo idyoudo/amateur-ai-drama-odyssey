@@ -2222,17 +2222,67 @@ def _sync_extracted_locations(p, extracted_locs, scenes=None):
     return existing
 
 
+def _norm_loc_name(name):
+    import re as _re
+    return _re.sub(r"[\s·•\-—_（）()【】\[\]《》「」『』,，。、：:]+", "", str(name or "").strip()).lower()
+
+
+def _project_location_meta(p, location_id="", location_name=""):
+    """查找项目对应场景的元数据字典（Pass 1 精确 ID；Pass 2 名称归一化匹配，绝不跨无关 ID 串场）。"""
+    locs = (p.source_meta or {}).get("locations") or [] if p else []
+    lid = str(location_id or "").strip()
+    lname = str(location_name or "").strip()
+    if lid:
+        for loc in locs:
+            if isinstance(loc, dict) and str(loc.get("location_id") or "").strip() == lid:
+                return loc
+    if lname:
+        norm_q = _norm_loc_name(lname)
+        for loc in locs:
+            if not isinstance(loc, dict):
+                continue
+            cand_lid = str(loc.get("location_id") or "").strip()
+            if lid and cand_lid and cand_lid != lid:
+                continue
+            cname = str(loc.get("name") or "").strip()
+            if cname == lname or (norm_q and _norm_loc_name(cname) == norm_q):
+                return loc
+    return None
+
+
 def _project_location_image(p, location_id="", location_name=""):
     """查找项目对应场景的已生成定景基准图 URL。"""
-    locs = (p.source_meta or {}).get("locations") or []
-    for loc in locs:
-        if not isinstance(loc, dict):
-            continue
-        if (location_id and loc.get("location_id") == location_id) or (location_name and loc.get("name") == location_name):
-            img = loc.get("image_key") or ""
-            if media_cache.is_media_url(img):
-                return img
+    loc = _project_location_meta(p, location_id=location_id, location_name=location_name)
+    if loc:
+        img = loc.get("image_key") or ""
+        if media_cache.is_media_url(img):
+            return img
     return ""
+
+
+_DEFAULT_NEG_PROMPT = "多余人物, 路人, 克隆分身, 重影, 字幕, 水印, 乱码文字, 拼贴分格, 畸形手指"
+
+
+def _project_aspect_spec(p):
+    """统一返回项目画幅/分辨率/响度规格，消除生图/视频/合成三处口径分裂。"""
+    is_short = ((p.episode_seconds if p else 1800) or 1800) <= 300
+    raw_aspect = str(((p.delivery_spec or {}).get("master") if p else "") or ("9:16" if is_short else "16:9"))
+    is_vert = "9:16" in raw_aspect
+    is_scope = ("2.39" in raw_aspect) or ("21:9" in raw_aspect)
+    img_size = "1080*1920" if is_vert else "1920*1080"
+    vid_ratio = "9:16" if is_vert else ("21:9" if is_scope else "16:9")
+    target_w, target_h = (720, 1280) if is_vert else ((1280, 536) if is_scope else (1280, 720))
+    target_lufs = -16.0 if is_short else -23.0
+    return {
+        "is_short": is_short,
+        "raw_aspect": raw_aspect,
+        "is_vert": is_vert,
+        "img_size": img_size,
+        "vid_ratio": vid_ratio,
+        "target_w": target_w,
+        "target_h": target_h,
+        "target_lufs": target_lufs,
+    }
 
 
 def _project_visual_constitution(p):
@@ -2666,52 +2716,71 @@ def batch_shots(project_id: int, body: dict):
         rows = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.id.in_(ids)).order_by(jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
-        # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 角色净图；镜 2..K 挂上一镜尾帧/关键帧 + 说话角色 + 场景图，确保场景绝不被挤掉）
+        # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 角色净图；支持最多 3 位出场角色且说话人优先）
         from film import preflight_qc as _pqc
+        from film.qc import clip_qc as _clip_qc
         scene_last_frame = {}
-        p_is_short = ((p.episode_seconds if p else 1800) or 1800) <= 300
-        p_aspect = str(((p.delivery_spec or {}).get("master") if p else "") or ("9:16" if p_is_short else "16:9"))
-        # Wan 2.7 多图编辑要求像素落在 [768*768, 2048*2048]，1080*1920 保证严格 9:16 竖图不退化为 2048x2048 方图！
-        img_size = "1080*1920" if "9:16" in p_aspect else "1920*1080"
+        aspec = _project_aspect_spec(p)
+        p_aspect = aspec["raw_aspect"]
+        img_size = aspec["img_size"]
         portrait_keys = list(portraits.keys())
         for r in rows:
             if real_mode:
                 sc_key = (r.episode_id, r.scene_no)
-                cont = r.continuity or {}
+                cont = dict(r.continuity or {})
+                loc_meta = _project_location_meta(p, cont.get("location_id") or "", cont.get("location") or "") if p else None
                 loc_img = _project_location_image(p, cont.get("location_id") or "", cont.get("location") or "") if p else ""
+                speaker_nm = str(cont.get("speaker") or "").strip()
+                raw_chars = list(r.characters or [])
+                if speaker_nm and speaker_nm in raw_chars:
+                    raw_chars = [speaker_nm] + [x for x in raw_chars if x != speaker_nm]
+                elif speaker_nm:
+                    raw_chars = [speaker_nm] + raw_chars
                 char_pairs = []  # list of (char_name, portrait_url)
                 seen_pu = set()
-                for cn in (r.characters or []):
+                for cn in raw_chars:
                     m_cn = _pqc._match_char_name(cn, portrait_keys) if cn else ""
                     pu = portraits.get(cn) or (portraits.get(m_cn) if m_cn else "")
                     if pu and pu not in seen_pu:
                         seen_pu.add(pu)
                         char_pairs.append((cn, pu))
 
-                # 核心一致性铁律：
-                # 1) 始终将空镜场景母图 loc_img 置于图1（锁死河面宽度/大树/道具空间位置，绝不缩水成水沟或左右翻转）；
-                # 2) 出场角色净版定妆照置于图2..图3（每人唯一一张，绝不同时塞「含该角色的上一镜 + 该角色定妆照」诱发双胞胎分身！）；
-                # 3) 显式在提示词头部写入【图1/图2/图3多图强绑定】指令，符合 Wan 2.7 / Vidu / Seedream 官方多图语义对齐规范。
+                # 核心一致性铁律（完全动态、题材中立，绝不硬编码特定剧集地貌）：
+                # 1) 空镜场景母图 loc_img 置于图1（动态继承该场景名称/时段/天气/空间锚点）；
+                # 2) 最多 3 位出场角色净版定妆照置于图2..图4（说话人优先、统一 IP 安全槽位「人物A/B/C」）；
+                # 3) 显式人数锁定 + negative_prompt 防克隆分身/背景路人/画面文字。
                 ordered_raw_refs = []
                 bind_clauses = []
                 if loc_img:
                     ordered_raw_refs.append(loc_img)
                     sh_size_lbl = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}.get(str(r.size or "").upper(), str(r.size or "中近景"))
+                    loc_desc_parts = []
+                    if isinstance(loc_meta, dict):
+                        if loc_meta.get("name"):
+                            loc_desc_parts.append("场景「%s」" % str(loc_meta["name"])[:24])
+                        tod_w = "/".join(x for x in (str(loc_meta.get("time_of_day") or "").strip(), str(loc_meta.get("weather") or "").strip()) if x)
+                        if tod_w:
+                            loc_desc_parts.append("时段天气%s" % tod_w)
+                        if loc_meta.get("visual_anchor"):
+                            loc_desc_parts.append("核心空间特征：%s" % str(loc_meta["visual_anchor"])[:40])
+                    loc_desc = "、".join(loc_desc_parts) or "同一固定场景环境与时段光线"
                     if str(r.size or "").upper() in ("WS", "LS", "MLS"):
                         bind_clauses.append(
-                            "图1为固定空镜场景设定图，严格继承图1的宽阔水面尺度、河岸地貌、树木与道具风格及晴朗日光色温，严禁把宽水面缩成窄水沟或改变时段天色；按本镜「%s」与剧情动作自然调度人物姿态" % sh_size_lbl
+                            "图1为固定空镜场景设定图，严格继承图1的%s、空间尺度、陈设道具与色温，严禁改变场景结构或时段天色；按本镜「%s」与剧情动作自然调度人物姿态" % (loc_desc, sh_size_lbl)
                         )
                     else:
                         bind_clauses.append(
-                            "图1仅为同一地点的环境设定参考（保持图1宽阔河面质感、大树/道具风格与日光色温一致，严禁变成窄水沟或变天色），但必须按本镜「%s」机位重新构图聚焦人物动态表演，严禁照搬图1远景原图生硬贴人或让人物僵直站立" % sh_size_lbl
+                            "图1仅为同一地点的环境设定参考（保持图1的%s与光影色温一致），但必须按本镜「%s」机位重新构图聚焦人物动态表演，严禁照搬远景原图生硬贴人或让人物僵直站立" % (loc_desc, sh_size_lbl)
                         )
-                for cn, pu in char_pairs[:2]:
+                slot_labels = ["人物A", "人物B", "人物C"]
+                bound_chars = char_pairs[:3]
+                for c_idx, (cn, pu) in enumerate(bound_chars):
                     ordered_raw_refs.append(pu)
                     idx_ref = len(ordered_raw_refs)
-                    bind_clauses.append("图%d为角色「%s」的唯一外貌与服装参考" % (idx_ref, cn))
+                    slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
+                    safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
+                    bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
                 if not loc_img:
-                    # 仅在完全没有空镜场景锚点时，才降级参考同场上一镜背景
-                    sc_key = (r.episode_id, r.scene_no)
                     prev_ref = scene_last_frame.get(sc_key)
                     if not prev_ref:
                         prev_row = s.scalars(select(jobs_db.Shot).where(
@@ -2729,8 +2798,10 @@ def batch_shots(project_id: int, body: dict):
                         ordered_raw_refs.insert(0, prev_ref)
                         bind_clauses.insert(0, "图1为同场上一镜环境背景参考，保持空间与光线连续")
 
-                if ordered_raw_refs:
-                    bind_clauses.append("画面中每个指定角色仅允许出现一次，严禁克隆分身或凭空新增多余人物")
+                if bound_chars:
+                    bind_clauses.append("画面严格仅含本镜指定的 %d 位人物，每人仅出现一次，严禁克隆分身或凭空新增背景路人" % len(bound_chars))
+                elif not (r.characters or []):
+                    bind_clauses.append("本镜为空镜或静物镜，画面严禁凭空出现多余人物")
                 refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:4]]
                 try:
                     base_safe = _apply_safety_prompt(
@@ -2738,15 +2809,27 @@ def batch_shots(project_id: int, body: dict):
                         characters=r.characters or [],
                         character_bibles=bibles,
                     )
-                    safe_prompt = ("【多图参考强锁定：%s。】%s" % ("；".join(bind_clauses), base_safe)) if bind_clauses else base_safe
-                    sub = img_ad.submit({"prompt": safe_prompt,
-                                         "reference_images": refs, "n": 1, "size": img_size})
+                    bind_header = safety_mod.scrub_ip_names("；".join(bind_clauses), characters=r.characters or [], character_bibles=bibles) if bind_clauses else ""
+                    safe_prompt = ("【多图参考强锁定：%s。】%s" % (bind_header, base_safe)) if bind_header else base_safe
+                    sub = img_ad.submit({
+                        "prompt": safe_prompt,
+                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "reference_images": refs,
+                        "n": 1,
+                        "size": img_size,
+                    })
                     raw_url = str(sub.get("url") or "").strip()
                     if not raw_url:
                         raise RuntimeError("供应商返回空图片 URL")
-                    url = media_cache.persist_remote_media(raw_url, kind="image", default_ext=".png")
-                    if not (media_cache.is_media_url(url) or media_cache.is_remote_url(url)):
-                        raise RuntimeError("关键帧图片持久化失败")
+                    url = media_cache.persist_remote_media(raw_url, kind="image", default_ext=".png", strict=True)
+                    local_kf = media_cache.local_media_path(url)
+                    if local_kf:
+                        kf_qc = _clip_qc.check_keyframe_image(local_kf, expected_aspect=p_aspect)
+                        cont["keyframe_qc"] = kf_qc
+                        r.continuity = dict(cont)
+                        flag_modified(r, "continuity")
+                        if kf_qc.get("verdict") == "fail":
+                            raise RuntimeError("关键帧 Tier-1 QC 拦截：%s" % "；".join(kf_qc.get("reasons") or []))
                     r.image_key = url
                     r.status = "已生成"
                     if media_cache.is_media_url(r.image_key):
@@ -2808,14 +2891,17 @@ def _resolve_public_audio_url(cont):
 
 
 def _synthesize_shot_voice_in_session(s, sh, body=None):
-    """在当前 DB 会话内为镜头生成带情绪演戏控制的 TTS 配音（CosyVoice v2/v3 instruction + rate）。"""
-    from film import acting as acting_mod
+    """在当前 DB 会话内为镜头生成带情绪演戏控制的 TTS 配音（清洗舞台指令、兼容 URL/字节双格式、统一去头尾静音）。"""
+    from film import acting as acting_mod, preflight_qc as _pqc
     from film.suppliers import adapter as sup_adapter
     body = body or {}
-    text = (body.get("text") or sh.dialogue or "").strip()
-    if not text:
+    raw_text = (body.get("text") or sh.dialogue or "").strip()
+    if not raw_text:
         return None, False
-    sh.dialogue = text
+    tts_text, sub_text, extra_cues = acting_mod.normalize_tts_text(raw_text)
+    if not tts_text:
+        return None, False
+    sh.dialogue = sub_text or raw_text
     tts_cfg = _project_model_config(sh.project_id).get("tts", {})
     tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
     real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
@@ -2825,10 +2911,16 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
     lookup_names = ([speaker_name] if speaker_name else []) + list(sh.characters or [])
     char_persona = ""
     if lookup_names:
+        all_chars = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == sh.project_id)).all()
+        by_cname = {c.name: c for c in all_chars if c.name}
+        ckeys = list(by_cname.keys())
         for cand_name in lookup_names:
-            c_row = s.scalars(select(jobs_db.Character).where(
-                jobs_db.Character.project_id == sh.project_id,
-                jobs_db.Character.name == cand_name)).first()
+            c_row = by_cname.get(cand_name)
+            if c_row is None and cand_name:
+                m_nm = _pqc._match_char_name(cand_name, ckeys)
+                if m_nm:
+                    c_row = by_cname.get(m_nm)
             if c_row is not None:
                 if not voice and c_row.voice_key and c_row.voice_key != "v1":
                     voice = c_row.voice_key
@@ -2839,37 +2931,51 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
                 char_persona = "、".join([x for x in parts if x])[:36]
                 if voice:
                     break
+    merged_delivery = "，".join(x for x in (
+        str(body.get("vocal_delivery") or cont.get("vocal_delivery") or "").strip(),
+        extra_cues,
+    ) if x)
     acting_spec = acting_mod.resolve_vocal_acting(
         emotion=str(body.get("emotion") or cont.get("emotion") or ""),
-        dialogue=text,
-        vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
+        dialogue=tts_text,
+        vocal_delivery=merged_delivery,
         char_persona=char_persona,
         voice_key=voice,
     )
     if real_mode:
         sub = tts_ad.submit({
-            "prompt": text,
+            "prompt": tts_text,
             "voice": voice or "longanlufeng",
             "instruction": acting_spec["instruction"],
             "rate": acting_spec["rate"],
         })
-        raw_voice_url = sub.get("url") or ""
+        raw_voice_url = str(sub.get("url") or "").strip()
+        audio_bytes = sub.get("audio_bytes")
         cont["source_voice_url"] = raw_voice_url
-        persisted_voice_url = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
-        # 针对多角色/儿童音色在底层模型仅提供有限系统音色时做声学声道保速微变调（彻底解决 8 岁男童听起来老气问题）
+        if audio_bytes:
+            import tempfile as _tf_ab
+            with _tf_ab.TemporaryDirectory(prefix="aado_ttsb_") as _td_ab:
+                raw_mp3 = os.path.join(_td_ab, "shot_%d_raw.mp3" % sh.shot_no)
+                with open(raw_mp3, "wb") as _fp_ab:
+                    _fp_ab.write(audio_bytes)
+                persisted_voice_url = media_cache.persist_local_media(raw_mp3, kind="audio", default_ext=".mp3")
+        else:
+            persisted_voice_url = media_cache.persist_remote_media(
+                raw_voice_url, kind="audio", default_ext=".mp3", strict=True
+            )
+        # 统一做前导静音修剪 + 必要时的童声/声道保速微变调（彻底消除起音滞后与童声老气问题）
         pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
         pitch_applied = False
-        if abs(pitch_ratio - 1.0) >= 0.025:
-            local_v_in = media_cache.local_media_path(persisted_voice_url)
-            if local_v_in:
-                import tempfile as _tf_vp
-                with _tf_vp.TemporaryDirectory(prefix="aado_vpitch_") as _td_vp:
-                    shifted_mp3 = os.path.join(_td_vp, "shot_%d_shifted.mp3" % sh.shot_no)
-                    if acting_mod.apply_vocal_timbre_shift(local_v_in, shifted_mp3, pitch_ratio=pitch_ratio):
-                        if os.path.exists(shifted_mp3) and os.path.getsize(shifted_mp3) > 256:
-                            persisted_voice_url = media_cache.persist_local_media(
-                                shifted_mp3, kind="audio", default_ext=".mp3")
-                            pitch_applied = True
+        local_v_in = media_cache.local_media_path(persisted_voice_url)
+        if local_v_in:
+            import tempfile as _tf_vp
+            with _tf_vp.TemporaryDirectory(prefix="aado_vpitch_") as _td_vp:
+                shifted_mp3 = os.path.join(_td_vp, "shot_%d_proc.mp3" % sh.shot_no)
+                if acting_mod.apply_vocal_timbre_shift(local_v_in, shifted_mp3, pitch_ratio=pitch_ratio, trim_silence=True):
+                    if os.path.exists(shifted_mp3) and os.path.getsize(shifted_mp3) > 256:
+                        persisted_voice_url = media_cache.persist_local_media(
+                            shifted_mp3, kind="audio", default_ext=".mp3")
+                        pitch_applied = abs(pitch_ratio - 1.0) >= 0.025
         cont["voice_url"] = persisted_voice_url
         cont["voice_status"] = "已完成"
         cont["voice_key"] = voice or "longanlufeng"
@@ -2882,7 +2988,7 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
         cont["acting_rate"] = acting_spec["rate"]
         _record_usage(s, "tts", "shot_voice", tts_cfg.get("model", ""),
                       project_id=sh.project_id, episode_id=sh.episode_id,
-                      usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(text),
+                      usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(tts_text),
                       elapsed_ms=sub.get("elapsed_ms") or 0)
     else:
         pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
@@ -2902,9 +3008,10 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
 
 
 @app.post("/api/dramas/{project_id}/characters/auto-cast-voices")
-def auto_cast_project_voices(project_id: int):
-    """一键为项目全员重新分配差异化真实音色（解决 10 角色挤在 2 个音色念书稿的问题，0 模型费用）。"""
+def auto_cast_project_voices(project_id: int, body: dict = None):
+    """一键为项目全员分配差异化真实音色（支持 preserve_existing=True 断点续跑保声线，0 模型费用）。"""
     from film import acting as acting_mod
+    preserve_existing = bool((body or {}).get("preserve_existing", False))
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
@@ -2912,8 +3019,15 @@ def auto_cast_project_voices(project_id: int):
         chars = s.scalars(select(jobs_db.Character).where(
             jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
         used = []
+        if preserve_existing:
+            for c in chars:
+                if c.voice_key and c.voice_key != "v1":
+                    used.append(c.voice_key)
         mapping = []
         for c in chars:
+            if preserve_existing and c.voice_key and c.voice_key != "v1":
+                mapping.append({"id": c.id, "name": c.name, "voice_key": c.voice_key, "preserved": True})
+                continue
             bib = ((c.source_meta or {}).get("bible") or {})
             vis = bib.get("visual") or {}
             per = bib.get("persona") or {}
@@ -2927,7 +3041,7 @@ def auto_cast_project_voices(project_id: int):
             vk = acting_mod.pick_distinct_voice(info, used_voices=used)
             used.append(vk)
             c.voice_key = vk
-            mapping.append({"id": c.id, "name": c.name, "voice_key": vk})
+            mapping.append({"id": c.id, "name": c.name, "voice_key": vk, "preserved": False})
         s.commit()
     return {"project_id": project_id, "updated": len(mapping), "cast": mapping}
 
@@ -3002,22 +3116,6 @@ def gen_shot_video(shot_id: int, body: dict = None):
             characters=sh.characters or [],
             character_bibles=bibles_v,
         )
-        # 编译演戏级动态视频提示词（注入前后镜动作衔接桥接 + 角色声线年龄指示 + 严禁画面生成任何字幕）
-        prompt = acting_mod.compile_performance_video_prompt(
-            base_prompt,
-            dialogue=sh.dialogue or "",
-            speaker=speaker_name,
-            emotion=str(body.get("emotion") or cont.get("emotion") or ""),
-            physical_beat=str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or ""),
-            vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
-            characters=sh.characters or [],
-            size=sh.size or "MCU",
-            audio_driven=bool(drive_audio_url),
-            prev_state=str(cont.get("prev_state") or ""),
-            end_state=str(cont.get("end_state") or ""),
-            speaker_timbre=speaker_timbre,
-            native_speech=(audio_mode != "first_frame_tts"),
-        )
         refs = []
         if body.get("first_frame_url") and media_cache.is_media_url(body.get("first_frame_url")):
             refs.append(media_cache.resolve_for_provider(body.get("first_frame_url")))
@@ -3030,16 +3128,51 @@ def gen_shot_video(shot_id: int, body: dict = None):
                     resolved = media_cache.resolve_for_provider(portraits_v[cn])
                     if resolved not in refs:
                         refs.append(resolved)
+
+        # 按实测配音时长动态决定视频生成秒数，防止长台词硬挤进 5 秒导致超速或腰斩
+        import math as _math
+        base_dur_sec = float(body.get("duration") or sh.duration or 5)
+        voice_dur_sec = 0.0
+        local_v_chk = media_cache.local_media_path(cont.get("voice_url") or "")
+        if local_v_chk:
+            try:
+                from film.timeline import compose as _m9p
+                if _m9p.ffmpeg_available():
+                    voice_dur_sec = float(_m9p._probe_media(local_v_chk).get("duration") or 0.0)
+            except Exception:  # noqa: BLE001
+                voice_dur_sec = 0.0
+        target_dur_sec = max(base_dur_sec, (voice_dur_sec + 0.6) if voice_dur_sec > 0.2 else base_dur_sec)
+
+        # 编译演戏级动态视频提示词（注入运镜/时长/前后镜动作衔接桥接 + 角色声线年龄指示 + I2V 精简指令）
+        prompt = acting_mod.compile_performance_video_prompt(
+            base_prompt,
+            dialogue=sh.dialogue or "",
+            speaker=speaker_name,
+            emotion=str(body.get("emotion") or cont.get("emotion") or ""),
+            physical_beat=str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or ""),
+            vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
+            characters=sh.characters or [],
+            size=sh.size or "MCU",
+            move=sh.move or "固定",
+            target_sec=target_dur_sec,
+            audio_driven=bool(drive_audio_url),
+            prev_state=str(cont.get("prev_state") or ""),
+            end_state=str(cont.get("end_state") or ""),
+            speaker_timbre=speaker_timbre,
+            native_speech=(audio_mode != "first_frame_tts"),
+            compact_i2v=bool(refs),
+        )
         if real_mode:
-            dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
-            is_short_v = ((p_row.episode_seconds if p_row else 1800) or 1800) <= 300
-            raw_aspect = str(((p_row.delivery_spec or {}).get("master") if p_row else "") or ("9:16" if is_short_v else "16:9"))
-            vid_ratio = "9:16" if "9:16" in raw_aspect else ("21:9" if "2.39" in raw_aspect or "21:9" in raw_aspect else "16:9")
+            dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
+            aspec_v = _project_aspect_spec(p_row)
+            vid_ratio = aspec_v["vid_ratio"]
             submit_payload = {
                 "prompt": prompt,
+                "negative_prompt": _DEFAULT_NEG_PROMPT,
                 "reference_images": refs,
                 "duration": dur,
                 "ratio": vid_ratio,
+                "aspect_ratio": vid_ratio,
                 "resolution": "720P",
                 "audio_mode": audio_mode,
                 "prompt_extend": False,
@@ -3127,17 +3260,32 @@ def refresh_shot_video(shot_id: int):
             cont.pop("video_error", None)
             if q.get("url"):
                 cont.setdefault("source_video_url", q["url"])
-                cont["video_url"] = media_cache.persist_remote_media(q["url"], kind="video", default_ext=".mp4")
-                # 自动抽取清晰尾帧（避开末 0.35s 常见漂移），供同场下一镜做视觉接力
+                cont["video_url"] = media_cache.persist_remote_media(
+                    q["url"], kind="video", default_ext=".mp4", strict=True
+                )
                 local_vid = media_cache.local_media_path(cont["video_url"])
                 if local_vid:
+                    from film.qc import clip_qc as _clip_qc
                     from film.timeline import compose as _m9comp
-                    import tempfile as _tf_tail
-                    with _tf_tail.TemporaryDirectory(prefix="aado_tail_") as td_tail:
-                        tail_png = os.path.join(td_tail, "tail_%d.png" % sh.shot_no)
-                        if _m9comp.extract_tail_frame(local_vid, tail_png, offset_from_end=0.35):
-                            cont["extracted_tail_frame"] = media_cache.persist_local_media(
-                                tail_png, kind="image", default_ext=".png")
+                    p_rf = s.get(jobs_db.Project, sh.project_id)
+                    aspec_rf = _project_aspect_spec(p_rf)
+                    req_sp = bool(cont.get("use_native_audio") and (sh.dialogue or "").strip())
+                    vqc = _clip_qc.check_video_clip(
+                        local_vid,
+                        expected_aspect=aspec_rf["raw_aspect"],
+                        require_speech=req_sp,
+                    )
+                    cont["video_qc"] = vqc
+                    if vqc.get("verdict") == "fail":
+                        cont["video_status"] = "失败"
+                        cont["video_error"] = "Tier-1 QC 拦截：%s" % "；".join(vqc.get("reasons") or [])
+                    else:
+                        import tempfile as _tf_tail
+                        with _tf_tail.TemporaryDirectory(prefix="aado_tail_") as td_tail:
+                            tail_png = os.path.join(td_tail, "tail_%d.png" % sh.shot_no)
+                            if _m9comp.extract_tail_frame(local_vid, tail_png, offset_from_end=0.35):
+                                cont["extracted_tail_frame"] = media_cache.persist_local_media(
+                                    tail_png, kind="image", default_ext=".png")
             if not cont.get("usage_logged"):
                 import time as _time
                 cont["usage_logged"] = True
@@ -3214,24 +3362,35 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
             _record_usage(s, "text", "safe_prompt_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
                           project_id=sh.project_id, episode_id=sh.episode_id,
                           usage=rw_usage, elapsed_ms=rw_ms)
-        sh.continuity = cont
+        sh.continuity = dict(cont)
+        flag_modified(sh, "continuity")
         s.commit()
 
-        # 第 2 步：不带易撞脸旧定妆参考图，以全新原创风格重抽关键帧
+        aspec_sr = _project_aspect_spec(p_sr)
+        # 第 2 步：不带易撞脸旧定妆参考图，以全新原创风格重抽关键帧（保持画幅与负向词一致）
         img_cfg = proj_cfg.get("image", {})
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_img = not isinstance(img_ad, sup_adapter.MockProvider)
         if regen_img:
             if real_img:
                 try:
-                    sub = img_ad.submit({"prompt": safe_prompt, "reference_images": [], "n": 1})
+                    sub = img_ad.submit({
+                        "prompt": safe_prompt,
+                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "reference_images": [],
+                        "n": 1,
+                        "size": aspec_sr["img_size"],
+                    })
                 except Exception as e:  # noqa: BLE001
                     emsg = str(e)
                     if "Arrearage" in emsg or "overdue" in emsg.lower():
                         raise HTTPException(status_code=402, detail="百炼账号余额/套餐额度不足（Arrearage）。已保存 AI 防撞脸安全提示词，充值后点重试即可立即生成。")
                     raise HTTPException(status_code=502, detail="防撞脸重抽关键帧失败：%s" % emsg)
-                url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
-                sh.image_key = url or ("mock/shot_%d_safe.png" % sh.shot_no)
+                raw_url_sr = str(sub.get("url") or "").strip()
+                if not raw_url_sr:
+                    raise HTTPException(status_code=502, detail="防撞脸重抽关键帧返回空图片 URL")
+                url = media_cache.persist_remote_media(raw_url_sr, kind="image", default_ext=".png", strict=True)
+                sh.image_key = url
                 sh.status = "已生成"
                 _record_usage(s, "image", "safe_regen_image", img_cfg.get("model", ""),
                               project_id=sh.project_id, episode_id=sh.episode_id,
@@ -3242,17 +3401,36 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                 sh.status = "已生成"
             s.commit()
 
-        # 第 3 步：用新关键帧与安全提示词立即重提交视频
+        # 第 3 步：用新关键帧与安全提示词立即重提交视频（保持 ratio/prompt_extend/audio_mode 护栏一致）
         vid_cfg = proj_cfg.get("video", {})
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_vid = not isinstance(vid_ad, sup_adapter.MockProvider)
         if regen_vid:
+            from film import acting as _act_sr
             cont = dict(sh.continuity or {})
+            sr_audio_mode = _act_sr.normalize_audio_mode(
+                body.get("audio_mode") or (((p_sr.source_meta or {}).get("audio_mode")) if p_sr else "")
+            )
             if real_vid:
                 refs = [media_cache.resolve_for_provider(sh.image_key)] if media_cache.is_media_url(sh.image_key) else []
                 dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
+                vpayload = {
+                    "prompt": safe_prompt,
+                    "negative_prompt": _DEFAULT_NEG_PROMPT,
+                    "reference_images": refs,
+                    "duration": dur,
+                    "ratio": aspec_sr["vid_ratio"],
+                    "aspect_ratio": aspec_sr["vid_ratio"],
+                    "resolution": "720P",
+                    "audio_mode": sr_audio_mode,
+                    "prompt_extend": False,
+                }
+                if sr_audio_mode == "tts_r2v" and (sh.dialogue or "").strip():
+                    drv_u = _resolve_public_audio_url(cont)
+                    if drv_u:
+                        vpayload["audio_url"] = drv_u
                 try:
-                    vsub = vid_ad.submit({"prompt": safe_prompt, "reference_images": refs, "duration": dur})
+                    vsub = vid_ad.submit(vpayload)
                 except Exception as e:  # noqa: BLE001
                     emsg = str(e)
                     if "Arrearage" in emsg or "overdue" in emsg.lower():
@@ -3264,6 +3442,9 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                 cont["video_model"] = vid_cfg.get("model") or ""
                 cont["video_duration_req"] = dur
                 cont["video_submitted_at"] = _time.time()
+                cont["audio_mode"] = sr_audio_mode
+                cont["audio_driven"] = bool(vsub.get("audio_driven"))
+                cont["use_native_audio"] = bool(vsub.get("native_audio"))
                 cont["usage_logged"] = False
                 cont.pop("video_error", None)
                 cont.pop("video_url", None)
@@ -3273,7 +3454,8 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                 cont["video_url"] = "mock/shot_%d_safe.mp4" % sh.shot_no
                 cont["video_model"] = "演示数据"
                 cont.pop("video_error", None)
-            sh.continuity = cont
+            sh.continuity = dict(cont)
+            flag_modified(sh, "continuity")
             s.commit()
 
         return {
@@ -3323,28 +3505,34 @@ def list_candidates(shot_id: int):
 
 @app.post("/api/shots/{shot_id}/candidates")
 def gen_candidates(shot_id: int):
-    """为镜头生成候选（抽卡）：已配图像模型时自动带角色定妆参考图调真实生图，否则 Mock 4 候选。"""
-    import random
+    """为镜头生成候选（抽卡）：真实模式使用 Tier-1 图像质量评分择优（绝不伪造随机数），Mock 模式 score=None。"""
+    from film.qc import clip_qc as _clip_qc
     from film.suppliers import adapter as sup_adapter
     with Session() as s:
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
+        p_c = s.get(jobs_db.Project, sh.project_id)
+        aspec_c = _project_aspect_spec(p_c)
         img_cfg = _project_model_config(sh.project_id).get("image", {})
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         _, portraits = _project_character_maps(s, sh.project_id)
         s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id == shot_id).delete()
-        rnd = random.Random(shot_id)
         urls = []
         if real_mode:
             refs = [media_cache.resolve_for_provider(portraits[cn])
                     for cn in (sh.characters or []) if portraits.get(cn)]
             try:
-                sub = img_ad.submit({"prompt": _apply_safety_prompt(sh.prompt or ("镜头 %d" % sh.shot_no)),
-                                     "reference_images": refs, "n": 2})
+                sub = img_ad.submit({
+                    "prompt": _apply_safety_prompt(sh.prompt or ("镜头 %d" % sh.shot_no)),
+                    "negative_prompt": _DEFAULT_NEG_PROMPT,
+                    "reference_images": refs,
+                    "n": 2,
+                    "size": aspec_c["img_size"],
+                })
                 raw_urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
-                urls = [media_cache.persist_remote_media(u, kind="image", default_ext=".png") for u in raw_urls]
+                urls = [media_cache.persist_remote_media(u, kind="image", default_ext=".png", strict=True) for u in raw_urls]
                 _record_usage(s, "image", "shot_candidates", img_cfg.get("model", ""),
                               project_id=sh.project_id, episode_id=sh.episode_id,
                               usage=sub.get("usage"), image_count=sub.get("image_count") or len(urls) or 1,
@@ -3352,17 +3540,28 @@ def gen_candidates(shot_id: int):
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="镜头抽卡生图失败：%s" % e)
         if urls:
-            for i, u in enumerate(urls, 1):
+            scored = []
+            for u in urls:
+                lp = media_cache.local_media_path(u)
+                sc_val = _clip_qc.score_keyframe_candidate(lp, expected_aspect=aspec_c["raw_aspect"]) if lp else None
+                scored.append((u, sc_val))
+            best_idx = 0
+            best_val = -1
+            for k, (_u, sc_val) in enumerate(scored):
+                if sc_val is not None and sc_val > best_val:
+                    best_val = sc_val
+                    best_idx = k
+            for i, (u, sc_val) in enumerate(scored, 1):
                 s.add(jobs_db.Candidate(shot_id=shot_id, idx=i, image_key=u,
-                      score=rnd.randint(82, 97), selected=(i == 1)))
+                      score=sc_val, selected=(i - 1 == best_idx)))
             sh.status = "已生成"
-            sh.image_key = urls[0]
+            sh.image_key = scored[best_idx][0]
             cnt = len(urls)
         else:
             for i in range(1, 5):
                 s.add(jobs_db.Candidate(shot_id=shot_id, idx=i,
                       image_key="mock/shot%d_cand%d.png" % (sh.shot_no, i),
-                      score=rnd.randint(70, 96), selected=False))
+                      score=None, selected=False))
             cnt = 4
         s.commit()
     return {"count": cnt, "real": bool(urls)}
@@ -3548,20 +3747,18 @@ def playground_tasks():
 
 @app.post("/api/dramas/{project_id}/produce")
 def produce(project_id: int):
-    """一键全流程：流水线 + 分镜派生 + 抽卡候选 + 成片组装，返回汇总。"""
-    import random
+    """一键全流程：流水线 + 分镜派生 + 抽卡候选 + 成片组装，返回汇总（无实测图像时不伪造随机评分）。"""
     # 1) 流水线（内部已派生分镜表）+ 剧本落库
     run = run_project(project_id)
     with Session() as s:
         shots = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id).order_by(jobs_db.Shot.shot_no)).all()
-        # 2) 抽卡：每镜 4 候选
+        # 2) 抽卡：每镜 4 候选（Mock 模式诚实置 score=None）
         for sh in shots:
             s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id == sh.id).delete()
-            rnd = random.Random(sh.id)
             for i in range(1, 5):
                 s.add(jobs_db.Candidate(shot_id=sh.id, idx=i,
-                      image_key="mock/shot%d_c%d.png" % (sh.shot_no, i), score=rnd.randint(70, 96)))
+                      image_key="mock/shot%d_c%d.png" % (sh.shot_no, i), score=None))
         # 3) 标记镜头已生成
         for sh in shots:
             sh.status = "已生成"
@@ -3734,12 +3931,36 @@ def qc_report(project_id: int, episode: Optional[int] = None):
         "verdict": "pass" if (dlg_total == 0 or voice_ready == dlg_total) else "fail",
     })
 
-    # 8) 字幕防重叠与画面无字护栏（配置实测）
+    # 8) 字幕防重叠与单镜 Tier-1 媒体实测（绝不硬编码 pass！）
+    sub_audit_ok = (comp_entry or {}).get("subtitle_audit_ok") if isinstance(comp_entry, dict) else None
+    sub_audit_failed = (comp_entry or {}).get("subtitle_audit_failed") or [] if isinstance(comp_entry, dict) else []
+    vqc_failed_shots = [
+        sh.shot_no for sh in shots
+        if isinstance((sh.continuity or {}).get("video_qc"), dict)
+        and (sh.continuity or {}).get("video_qc", {}).get("verdict") == "fail"
+    ]
+    if not probe.get("available"):
+        sub_verdict = "not_verified"
+        sub_measured = "尚未合成可实测的 MP4 成片，无法验证字幕防重叠与单镜质检"
+    elif sub_audit_ok is False or vqc_failed_shots:
+        sub_verdict = "fail"
+        parts_f = []
+        if sub_audit_ok is False:
+            parts_f.append("ASS 字幕重叠/越界（镜 %s）" % "、".join(str(x) for x in sub_audit_failed[:5]))
+        if vqc_failed_shots:
+            parts_f.append("单镜 Tier-1 QC 失败（镜 %s）" % "、".join(str(x) for x in vqc_failed_shots[:5]))
+        sub_measured = "；".join(parts_f)
+    elif sub_audit_ok is True:
+        sub_verdict = "pass"
+        sub_measured = "实测通过（成片 ASS 40ms 防重叠审计 0 违例 · prompt_extend=False · 单镜 QC 0 拦截）"
+    else:
+        sub_verdict = "not_verified"
+        sub_measured = "当前成片缺少 ASS 字幕防重叠审计记录（建议重新合成以产出实测结果）"
     items.append({
-        "item": "字幕防重叠与画面无字护栏",
-        "threshold": "Wan prompt_extend=False · 句间 40ms 防重叠间隔",
-        "measured": "已启用（首帧锁死 + 禁止画面生字 + 40ms 字幕间隔）",
-        "verdict": "pass",
+        "item": "字幕防重叠与单镜 Tier-1 质检",
+        "threshold": "ASS 句间 ≥40ms 零重叠 · 单镜无黑/冻/静音废片",
+        "measured": sub_measured,
+        "verdict": sub_verdict,
     })
 
     # 9) 硬件级色差 ΔE 与 PSE 闪白（无专业校色/光敏检测器，诚实标 not_verified，绝不冒充通过）
@@ -5396,14 +5617,22 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         prompt = _apply_safety_prompt(raw_prompt, characters=[c.name], character_bibles=bibles_all)
         img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        aspec_cp = _project_aspect_spec(p)
         if real_mode:
             try:
-                sub = img_ad.submit({"prompt": prompt, "n": 1})
+                sub = img_ad.submit({
+                    "prompt": prompt,
+                    "negative_prompt": _DEFAULT_NEG_PROMPT,
+                    "n": 1,
+                    "size": aspec_cp["img_size"],
+                })
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
-            raw_url = sub.get("url") or ""
+            raw_url = str(sub.get("url") or "").strip()
+            if not raw_url:
+                raise HTTPException(status_code=502, detail="生成定妆照返回空图片 URL")
             meta["source_portrait_url"] = raw_url
-            url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png")
+            url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png", strict=True)
             _record_usage(s, "image", "character_portrait",
                           (_project_model_config(project_id).get("image") or {}).get("model", ""),
                           project_id=project_id, usage=sub.get("usage"),
@@ -5416,7 +5645,8 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         meta["portrait_view"] = view
         meta["portrait_style"] = style_key
         meta["anchor_prompt"] = prompt
-        c.source_meta = meta
+        c.source_meta = dict(meta)
+        flag_modified(c, "source_meta")
         c.status = "已定妆"
         s.commit()
     return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "view": view, "status": "已定妆", "real": real_mode}
@@ -5568,6 +5798,7 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)
 
         import tempfile as _tf, datetime as _dt
+        aspec_ep = _project_aspect_spec(p)
         with _tf.TemporaryDirectory(prefix="aado_ep_out_") as out_dir:
             tmp_mp4 = os.path.join(out_dir, "drama%d_ep%02d.mp4" % (project_id, episode_no))
             try:
@@ -5580,6 +5811,9 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                     enable_sfx=bool(body.get("enable_sfx", True)),
                     enable_color_grade=bool(body.get("enable_color_grade", True)),
                     keep_raw_audio=keep_raw_audio,
+                    target_width=aspec_ep["target_w"],
+                    target_height=aspec_ep["target_h"],
+                    target_lufs=aspec_ep["target_lufs"],
                 )
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
@@ -5595,6 +5829,9 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "missing_shots": missing_shots,
             "voice_clips": res["voice_clips"],
             "subtitle_clips": res["subtitle_clips"],
+            "subtitle_audit_ok": bool(res.get("subtitle_audit_ok", True)),
+            "subtitle_audit_failed": res.get("subtitle_audit_failed") or [],
+            "target_lufs": aspec_ep["target_lufs"],
             "width": res["width"],
             "height": res["height"],
             "fps": res["fps"],
@@ -5608,7 +5845,8 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         }
         composed[str(int(episode_no))] = meta
         sm["composed_episodes"] = composed
-        p.source_meta = sm
+        p.source_meta = dict(sm)
+        flag_modified(p, "source_meta")
         ep_plan_row = s.scalars(select(jobs_db.EpisodePlan).where(
             jobs_db.EpisodePlan.project_id == project_id,
             jobs_db.EpisodePlan.episode_no == int(episode_no),
@@ -5918,8 +6156,8 @@ def _get_auto_produce_state(project_id: int, episode_no: int) -> dict:
         return _job_to_auto_produce_state(row)
 
 
-def _update_auto_produce_job(job_id: int, status_override: str = "", **kwargs):
-    """写回持久化 Job.checkpoint 并同步刷新租约心跳（防 reclaim_stale 误抢占，同时让重启后 3 分钟内自动续接）。"""
+def _update_auto_produce_job(job_id: int, status_override: str = "", lease_epoch: int = None, **kwargs):
+    """写回持久化 Job.checkpoint 并执行 lease_epoch fencing 校验与租约续期（防脑裂重复扣费）。"""
     import time as _t
     if not job_id:
         return
@@ -5928,6 +6166,11 @@ def _update_auto_produce_job(job_id: int, status_override: str = "", **kwargs):
         row = s.get(jobs_db.Job, int(job_id))
         if row is None:
             return
+        if lease_epoch is not None and int(lease_epoch) > 0 and row.lease_epoch != int(lease_epoch):
+            raise jobs_db.QueueError(
+                "fencing 拒绝：job=%d 租约代际已变（本地=%d，DB=%d），停止旧执行防重复付费"
+                % (int(job_id), int(lease_epoch), int(row.lease_epoch))
+            )
         cp = dict(row.checkpoint or {})
         for k, v in kwargs.items():
             if v is not None:
@@ -5973,16 +6216,35 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
     worker_deadline = _t.time() + 45 * 60.0  # 45 分钟总上限，绝不无限死锁
 
     def _beat(step=None, message=None, error=None, composed_url=None):
-        _update_auto_produce_job(job_id, step=step, message=message, error=error, composed_url=composed_url)
+        _update_auto_produce_job(
+            job_id,
+            lease_epoch=lease_epoch if lease_epoch else None,
+            step=step,
+            message=message,
+            error=error,
+            composed_url=composed_url,
+        )
 
     def _abort_if_cancelled():
         if _is_auto_produce_cancelled(project_id, episode_no, job_id=job_id):
-            _update_auto_produce_job(job_id, status_override="cancelled", step="cancelled",
-                                     message="已手动取消自动制片（已完成资产均保留）", error="")
+            _update_auto_produce_job(
+                job_id,
+                status_override="cancelled",
+                lease_epoch=lease_epoch if lease_epoch else None,
+                step="cancelled",
+                message="已手动取消自动制片（已完成资产均保留）",
+                error="",
+            )
             raise jobs_worker.JobCancelled("cancelled")
 
     def _fail(step: str, message: str, error: str):
-        _update_auto_produce_job(job_id, step=step, message=message, error=error[:280])
+        _update_auto_produce_job(
+            job_id,
+            lease_epoch=lease_epoch if lease_epoch else None,
+            step=step,
+            message=message,
+            error=error[:280],
+        )
         raise jobs_worker.JobError("business", error[:64], error[:240])
 
     # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
@@ -6008,9 +6270,9 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
 
     _abort_if_cancelled()
 
-    # 2) 差异化音色选角 + 角色净版定妆 + 场景定景基准图
+    # 2) 差异化音色选角（断点续跑保既有声线）+ 角色净版定妆 + 场景定景基准图
     _beat(step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
-    auto_cast_project_voices(project_id)
+    auto_cast_project_voices(project_id, {"preserve_existing": True})
     with Session() as s:
         shots_ep = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
@@ -6099,87 +6361,84 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         if tts_failed:
             _fail("voice", "情感配音存在失败镜", "以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
 
-    # 6) 同场串行动作接力 / 跨场 4 路并发视频渲染（保证同场尾帧顺序抽取与连续性 + 有界超时 + 心跳续约）
+    # 6) 整集 4 路并发视频渲染（关键帧已在步骤 4 齐备；含 429 指数冷却与 FaceDetectionSuspect 自动自愈）
     with Session() as s:
         all_ep_shots = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.episode_id == episode_no,
         ).order_by(jobs_db.Shot.shot_no)).all()
-        scene_queues = {}
-        scene_order = []
-        running_vid = []  # list of (sid, sno, scene_no)
-        running_scenes = set()
+        pending_vid = []   # list of (sid, sno)
+        running_vid = []   # list of (sid, sno)
         submitted_at = {}
         for sh in all_ep_shots:
-            sc_no = int(sh.scene_no or 1)
             cont = sh.continuity or {}
             vst = cont.get("video_status") or ""
             vurl = cont.get("video_url") or ""
             if vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)):
                 continue
             if vst == "生成中" and cont.get("video_task_id"):
-                running_vid.append((sh.id, sh.shot_no, sc_no))
-                running_scenes.add(sc_no)
+                running_vid.append((sh.id, sh.shot_no))
                 submitted_at[sh.id] = float(cont.get("video_submitted_at") or _t.time())
             else:
-                if sc_no not in scene_queues:
-                    scene_queues[sc_no] = []
-                    scene_order.append(sc_no)
-                scene_queues[sc_no].append((sh.id, sh.shot_no))
+                pending_vid.append((sh.id, sh.shot_no))
 
     total_v = len(all_ep_shots)
     retries = {}
+    face_healed = set()
     err_streak = {}
     perm_failed = []
+    cooldown_until = 0.0
+    rate_limit_streak = 0
 
-    def _pending_count():
-        return sum(len(q) for q in scene_queues.values())
+    def _is_rl_err(exc_obj):
+        msg_l = str(exc_obj).lower()
+        return ("429" in msg_l) or ("throttl" in msg_l) or ("rate limit" in msg_l) or ("too many requests" in msg_l)
 
-    while _pending_count() > 0 or running_vid:
+    while pending_vid or running_vid:
         _abort_if_cancelled()
-        if _t.time() > worker_deadline:
-            for q in scene_queues.values():
-                for sid, sno in q:
-                    perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
-            for sid, sno, _sc in running_vid:
+        now_loop = _t.time()
+        if now_loop > worker_deadline:
+            for sid, sno in pending_vid:
+                perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
+            for sid, sno in running_vid:
                 perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
             break
 
-        # 跨场最多 4 路并发，但同一场次严格按镜头顺序串行（前镜完并抽尾帧后才启后镜）
-        dispatched = True
-        while dispatched and len(running_vid) < 4:
-            dispatched = False
-            for sc_no in scene_order:
-                if len(running_vid) >= 4:
+        # 429 限流冷却窗内暂停新派发，避免热循环刷爆接口且不消耗业务重试次数
+        while pending_vid and len(running_vid) < 4 and _t.time() >= cooldown_until:
+            sid, sno = pending_vid.pop(0)
+            try:
+                res_v = gen_shot_video(sid, {"audio_mode": audio_mode})
+                rate_limit_streak = 0
+                if res_v.get("status") == "生成中":
+                    running_vid.append((sid, sno))
+                    submitted_at[sid] = _t.time()
+            except Exception as _ve:  # noqa: BLE001
+                if _is_rl_err(_ve):
+                    rate_limit_streak = min(rate_limit_streak + 1, 4)
+                    cool_sec = min(60.0, 10.0 * (2 ** (rate_limit_streak - 1)))
+                    cooldown_until = _t.time() + cool_sec
+                    pending_vid.insert(0, (sid, sno))
+                    _beat(step="video", message="触发供应商限流，冷却 %.0fs 后继续派发（%d 镜云端生成中）…" % (cool_sec, len(running_vid)))
                     break
-                if sc_no in running_scenes or not scene_queues.get(sc_no):
-                    continue
-                sid, sno = scene_queues[sc_no].pop(0)
-                dispatched = True
-                try:
-                    res_v = gen_shot_video(sid, {"audio_mode": audio_mode})
-                    if res_v.get("status") == "生成中":
-                        running_vid.append((sid, sno, sc_no))
-                        running_scenes.add(sc_no)
-                        submitted_at[sid] = _t.time()
-                except Exception as _ve:  # noqa: BLE001
-                    if retries.get(sid, 0) < 1:
-                        retries[sid] = retries.get(sid, 0) + 1
-                        scene_queues[sc_no].insert(0, (sid, sno))
-                    else:
-                        perm_failed.append((sno, str(_ve)[:80]))
-                _t.sleep(0.4)
+                if retries.get(sid, 0) < 1:
+                    retries[sid] = retries.get(sid, 0) + 1
+                    pending_vid.insert(0, (sid, sno))
+                else:
+                    perm_failed.append((sno, str(_ve)[:80]))
+            _t.sleep(0.4)
 
         if not running_vid:
-            if _pending_count() == 0:
+            if not pending_vid:
                 break
+            wait_s = max(1.0, min(10.0, cooldown_until - _t.time()))
+            _t.sleep(wait_s)
             continue
 
         _t.sleep(6.0)
         still = []
-        still_scenes = set()
         now_t = _t.time()
-        for sid, sno, sc_no in running_vid:
+        for sid, sno in running_vid:
             if (now_t - float(submitted_at.get(sid, now_t))) > 15 * 60.0:
                 perm_failed.append((sno, "单镜云端渲染超过 15 分钟超时"))
                 continue
@@ -6188,27 +6447,43 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
                 err_streak[sid] = 0
                 st_v = rq.get("status") or ""
                 if st_v == "生成中":
-                    still.append((sid, sno, sc_no))
-                    still_scenes.add(sc_no)
+                    still.append((sid, sno))
                 elif st_v == "失败":
+                    err_str = str(rq.get("error") or "上游返回失败")
+                    # FaceDetectionSuspect 自动自愈（单镜最多 1 次：安全重写提示词 + 无旧脸参考重抽关键帧 + 重提视频）
+                    if "FaceDetectionSuspect" in err_str and sid not in face_healed:
+                        face_healed.add(sid)
+                        try:
+                            _beat(step="video", message="镜 %d 触发肖像风控，自动执行去脸安全重写与重抽…" % sno)
+                            sr_res = safe_regenerate_shot(sid, {
+                                "regenerate_image": True,
+                                "regenerate_video": True,
+                                "use_ai_rewrite": True,
+                                "audio_mode": audio_mode,
+                            })
+                            if sr_res.get("video_status") == "生成中":
+                                still.append((sid, sno))
+                                submitted_at[sid] = _t.time()
+                                continue
+                            if sr_res.get("video_status") == "已完成":
+                                continue
+                        except Exception as _he_e:  # noqa: BLE001
+                            perm_failed.append((sno, "风控自愈失败：%s" % str(_he_e)[:60]))
+                            continue
                     if retries.get(sid, 0) < 1:
                         retries[sid] = retries.get(sid, 0) + 1
-                        scene_queues.setdefault(sc_no, []).insert(0, (sid, sno))
-                        if sc_no not in scene_order:
-                            scene_order.append(sc_no)
+                        pending_vid.insert(0, (sid, sno))
                     else:
-                        perm_failed.append((sno, str(rq.get("error") or "上游返回失败")[:80]))
+                        perm_failed.append((sno, err_str[:80]))
             except Exception as _qe:  # noqa: BLE001
                 err_streak[sid] = err_streak.get(sid, 0) + 1
                 if err_streak[sid] >= 5:
                     perm_failed.append((sno, "连续查询失败 5 次：%s" % str(_qe)[:60]))
                 else:
-                    still.append((sid, sno, sc_no))
-                    still_scenes.add(sc_no)
+                    still.append((sid, sno))
         running_vid = still
-        running_scenes = still_scenes
-        done_cnt = max(0, total_v - _pending_count() - len(running_vid) - len(perm_failed))
-        _beat(step="video", message="视频连续渲染 %d/%d（模式 %s · %d 镜云端生成中）…" % (done_cnt, total_v, audio_mode, len(running_vid)))
+        done_cnt = max(0, total_v - len(pending_vid) - len(running_vid) - len(perm_failed))
+        _beat(step="video", message="视频并发渲染 %d/%d（模式 %s · %d 镜云端生成中）…" % (done_cnt, total_v, audio_mode, len(running_vid)))
 
     if perm_failed:
         f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
@@ -6229,7 +6504,7 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         "error": "",
         "updated_at": round(_t.time(), 1),
     }
-    _update_auto_produce_job(job_id, **done_cp)
+    _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **done_cp)
     return done_cp
 
 
@@ -6458,10 +6733,19 @@ def generate_location_anchors(project_id: int, body: dict = None):
             )
             if real_mode:
                 try:
-                    sub = img_ad.submit({"prompt": prompt, "reference_images": [], "n": 1, "size": loc_size})
+                    sub = img_ad.submit({
+                        "prompt": prompt,
+                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "reference_images": [],
+                        "n": 1,
+                        "size": loc_size,
+                    })
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
-                url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
+                raw_loc_url = str(sub.get("url") or "").strip()
+                if not raw_loc_url:
+                    raise HTTPException(status_code=502, detail="场景 %s 定景图返回空图片 URL" % loc.get("name"))
+                url = media_cache.persist_remote_media(raw_loc_url, kind="image", default_ext=".png", strict=True)
                 loc["image_key"] = url
                 loc["style_key"] = style_key
                 _record_usage(s, "image", "location_anchor", img_cfg.get("model", ""),

@@ -12,10 +12,12 @@ import time
 class ProviderError(Exception):
     """供应商调用失败（携带可重试性与可选 Retry-After 秒数）。"""
 
-    def __init__(self, message, retryable=True, retry_after=None):
+    def __init__(self, message, retryable=True, retry_after=None, status_code=None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.status_code = status_code
+        self.is_rate_limit = (status_code == 429) or ("429" in str(message))
 
 
 def _join(base, path):
@@ -25,7 +27,7 @@ def _join(base, path):
 def _parse_retry_after(resp):
     try:
         v = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-        return max(0.5, min(30.0, float(v))) if v else None
+        return max(0.5, min(45.0, float(v))) if v else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -37,17 +39,25 @@ def _is_connect_only_exc(exc):
 
 
 def _with_retry(fn, retries=2, base_delay=1.5):
-    """对可重试异常（建连超时/429/5xx）做指数退避+抖动重试；4xx 与 ReadTimeout 不重复付费。"""
+    """对可重试异常（建连超时/429/5xx）做指数退避+抖动重试；429 自动延长重试窗口避免瞬间打爆限流。"""
     last_err = None
-    for attempt in range(retries + 1):
+    attempt = 0
+    while True:
         try:
             return fn()
         except ProviderError as e:
             last_err = e
-            if not e.retryable or attempt >= retries:
+            max_att = max(retries, 4) if getattr(e, "is_rate_limit", False) else retries
+            if not e.retryable or attempt >= max_att:
                 raise
-            delay = e.retry_after if e.retry_after is not None else (base_delay * (2 ** attempt) + random.uniform(0, 0.4))
+            if e.retry_after is not None:
+                delay = float(e.retry_after)
+            elif getattr(e, "is_rate_limit", False):
+                delay = min(30.0, 2.5 * (2 ** attempt) + random.uniform(0.2, 1.0))
+            else:
+                delay = base_delay * (2 ** attempt) + random.uniform(0, 0.4)
             time.sleep(delay)
+            attempt += 1
     raise last_err
 
 
@@ -150,17 +160,27 @@ class OpenAICompatTTS:
     def submit(self, payload):
         import httpx
         url = _join(self.api_url, "/audio/speech")
-        body = {"model": self.model, "input": payload.get("prompt", ""), "voice": self.voice}
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("TTS 请求失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("TTS 供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("TTS 供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        return {"task_id": "tts-ok", "status": "done", "bytes": len(r.content)}
+        body = {"model": self.model, "input": payload.get("prompt", ""), "voice": payload.get("voice") or self.voice}
+        if payload.get("rate") is not None:
+            body["speed"] = max(0.5, min(2.0, float(payload["rate"])))
+
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("TTS 请求失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("TTS 供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
+            if r.status_code >= 400:
+                raise ProviderError("TTS 供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False, status_code=r.status_code)
+            return r.content
+
+        audio_bytes = _with_retry(_do, retries=2)
+        if not audio_bytes:
+            raise ProviderError("TTS 供应商返回空音频字节", retryable=False)
+        return {"task_id": "tts-ok", "status": "done", "bytes": len(audio_bytes),
+                "audio_bytes": audio_bytes, "audio_chars": len(payload.get("prompt", ""))}
 
     def query(self, task_id):
         return {"task_id": task_id, "status": "done"}
@@ -185,20 +205,25 @@ class AsyncVideoProvider:
             body["audio_url"] = payload["audio_url"]
         if payload.get("duration"):
             body["duration"] = int(payload["duration"])
-        if payload.get("aspect_ratio"):
-            body["aspect_ratio"] = payload["aspect_ratio"]
+        ar = payload.get("aspect_ratio") or payload.get("ratio")
+        if ar:
+            body["aspect_ratio"] = str(ar)
         if payload.get("generate_audio") is not None:
             body["generate_audio"] = bool(payload["generate_audio"])
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("视频提交失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("视频供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        data = r.json()
+
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("视频提交失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("视频供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
+            if r.status_code >= 400:
+                raise ProviderError("视频供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False, status_code=r.status_code)
+            return r.json()
+
+        data = _with_retry(_do, retries=2)
         return {"task_id": data.get("id") or data.get("task_id"), "status": "submitted"}
 
     def query(self, task_id):
@@ -303,6 +328,8 @@ class DashScopeImageProvider:
         }
         if payload.get("size"):
             body["parameters"]["size"] = payload["size"]
+        if payload.get("negative_prompt"):
+            body["parameters"]["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
         t0 = time.time()
 
         def _do():
@@ -367,6 +394,8 @@ class DashScopeVideoProvider:
             params["audio"] = bool(payload["audio"])
         if payload.get("prompt_extend") is not None:
             params["prompt_extend"] = bool(payload["prompt_extend"])
+        if payload.get("negative_prompt"):
+            inp["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
 
         if is_wan3:
             # Wan 3.0 All-in-One 官方协议：支持 3 种音频主权模式
@@ -566,21 +595,28 @@ class DashScopeTTSProvider:
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            # 阶梯降级：1) 若模型不支持 instruction/rate 则去掉情感参数重试；2) 若音色不支持则回退默认音色并显式回报
+            # 独立阶梯降级（E1）：先仅降 instruction（保留 rate），仍 400 再降 rate，最后才回退音色
             fallback_reason = str(e)[:180]
-            if "400" in str(e) and (params.get("instruction") or params.get("rate") is not None):
-                fb_params = {k: v for k, v in params.items() if k not in ("instruction", "rate")}
-                fb_body = {"model": self.model, "input": body["input"], "parameters": fb_params}
-                acting_applied = False
+            if "400" in str(e) and params.get("instruction"):
+                fb_p1 = {k: v for k, v in params.items() if k != "instruction"}
                 try:
-                    data = _with_retry(lambda: _do(fb_body), retries=1)
-                except ProviderError as e2:
-                    if "400" in str(e2) and fb_params.get("voice") != self.voice:
-                        actual_voice = self.voice
-                        fb2 = dict(fb_body, parameters=dict(fb_params, voice=self.voice))
-                        data = _with_retry(lambda: _do(fb2), retries=1)
-                    else:
-                        raise e2
+                    data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": fb_p1}), retries=1)
+                    acting_applied = ("rate" in fb_p1)
+                except ProviderError as e1:
+                    fb_p2 = {k: v for k, v in fb_p1.items() if k != "rate"}
+                    acting_applied = False
+                    try:
+                        data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": fb_p2}), retries=1)
+                    except ProviderError as e2:
+                        if "400" in str(e2) and fb_p2.get("voice") != self.voice:
+                            actual_voice = self.voice
+                            data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": dict(fb_p2, voice=self.voice)}), retries=1)
+                        else:
+                            raise e2
+            elif "400" in str(e) and params.get("rate") is not None:
+                fb_p2 = {k: v for k, v in params.items() if k != "rate"}
+                acting_applied = False
+                data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": fb_p2}), retries=1)
             elif "400" in str(e) and params.get("voice") != self.voice:
                 actual_voice = self.voice
                 fallback_body = dict(body)
@@ -662,17 +698,20 @@ class VolcengineSeedanceProvider:
         import httpx
         url = _join(self.api_url, "/contents/generations/tasks")
         content = [{"type": "text", "text": str(payload.get("prompt") or "")}]
-        for idx, ref in enumerate(payload.get("reference_images") or []):
-            if ref:
-                item = {"type": "image_url", "image_url": {"url": ref}}
-                if idx == 0 and len(payload.get("reference_images") or []) == 1:
-                    item["role"] = "first_frame"
-                content.append(item)
+        refs_sd = [r for r in (payload.get("reference_images") or []) if r]
+        for idx, ref in enumerate(refs_sd):
+            item = {"type": "image_url", "image_url": {"url": ref}}
+            if idx == 0:
+                item["role"] = "first_frame"
+            content.append(item)
+        if payload.get("last_frame_url"):
+            content.append({"type": "image_url", "image_url": {"url": str(payload["last_frame_url"])}, "role": "last_frame"})
         body = {"model": self.model, "content": content}
         if payload.get("duration"):
             body["duration"] = max(4, min(12, int(payload["duration"])))
-        if payload.get("aspect_ratio"):
-            body["ratio"] = str(payload["aspect_ratio"])
+        ar_sd = payload.get("aspect_ratio") or payload.get("ratio")
+        if ar_sd:
+            body["ratio"] = str(ar_sd)
         if payload.get("audio") is not False:
             body["generate_audio"] = True
 
@@ -762,10 +801,12 @@ class KlingVideoProvider:
             body["sound"] = "on"
         if is_i2v:
             body["image"] = refs[0]
-            if len(refs) > 1:
-                body["image_tail"] = refs[1]
-        elif payload.get("aspect_ratio"):
-            body["aspect_ratio"] = str(payload["aspect_ratio"])
+            # 仅显式传入 last_frame_url 时才填 image_tail，绝不把 refs[1] 角色定妆照当尾帧导致画面变形！
+            if payload.get("last_frame_url"):
+                body["image_tail"] = str(payload["last_frame_url"])
+        ar_kl = payload.get("aspect_ratio") or payload.get("ratio")
+        if ar_kl and not is_i2v:
+            body["aspect_ratio"] = str(ar_kl)
 
         def _do(req_body):
             try:
@@ -860,8 +901,9 @@ class ViduVideoProvider:
         }
         if refs:
             body["images"] = refs
-        if payload.get("aspect_ratio"):
-            body["aspect_ratio"] = str(payload["aspect_ratio"])
+        ar_vd = payload.get("aspect_ratio") or payload.get("ratio")
+        if ar_vd:
+            body["aspect_ratio"] = str(ar_vd)
         if payload.get("audio") is not False:
             body["audio"] = True
 
@@ -930,11 +972,15 @@ class GoogleVeoProvider:
         import httpx
         url = _join(self._base(), "/models/%s:predictLongRunning" % self.model)
         inst = {"prompt": str(payload.get("prompt") or "")}
+        refs_veo = [r for r in (payload.get("reference_images") or []) if r]
+        if refs_veo:
+            inst["image"] = {"uri": refs_veo[0]}
         params = {}
         if payload.get("duration"):
             params["durationSeconds"] = max(4, min(8, int(payload["duration"])))
-        if payload.get("aspect_ratio"):
-            params["aspectRatio"] = str(payload["aspect_ratio"])
+        ar_veo = payload.get("aspect_ratio") or payload.get("ratio")
+        if ar_veo:
+            params["aspectRatio"] = str(ar_veo)
         body = {"instances": [inst]}
         if params:
             body["parameters"] = params

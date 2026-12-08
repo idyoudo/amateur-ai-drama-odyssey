@@ -81,8 +81,11 @@ _MOOD_ALIASES = {
 }
 
 
+_INTERIOR_LOC_KEYWORDS = ("室内", "房间", "办公室", "客厅", "厨房", "卧室", "审讯室", "电梯", "车内", "走廊", "大厅", "礼堂", "书房", "病房", "会议室", "实验室", "牢房", "酒馆", "咖啡馆", "阁楼", "地下室", "INT")
+
+
 def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_lighting="", is_flashback=False):
-    """按场景情绪/昼夜/天气解析结构化光影脚本：同一日间场景严格锁死日光色温与太阳方向，绝不因情绪切换把午后改成粉红夕阳。"""
+    """按场景情绪/内外景/昼夜/天气解析结构化光影脚本：日间外景锁死 5400K 自然日光，室内戏锁死室内实用光，绝不互相打架。"""
     raw_mood = str(bgm_mood or "mystery_tension").strip()
     mood_key = _MOOD_ALIASES.get(raw_mood, raw_mood)
     if is_flashback:
@@ -92,25 +95,32 @@ def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_light
         base = dict(LIGHTING_COLOR_SCRIPTS.get(mood_key) or LIGHTING_COLOR_SCRIPTS["mystery_tension"])
     tod_str = str(tod or "").strip()
     is_daytime = any(k in tod_str for k in ("日", "白天", "午", "上午", "下午", "晴", "晨")) and not any(k in tod_str for k in ("黄昏", "傍晚", "夕阳", "夜"))
+    is_interior = any(k in str(loc_name or "") for k in _INTERIOR_LOC_KEYWORDS)
     env_probe = "%s %s %s" % (weather or "", loc_name or "", loc_lighting or "")
     has_media = any(k in env_probe for k in _VOLUMETRIC_MEDIA_KEYWORDS)
-    if is_daytime and not is_flashback:
-        # 日间连续场景强锁稳定太阳方向与 5400K 自然日光，防止 4 场戏跨度内从正午冷白跳成粉红夕阳！
+    clean_loc = str(loc_lighting or "").strip()
+    if clean_loc and not has_media:
+        clean_loc = clean_loc.replace("体积光", "侧逆轮廓光").replace("丁达尔", "清晰主光")
+
+    if is_daytime and not is_flashback and not is_interior:
+        # 日间外景连续场景强锁稳定太阳方向与 5400K 自然日光，防止 4 场戏跨度内从正午冷白跳成粉红夕阳！
         base["clock"] = "10点方向稳定自然日光"
         base["key_cct"] = "5400K恒定自然日光"
         base["grade_preset"] = "warm_amber" if mood_key in ("payoff_rise", "warm_memory") else base.get("grade_preset", "mystery_teal")
         clause_parts = [base["clock"], base["key_cct"], "场景光影色温前后一致"]
+    elif is_interior and not is_flashback:
+        # 室内场景严禁强塞室外日光，保持恒定室内主光源
+        base["clock"] = "室内固定主光源方向"
+        base["key_cct"] = clean_loc[:24] if clean_loc else base["key_cct"]
+        clause_parts = [base["clock"], base["key_cct"], base["ratio"], "室内光色前后统一"]
     else:
         clause_parts = [base["clock"], base["key_cct"], base["face_pattern"], base["ratio"]]
     if has_media:
         clause_parts.append("空气介质轻薄光束层次")
-    if loc_lighting:
-        clean_loc = str(loc_lighting).strip()
-        if not has_media:
-            clean_loc = clean_loc.replace("体积光", "侧逆轮廓光").replace("丁达尔", "清晰主光")
-        if clean_loc and clean_loc not in clause_parts:
-            clause_parts.append(clean_loc[:24])
+    if clean_loc and not is_interior and not is_daytime and clean_loc not in clause_parts:
+        clause_parts.append(clean_loc[:24])
     base["has_volumetric_media"] = has_media
+    base["is_interior"] = is_interior
     base["prompt_clause"] = "、".join(p for p in clause_parts if p)
     return base
 
@@ -155,10 +165,13 @@ def _char_visual_clause(names: List[str], bibles: Dict[str, Any]) -> str:
         vis = bib.get("visual") or {}
         app = str(vis.get("appearance") or "").strip()
         cos = str(vis.get("costume") or "").strip()
+        prop = str(vis.get("signature_prop") or "").strip()
         if app and "轮廓立体" not in app:
             desc = app[:50]
             if cos and "固定主色调服装" not in cos:
-                desc = "%s，身穿%s" % (desc, cos[:28])
+                desc = "%s，身穿%s" % (desc, cos[:32])
+            if prop and len(prop) <= 24:
+                desc = "%s，随身携带%s" % (desc, prop)
             parts.append(desc)
         elif cn in safety_mod._KNOWN_IP_VISUAL_MAP:
             parts.append(safety_mod._KNOWN_IP_VISUAL_MAP[cn])
@@ -180,8 +193,10 @@ def _compile_clean_prompt(
     style_preset: Dict[str, Any],
     aspect: str = "9:16",
     anti_celebrity: bool = True,
+    props_state: Optional[Dict[str, Any]] = None,
+    eyeline: str = "",
 ) -> str:
-    """编译干净、纯视觉、全剧画风锁定的生图/视频提示词（零工程词、零占位词、零未脱敏 IP 人名）。"""
+    """编译干净、纯视觉、全剧画风锁定的生图提示词（注入道具状态、180°视线方位与精准人数约束）。"""
     action_clean = str(visual_action or "").strip()
     if anti_celebrity:
         action_clean = safety_mod.scrub_ip_names(action_clean, characters=characters, character_bibles=bibles)
@@ -197,6 +212,13 @@ def _compile_clean_prompt(
         parts.append(env_txt)
     if char_txt:
         parts.append("人物：" + char_txt)
+    if characters and eyeline in ("left", "right"):
+        eye_txt = "视线朝向画面右侧（遵循180度轴线）" if eyeline == "right" else "视线朝向画面左侧（遵循180度轴线）"
+        parts.append(eye_txt)
+    if isinstance(props_state, dict) and props_state:
+        p_items = ["%s=%s" % (str(k)[:16], str(v)[:18]) for k, v in list(props_state.items())[:3] if str(v).strip()]
+        if p_items:
+            parts.append("关键道具状态：" + "、".join(p_items))
     if action_clean:
         parts.append("画面动作：" + action_clean)
     prompt = "。".join(p.strip("。， ") for p in parts if p) + "。"
@@ -349,10 +371,12 @@ def _deterministic_scene_shots(
         elif beat_role == "reversal_1" and bi == len(raw_beats) - 1:
             shot_sfx = "riser_drop"
 
+        eyeline = "right" if bi % 2 == 0 else "left"
         prompt = _compile_clean_prompt(
             b["visual_action"], size, b["angle"], b["move"],
             loc_name, loc_anchor, lighting, tod, weather,
             b["characters"], bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
+            eyeline=eyeline,
         )
         sp_vk = ((bibles.get(b["speaker"]) or {}).get("voice_key") or "") if b["speaker"] else ""
         sp_per = str((((bibles.get(b["speaker"]) or {}).get("persona") or {}).get("archetype") or "")) if b["speaker"] else ""
@@ -362,6 +386,7 @@ def _deterministic_scene_shots(
             vocal_delivery=b.get("vocal_delivery") or "", characters=b["characters"], size=size,
             prev_state=b.get("prev_state") or "", end_state=b.get("end_state") or "",
             speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
+            move=b["move"], target_sec=dur_ms / 1000.0,
         )
         shots_out.append({
             "shot_no": no,
@@ -486,18 +511,30 @@ def _llm_scene_shots(
         "visual_style": style_preset["label"],
     }, ensure_ascii=False)
 
+    def _norm_line_cmp(s_txt: str) -> str:
+        return re.sub(r"[\s，。！？；：、,.!?;:…—\"'“”]+", "", str(s_txt or ""))
+
     try:
-        sub = text_adapter.submit({
-            "system_prompt": sys_p,
-            "prompt": usr_p,
-            "enable_thinking": False,
-            "json_mode": True,
-            "max_tokens": 1800,
-        })
-        txt = safety_mod._extract_ai_text(sub)
-        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", txt)
-        cand = fence.group(1).strip() if fence else txt
-        data = json.loads(cand)
+        data = None
+        sub = {}
+        for _att in range(2):
+            sub = text_adapter.submit({
+                "system_prompt": sys_p,
+                "prompt": usr_p,
+                "enable_thinking": False,
+                "json_mode": True,
+                "max_tokens": 3200,
+            })
+            txt = safety_mod._extract_ai_text(sub)
+            fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", txt)
+            cand = fence.group(1).strip() if fence else txt
+            try:
+                data = json.loads(cand)
+                break
+            except Exception:  # noqa: BLE001
+                data = None
+        if data is None:
+            return None, {}, 0
         if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict) and "shots" in data[0]:
             data = data[0]
         raw_shots = data.get("shots") if isinstance(data, dict) else (data if isinstance(data, list) else None)
@@ -505,11 +542,11 @@ def _llm_scene_shots(
             return None, {}, 0
 
         shots_out = []
-        capped_shots = raw_shots[:7]
+        capped_shots = [rs for rs in raw_shots[:7] if isinstance(rs, dict)]
+        if len(capped_shots) < 2:
+            return None, {}, 0
         no = start_shot_no
         for bi, rs in enumerate(capped_shots):
-            if not isinstance(rs, dict):
-                continue
             no += 1
             size = str(rs.get("size") or "MS").strip()
             if size not in _VALID_SIZES:
@@ -531,7 +568,6 @@ def _llm_scene_shots(
             dialogue = str(rs.get("dialogue") or "").strip()
             speaker = _match_in_pool(str(rs.get("speaker") or "").strip(), sc_chars + all_chars) if dialogue else ""
             if dialogue and speaker:
-                # 强制 speaker 位于 sh_chars[0]，保证生图参考槽位永远优先锁定说话人
                 sh_chars = [speaker] + [x for x in sh_chars if x != speaker][:2]
             if not sh_chars and sc_chars:
                 sh_chars = [sc_chars[0]]
@@ -542,7 +578,7 @@ def _llm_scene_shots(
             props_st = rs.get("props_state") if isinstance(rs.get("props_state"), dict) else {}
 
             is_ep_hook = (scene_idx == 0 and bi == 0)
-            is_ep_cliff = (is_last_scene and bi == len(raw_shots[:7]) - 1)
+            is_ep_cliff = (is_last_scene and bi == len(capped_shots) - 1)
             if is_ep_hook:
                 trans_in = "hard_cut"
             elif bi == 0:
@@ -562,19 +598,26 @@ def _llm_scene_shots(
                 shot_sfx = scene_sfx if scene_sfx != "none" else "impact_boom"
             elif is_ep_cliff:
                 shot_sfx = "cliff_sting"
-            elif bi == len(raw_shots[:7]) - 1 and scene_sfx != "none":
+            elif bi == len(capped_shots) - 1 and scene_sfx != "none":
                 shot_sfx = scene_sfx
-            elif beat_role == "climax_slap" and bi == len(raw_shots[:7]) - 1:
+            elif beat_role == "climax_slap" and bi == len(capped_shots) - 1:
                 shot_sfx = "slap_hit"
-            elif beat_role == "reversal_1" and bi == len(raw_shots[:7]) - 1:
+            elif beat_role == "reversal_1" and bi == len(capped_shots) - 1:
                 shot_sfx = "riser_drop"
 
+            eyeline = "right" if bi % 2 == 0 else "left"
             prompt = _compile_clean_prompt(
                 visual_action, size, angle, move,
                 loc_name, loc_anchor, lighting, tod, weather,
                 sh_chars, bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
+                props_state=props_st, eyeline=eyeline,
             )
-            matched_turn = next((t for t in turns if str(t.get("line") or "").strip() == dialogue), {}) if dialogue else {}
+            matched_turn = {}
+            if dialogue:
+                norm_d = _norm_line_cmp(dialogue)
+                matched_turn = next((t for t in turns if _norm_line_cmp(t.get("line") or "") == norm_d), {})
+                if not matched_turn and norm_d:
+                    matched_turn = next((t for t in turns if norm_d in _norm_line_cmp(t.get("line") or "") or _norm_line_cmp(t.get("line") or "") in norm_d), {})
             sh_emo = str(rs.get("emotion") or matched_turn.get("emotion") or "").strip()
             sh_vdel = str(rs.get("vocal_delivery") or matched_turn.get("vocal_delivery") or "").strip()
             sh_pbeat = str(rs.get("physical_beat") or matched_turn.get("physical_beat") or "").strip()
@@ -586,6 +629,7 @@ def _llm_scene_shots(
                 vocal_delivery=sh_vdel, characters=sh_chars, size=size,
                 prev_state=prev_st, end_state=end_st,
                 speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
+                move=move, target_sec=dur_ms / 1000.0,
             )
             shots_out.append({
                 "shot_no": no,
@@ -705,6 +749,20 @@ def generate_continuous_storyboard(
         all_shots.extend(sc_shots)
         if sc_shots:
             prev_scene_end = (sc_shots[-1].get("continuity") or {}).get("end_state") or prev_scene_end
+
+    # 同地点同时段调色锁（E2）：同一 (location_id, day_night) 非闪回镜头统一 grade_preset，消除切场 LUT 跳色
+    loc_grade_lock: Dict[Tuple[str, str], str] = {}
+    for sh in all_shots:
+        cont = sh.get("continuity") or {}
+        if cont.get("is_flashback"):
+            continue
+        lk = (str(cont.get("location_id") or cont.get("location") or ""), str(cont.get("day_night") or ""))
+        gp = str(cont.get("grade_preset") or "").strip()
+        if lk[0] and gp:
+            if lk not in loc_grade_lock:
+                loc_grade_lock[lk] = gp
+            else:
+                cont["grade_preset"] = loc_grade_lock[lk]
 
     meta = {
         "style_key": preset["key"],

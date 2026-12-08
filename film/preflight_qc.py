@@ -37,7 +37,7 @@ _DIRTY_SERIALIZATION_RE = re.compile(
 STYLE_BUCKETS = {
     "guoman_3d": ("国漫3D", "国漫 3D", "3D 国漫", "3D国漫", "3D 东方", "3D电影CG", "CG渲染", "CG 渲染", "guoman_3d"),
     "anime_cyber": ("二次元", "赛璐璐", "动画风格", "anime_cyber"),
-    "photoreal": ("真人实拍", "实拍质感", "写实摄影", "真人摄影", "east_asian_original", "素人面孔"),
+    "photoreal": ("真人实拍", "实拍质感", "写实摄影", "真人摄影", "电影质感写实光影", "east_asian_original", "素人面孔"),
     "stylized_25d": ("2.5D", "半厚涂", "厚涂插画", "stylized_25d"),
 }
 
@@ -97,11 +97,15 @@ def _match_char_name(name, pool):
         ps = str(p or "").strip()
         if not ps:
             continue
-        if n == ps or n in ps or ps in n:
+        if n == ps:
             return ps
         if "·" in ps and n == ps.split("·", 1)[0].strip():
             return ps
         if "·" in n and ps == n.split("·", 1)[0].strip():
+            return ps
+    for p in pool:
+        ps = str(p or "").strip()
+        if len(n) >= 2 and len(ps) >= 2 and (n in ps or ps in n):
             return ps
     return ""
 
