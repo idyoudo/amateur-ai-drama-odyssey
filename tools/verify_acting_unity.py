@@ -110,17 +110,32 @@ dlg_sh = next(s for s in shots if s.get("dialogue"))
 check("导演分镜自动编译说话表演 video_prompt", "猛拍桌子指着大门" in (dlg_sh["continuity"].get("video_prompt") or ""))
 check("说话表演 video_prompt 嵌入原话中文台词供 Wan 3.0 原生发声", "滚出去！" in (dlg_sh["continuity"].get("video_prompt") or ""))
 
-# 7. Qwen-Audio-3.0 实测兼容音色映射 + 人设 Freestyle 指令（禁止 400 静默退化单女声）
+# 7. Qwen-Audio-3.0 实测兼容音色映射 + 儿童高音域防老气变调 + 画面无字幕护栏 + 动作桥接
 check(
-    "qwen-audio-3.0 少年音色映射到实测可用男声 longanlufeng",
-    acting.resolve_compatible_voice("longjielidou", "qwen-audio-3.0-tts-plus") == "longanlufeng",
+    "qwen-audio-3.0 少年音色映射到高音域女声底音 longanlingxin（防成年男声老气）",
+    acting.resolve_compatible_voice("longjielidou", "qwen-audio-3.0-tts-plus") == "longanlingxin",
+)
+check(
+    "qwen-audio-3.0 少年音色启用 +13.5% 声学提调",
+    abs(acting.get_voice_pitch_ratio("longjielidou", "qwen-audio-3.0-tts-plus") - 1.135) < 0.005,
 )
 check(
     "qwen-audio-3.0 大叔音色映射到实测可用沉稳男声 longanzhi",
     acting.resolve_compatible_voice("longlaotie", "qwen-audio-3.0-tts-plus") == "longanzhi",
 )
 boy_act = acting.resolve_vocal_acting(emotion="惊喜", dialogue="救命啊！水里有怪兽！", voice_key="longjielidou")
-check("Freestyle 指令融合少年声线人设与情绪", "少年童声" in boy_act["instruction"] and "surprised" in boy_act["instruction"], boy_act["instruction"])
+check("Freestyle 指令融合8岁小男孩童声人设与情绪", "小男孩童声" in boy_act["instruction"] and "surprised" in boy_act["instruction"], boy_act["instruction"])
+
+vp_bridge = acting.compile_performance_video_prompt(
+    "高精 3D 国漫电影 CG 质感渲染。中近景。村口柳树河岸。",
+    dialogue="救命啊！水里有怪兽！", speaker="林小天", emotion="惊恐",
+    physical_beat="双脚猛蹬草地后仰，死死拽住弯成弓形的竹竿",
+    characters=["林小天"], prev_state="浮漂猛然沉入水底", end_state="竹竿剧烈抖动水花四溅",
+    speaker_timbre=acting.get_speaker_vocal_timbre("longjielidou"), native_speech=True,
+)
+check("视频提示词注入禁止画面生成字幕护栏", "严禁在画面中生成任何中英文字幕" in vp_bridge)
+check("视频提示词注入前后镜动作衔接桥接", "浮漂猛然沉入水底" in vp_bridge and "竹竿剧烈抖动水花四溅" in vp_bridge)
+check("视频提示词注入8岁小男孩声线提示", "8岁天真活泼小男孩" in vp_bridge)
 
 total = _total[0]
 passed = total - len(_failed)

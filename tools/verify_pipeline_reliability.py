@@ -168,6 +168,36 @@ try:
         c_chk = sh_chk.continuity or {}
         check("gen_shot_video 后新 DB 会话持久化保留 video_task_id 与 video_status",
               bool(c_chk.get("video_task_id")) and c_chk.get("video_status") == "已完成", str(c_chk))
+
+    # 验证音频主权模式切换 API（first_frame_native / first_frame_tts / tts_r2v）
+    am_bad = tc.put("/api/dramas/%d/audio-mode" % pid, json={"audio_mode": "invalid_mode"}, headers=hdr)
+    check("非法 audio_mode 返回 422", am_bad.status_code == 422, str(am_bad.status_code))
+    am_ok = tc.put("/api/dramas/%d/audio-mode" % pid, json={"audio_mode": "first_frame_tts"}, headers=hdr)
+    check("合法 audio_mode 切换成功并持久化 (200)", am_ok.status_code == 200 and am_ok.json()["audio_mode"] == "first_frame_tts")
+    pg_r = tc.get("/api/dramas/%d/episodes/1/progress" % pid, headers=hdr)
+    check("分集进度返回持久化 audio_mode", pg_r.status_code == 200 and pg_r.json().get("audio_mode") == "first_frame_tts")
+
+    # 验证 M13 持久化 DB Worker 队列：入队 → 单飞防重 → DB 取消
+    os.environ["AADO_USE_WORKER_QUEUE"] = "1"
+    try:
+        ap1 = tc.post("/api/dramas/%d/episodes/1/auto-produce" % pid, headers=hdr)
+        check("外部 Worker 模式下 auto-produce 持久化入队", ap1.status_code == 200 and ap1.json().get("started") is True and ap1.json().get("job_id") is not None, str(ap1.json()))
+        ap2 = tc.post("/api/dramas/%d/episodes/1/auto-produce" % pid, headers=hdr)
+        check("持久化队列单飞防重拦住重复启动", ap2.status_code == 200 and ap2.json().get("already_running") is True, str(ap2.json()))
+        ap_st = tc.get("/api/dramas/%d/episodes/1/auto-produce/status" % pid, headers=hdr).json()
+        check("auto-produce/status 从 DB 返回 queued/running 状态", ap_st.get("worker_backed") is True and ap_st.get("queue_status") == "queued", str(ap_st))
+        ap_cn = tc.post("/api/dramas/%d/episodes/1/auto-produce/cancel" % pid, headers=hdr).json()
+        check("取消排队中任务后 DB 状态置为 cancelled", ap_cn.get("cancelled") is True and ap_cn["state"].get("status") == "cancelled", str(ap_cn))
+    finally:
+        os.environ.pop("AADO_USE_WORKER_QUEUE", None)
+
+    # 验证 M11 诚实 QC 报告（无实测 MP4 时不伪造 pass，硬件 ΔE/PSE 始终标 not_verified）
+    qc_r = tc.get("/api/dramas/%d/qc-report" % pid, headers=hdr).json()
+    check("QC 报告 v2.0 诚实标注 media_probed=False 与 not_verified",
+          qc_r.get("report_version") == "2.0" and qc_r.get("media_probed") is False and qc_r["summary"].get("not_verified", 0) >= 5,
+          str(qc_r.get("summary")))
+    hw_item = next((x for x in qc_r.get("items", []) if "ΔE" in x.get("item", "")), {})
+    check("硬件 ΔE/PSE 未测项诚实标 not_verified（不冒充通过）", hw_item.get("verdict") == "not_verified", str(hw_item))
 finally:
     try:
         os.unlink(tmp_db.name)

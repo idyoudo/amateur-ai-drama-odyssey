@@ -904,3 +904,63 @@ def compose_episode_mp4(
         },
         "segment_durations": [m["out_dur"] for m in segments_meta],
     }
+
+
+def probe_episode_qc(mp4_path: str) -> dict:
+    """实测成片 MP4 的真实物理指标（ffprobe 容器/流参数 + ffmpeg ebur128 响度与峰值），严禁手抄或伪造。"""
+    import re as _re
+    if not mp4_path or not os.path.exists(mp4_path):
+        return {"available": False, "reason": "成片文件不存在"}
+    if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
+        return {"available": False, "reason": "当前宿主环境未安装 ffprobe/ffmpeg，无法实测媒体指标"}
+    out = {"available": True, "path": mp4_path, "size_bytes": os.path.getsize(mp4_path)}
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels",
+             "-show_entries", "format=duration,size", "-of", "json", mp4_path],
+            capture_output=True, text=True, timeout=30,
+        )
+        if pr.returncode == 0 and pr.stdout.strip():
+            d = json.loads(pr.stdout)
+            fmt_d = d.get("format") or {}
+            out["duration_sec"] = round(float(fmt_d.get("duration") or 0.0), 2)
+            for st in (d.get("streams") or []):
+                ct = st.get("codec_type")
+                if ct == "video" and "video_codec" not in out:
+                    out["video_codec"] = str(st.get("codec_name") or "")
+                    out["width"] = int(st.get("width") or 0)
+                    out["height"] = int(st.get("height") or 0)
+                    fr = str(st.get("r_frame_rate") or "0/1")
+                    if "/" in fr:
+                        num, den = fr.split("/", 1)
+                        out["fps"] = round(float(num) / max(1.0, float(den)), 2)
+                    else:
+                        out["fps"] = round(float(fr or 0.0), 2)
+                elif ct == "audio" and "audio_codec" not in out:
+                    out["audio_codec"] = str(st.get("codec_name") or "")
+                    out["sample_rate"] = int(st.get("sample_rate") or 0)
+                    out["channels"] = int(st.get("channels") or 0)
+    except Exception as _pe:  # noqa: BLE001
+        out["ffprobe_error"] = str(_pe)[:120]
+
+    try:
+        er = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", mp4_path, "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=90,
+        )
+        stderr_txt = er.stderr or ""
+        summ_idx = stderr_txt.rfind("Summary:")
+        tail = stderr_txt[summ_idx:] if summ_idx >= 0 else stderr_txt[-1200:]
+        m_i = _re.search(r"I:\s*([-+]?\d+(?:\.\d+)?)\s*LUFS", tail)
+        m_lra = _re.search(r"LRA:\s*([-+]?\d+(?:\.\d+)?)\s*LU", tail)
+        m_pk = _re.search(r"Peak:\s*([-+]?\d+(?:\.\d+)?)\s*dB(?:FS|TP)", tail)
+        if m_i:
+            out["integrated_lufs"] = float(m_i.group(1))
+        if m_lra:
+            out["lra_lu"] = float(m_lra.group(1))
+        if m_pk:
+            out["true_peak_db"] = float(m_pk.group(1))
+    except Exception as _ee:  # noqa: BLE001
+        out["ebur128_error"] = str(_ee)[:120]
+    return out

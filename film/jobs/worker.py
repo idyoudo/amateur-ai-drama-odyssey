@@ -10,6 +10,10 @@ class JobError(Exception):
         self.error_code = error_code
 
 
+class JobCancelled(Exception):
+    """任务在执行过程中被外部取消，Worker 保持其 cancelled 终态而不覆写为 completed/failed。"""
+
+
 def _job_id(job):
     return job["id"] if isinstance(job, dict) else job.id
 
@@ -37,6 +41,8 @@ class Worker:
             result = handler(job)
             checkpoint = result if isinstance(result, dict) else None
             self.queue.complete(jid, epoch, checkpoint)
+        except JobCancelled:
+            pass
         except JobError as e:
             self.queue.fail(jid, epoch, e.error_class, e.error_code)
         except Exception as e:  # noqa: BLE001

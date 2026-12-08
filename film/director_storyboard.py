@@ -345,10 +345,14 @@ def _deterministic_scene_shots(
             loc_name, loc_anchor, lighting, tod, weather,
             b["characters"], bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
         )
+        sp_vk = ((bibles.get(b["speaker"]) or {}).get("voice_key") or "") if b["speaker"] else ""
+        sp_per = str((((bibles.get(b["speaker"]) or {}).get("persona") or {}).get("archetype") or "")) if b["speaker"] else ""
         video_prompt = acting_mod.compile_performance_video_prompt(
             prompt, dialogue=b["dialogue"], speaker=b["speaker"],
             emotion=b.get("emotion") or "", physical_beat=b.get("physical_beat") or b["visual_action"],
             vocal_delivery=b.get("vocal_delivery") or "", characters=b["characters"], size=size,
+            prev_state=b.get("prev_state") or "", end_state=b.get("end_state") or "",
+            speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
         )
         shots_out.append({
             "shot_no": no,
@@ -565,10 +569,14 @@ def _llm_scene_shots(
             sh_emo = str(rs.get("emotion") or matched_turn.get("emotion") or "").strip()
             sh_vdel = str(rs.get("vocal_delivery") or matched_turn.get("vocal_delivery") or "").strip()
             sh_pbeat = str(rs.get("physical_beat") or matched_turn.get("physical_beat") or "").strip()
+            sp_vk = ((bibles.get(speaker) or {}).get("voice_key") or "") if speaker else ""
+            sp_per = str((((bibles.get(speaker) or {}).get("persona") or {}).get("archetype") or "")) if speaker else ""
             video_prompt = acting_mod.compile_performance_video_prompt(
                 prompt, dialogue=dialogue, speaker=speaker,
                 emotion=sh_emo, physical_beat=sh_pbeat or visual_action,
                 vocal_delivery=sh_vdel, characters=sh_chars, size=size,
+                prev_state=prev_st, end_state=end_st,
+                speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
             )
             shots_out.append({
                 "shot_no": no,

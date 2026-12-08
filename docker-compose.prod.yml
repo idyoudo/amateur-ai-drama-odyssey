@@ -29,6 +29,7 @@ services:
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
       MEDIA_DIR: /data/aado_media
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      AADO_USE_WORKER_QUEUE: "1"
     volumes:
       - aado_media:/data/aado_media
     ports:
@@ -46,6 +47,8 @@ services:
       DATABASE_URL: postgresql+psycopg2://aado:${POSTGRES_PASSWORD}@postgres:5432/AADO
       MEDIA_DIR: /data/aado_media
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      WORKER_POLL_MS: "1500"
+      WORKER_LEASE_SEC: "180"
     volumes:
       - aado_media:/data/aado_media
     command: ["python", "-m", "apps.worker.main"]
