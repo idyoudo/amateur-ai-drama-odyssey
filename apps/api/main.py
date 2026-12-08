@@ -5887,6 +5887,13 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         if not shots:
             raise HTTPException(status_code=422, detail="第 %d 集暂无分镜" % episode_no)
 
+        # 按项目题材/简介推断缺省环境音与配乐，避免阳光户外治愈剧误落入室内嗡声与暗黑悬疑和弦
+        _proj_ctx_txt = "%s %s %s" % (p.title or "", p.genre or "", p.logline or "")
+        _is_outdoor_healing = any(k in _proj_ctx_txt for k in ("河", "柳", "钓", "村", "草坡", "森林", "海", "山", "田", "治愈", "成长", "阳光"))
+        _default_amb = "river_cicada" if _is_outdoor_healing else "indoor_hum"
+        _default_bgm = "warm_memory" if _is_outdoor_healing else "mystery_tension"
+        _proj_audio_mode = str((p.source_meta or {}).get("audio_mode") or "").strip()
+
         clips = []
         missing_shots = []
         for sh in shots:
@@ -5912,14 +5919,16 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 "dialogue": sh.dialogue or "",
                 "duration_target_ms": cont.get("duration_target_ms") or (int(sh.duration or 3) * 1000),
                 "transition_in": cont.get("transition_in") or "",
-                "ambient_sound": cont.get("ambient_sound") or "indoor_hum",
-                "bgm_mood": cont.get("bgm_mood") or "mystery_tension",
+                "ambient_sound": cont.get("ambient_sound") or _default_amb,
+                "bgm_mood": cont.get("bgm_mood") or _default_bgm,
                 "sfx_cue": cont.get("sfx_cue") or "none",
                 "grade_preset": cont.get("grade_preset") or "",
                 "is_flashback": bool(cont.get("is_flashback")),
                 "is_cliffhanger": bool(cont.get("is_cliffhanger")),
+                "audio_mode": cont.get("audio_mode") or _proj_audio_mode,
                 "audio_driven": bool(cont.get("audio_driven")),
                 "use_native_audio": bool(cont.get("use_native_audio")),
+                "video_fallback_reason": cont.get("video_fallback_reason") or "",
             })
         if not clips:
             raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)
@@ -5946,7 +5955,7 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
             ep_url = media_cache.persist_local_media(tmp_mp4, kind="episode", default_ext=".mp4")
 
-        # 门禁 3（0 费用黑盒验收）：成片合成后自动从磁盘读取最终 MP4 实测 M1「有声必有字」+ M3 同步与响度
+        # 门禁 3（0 费用黑盒验收）：成片合成后自动从磁盘读取最终 MP4 实测 M1「有声必有字」+ M3 同步与响度 + R1 节奏字幕密度 + R2 声画同源耦合
         from film.qc import release_gate as _rg_ep
         local_ep_mp4 = media_cache.local_media_path(ep_url)
         seg_durs = res.get("segment_durations") or []
@@ -5964,6 +5973,51 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             expected_aspect=aspec_ep["raw_aspect"],
             target_lufs=aspec_ep["target_lufs"],
         )
+        r1_chk = _rg_ep.check_pacing_and_subtitle_density(shot_tl)
+        r2_chk = _rg_ep.check_audio_motion_coupling(clips, audio_mode=_proj_audio_mode)
+        rg_checks = dict(rg_mp4.get("checks") or {})
+        rg_checks["R1_pacing_subtitle_density"] = r1_chk
+        rg_checks["R2_audio_motion_coupling"] = r2_chk
+        rg_mp4["checks"] = rg_checks
+        extra_r = []
+        if r1_chk.get("verdict") == "fail":
+            extra_r.extend(r1_chk.get("reasons") or [])
+        if r2_chk.get("verdict") == "fail":
+            extra_r.extend(r2_chk.get("reasons") or [])
+        if extra_r:
+            rg_mp4["reasons"] = list(rg_mp4.get("reasons") or []) + extra_r
+            rg_mp4["ok"] = False
+            rg_mp4["verdict"] = "fail"
+
+        # 同步真实烧录时间轴字幕到 SubtitleTrack（字幕工作台立即可见、可编辑，杜绝空表）
+        raw_cues = res.get("subtitle_cues") or []
+        if raw_cues:
+            try:
+                clean_cues = subtitle_mod.validate_cues([
+                    {"start": c["start"], "end": c["end"], "text": c["text"]}
+                    for c in raw_cues if c.get("text")
+                ])
+                sub_row = s.scalars(select(jobs_db.SubtitleTrack).where(
+                    jobs_db.SubtitleTrack.project_id == project_id,
+                    jobs_db.SubtitleTrack.episode_id == int(episode_no),
+                    jobs_db.SubtitleTrack.language == "zh",
+                )).first()
+                if sub_row is None:
+                    sub_row = jobs_db.SubtitleTrack(
+                        project_id=project_id,
+                        episode_id=int(episode_no),
+                        language="zh",
+                        source_language="zh",
+                        status="已完成",
+                        cues=clean_cues,
+                    )
+                    s.add(sub_row)
+                else:
+                    sub_row.cues = clean_cues
+                    sub_row.status = "已完成"
+                    flag_modified(sub_row, "cues")
+            except Exception:  # noqa: BLE001
+                pass
 
         sm = dict(p.source_meta or {})
         composed = dict(sm.get("composed_episodes") or {})
@@ -6025,6 +6079,14 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.episode_id == int(episode_no),
         ).order_by(jobs_db.Shot.shot_no)).all()
+        eff_audio_mode = str(sm.get("audio_mode") or "").strip()
+        chars_rg = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id
+        ).order_by(jobs_db.Character.id)).all()
+        cast_summary = "；".join(
+            "%s(%s)" % (c.name, str((((c.source_meta or {}).get("bible") or {}).get("visual") or {}).get("costume") or "")[:18])
+            for c in chars_rg[:4]
+        )
         shots_data = []
         for idx, sh in enumerate(shots):
             cont = sh.continuity or {}
@@ -6039,6 +6101,11 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
                 "time_of_day": cont.get("time_of_day") or "日",
                 "is_flashback": bool(cont.get("is_flashback")),
                 "image_path": media_cache.local_media_path(sh.image_key or "") or "",
+                "video_path": media_cache.local_media_path(cont.get("video_url") or "") or "",
+                "audio_mode": cont.get("audio_mode") or eff_audio_mode,
+                "audio_driven": bool(cont.get("audio_driven")),
+                "use_native_audio": bool(cont.get("use_native_audio")),
+                "video_fallback_reason": cont.get("video_fallback_reason") or "",
             })
         locs_data = []
         for loc in (sm.get("locations") or []):
@@ -6051,21 +6118,38 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
             mp4_path=mp4_path,
             shots_data=shots_data,
             locations_data=locs_data,
-            episode_meta={"title": p.title, "episode": int(episode_no), "genre": p.genre or "", "style": p.style or ""},
+            episode_meta={
+                "title": p.title,
+                "episode": int(episode_no),
+                "genre": p.genre or "",
+                "style": p.style or "",
+                "audio_mode": eff_audio_mode,
+                "cast_summary": cast_summary,
+            },
             expected_aspect=aspec["raw_aspect"],
             target_lufs=aspec["target_lufs"],
             text_cfg=text_cfg,
             run_vlm=run_vlm,
+            audio_mode=eff_audio_mode,
         )
+        for _g_key in ("R3_raw_video_clip_vlm", "M4_episode_director_vlm"):
+            _g_usage = ((report.get("gates") or {}).get(_g_key) or {}).get("usage")
+            if _g_usage and text_cfg:
+                _record_usage(s, "text", "vlm_gate_" + _g_key.lower(), text_cfg.get("model", ""),
+                              project_id=project_id, episode_id=int(episode_no), usage=_g_usage)
         if ce:
+            _core_fail = any(
+                (report["gates"].get(gk, {}).get("verdict") == "fail")
+                for gk in ("M1_subtitle_presence", "M3_sync_loudness", "R1_pacing_subtitle_density", "R2_audio_motion_coupling")
+            )
             ce["release_gate"] = {
-                "ok": (report["gates"].get("M1_subtitle_presence", {}).get("verdict") != "fail"
-                       and report["gates"].get("M3_sync_loudness", {}).get("verdict") != "fail"),
-                "verdict": "fail" if (report["gates"].get("M1_subtitle_presence", {}).get("verdict") == "fail"
-                                      or report["gates"].get("M3_sync_loudness", {}).get("verdict") == "fail") else "pass",
+                "ok": not _core_fail,
+                "verdict": "fail" if _core_fail else "pass",
                 "checks": {
                     "M1_subtitle_presence": report["gates"].get("M1_subtitle_presence") or {},
                     "M3_sync_loudness": report["gates"].get("M3_sync_loudness") or {},
+                    "R1_pacing_subtitle_density": report["gates"].get("R1_pacing_subtitle_density") or {},
+                    "R2_audio_motion_coupling": report["gates"].get("R2_audio_motion_coupling") or {},
                 },
                 "metrics": report.get("metrics") or {},
             }
@@ -6073,6 +6157,7 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
                 "verdict": report["verdict"],
                 "summary": report["summary"],
                 "blockers": report["blockers"][:8],
+                "gates": {k: {"verdict": v.get("verdict"), "reasons": (v.get("reasons") or [])[:3]} for k, v in (report.get("gates") or {}).items()},
             }
             comp_map[str(int(episode_no))] = ce
             sm["composed_episodes"] = comp_map
@@ -6713,16 +6798,126 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
         _fail("video", "部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed), f_desc[:260])
 
-    # 7) 合成完整 4 轨 MP4 成片
+    # 6.5) 闭环自愈红线 R3：烧录字幕前对原始单镜视频抽帧巡检，自动重拍 AI 乱码假字幕/场景缩水/分身问题镜（最多 1 轮，最多修 3 镜）
     _abort_if_cancelled()
-    _beat(step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片…" % episode_no)
+    try:
+        from film.qc import release_gate as _rg_pipe
+        _beat(step="video_qc", message="正在执行红线 R3 原始视频抽帧巡检（防 AI 乱码字/场景缩水/分身）…")
+        with Session() as s:
+            _p_r3 = s.get(jobs_db.Project, project_id)
+            _chars_r3 = s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id == project_id)).all()
+            _cast_sum_r3 = "；".join(
+                "%s(%s)" % (c.name, str((((c.source_meta or {}).get("bible") or {}).get("visual") or {}).get("costume") or "")[:18])
+                for c in _chars_r3[:4]
+            )
+            _sh_rows_r3 = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            ).order_by(jobs_db.Shot.shot_no)).all()
+            _r3_inputs = [
+                {
+                    "shot_id": sh.id,
+                    "shot_no": sh.shot_no,
+                    "duration": sh.duration or 3,
+                    "video_path": media_cache.local_media_path((sh.continuity or {}).get("video_url") or "") or "",
+                }
+                for sh in _sh_rows_r3
+            ]
+            _sno_to_id = {sh.shot_no: sh.id for sh in _sh_rows_r3}
+            _text_cfg_r3 = _project_model_config(project_id).get("text", {})
+            _ep_meta_r3 = {
+                "title": _p_r3.title if _p_r3 else "",
+                "episode": episode_no,
+                "genre": (_p_r3.genre or "") if _p_r3 else "",
+                "cast_summary": _cast_sum_r3,
+            }
+        r3_res = _rg_pipe.audit_raw_video_clips(_r3_inputs, episode_meta=_ep_meta_r3, text_cfg=_text_cfg_r3)
+        if r3_res.get("usage") and _text_cfg_r3:
+            with Session() as s:
+                _record_usage(s, "text", "vlm_gate_r3_raw_video", _text_cfg_r3.get("model", ""),
+                              project_id=project_id, episode_id=episode_no, usage=r3_res.get("usage"))
+                s.commit()
+        if r3_res.get("verdict") == "fail" and r3_res.get("shot_issues"):
+            heal_targets = []
+            seen_sno = set()
+            for iss in (r3_res.get("shot_issues") or []):
+                if not isinstance(iss, dict):
+                    continue
+                try:
+                    sno_i = int(iss.get("shot_no") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if sno_i in _sno_to_id and sno_i not in seen_sno:
+                    seen_sno.add(sno_i)
+                    heal_targets.append((_sno_to_id[sno_i], sno_i, str(iss.get("code") or ""), str(iss.get("detail") or "")))
+                if len(heal_targets) >= 3:
+                    break
+            if heal_targets:
+                _beat(step="video_qc", message="R3 拦截 %d 镜问题视频（%s），自动重拍自愈中…" % (
+                    len(heal_targets), "、".join("镜%d" % x[1] for x in heal_targets)
+                ))
+                heal_running = []
+                heal_sub_at = {}
+                r3_hint = str(r3_res.get("rewrite_hint") or "").strip()[:120]
+                for h_sid, h_sno, h_code, h_det in heal_targets:
+                    _abort_if_cancelled()
+                    need_kf = any(k in h_code.upper() for k in ("SCENE", "CLONE", "DRIFT", "CROP", "DAY_NIGHT"))
+                    if need_kf:
+                        fix_note = ("严禁场景缩水或人物分身，%s %s" % (h_det[:50], r3_hint[:60])).strip()
+                        with Session() as s:
+                            _hsh = s.get(jobs_db.Shot, h_sid)
+                            if _hsh is not None and fix_note and fix_note[:16] not in (_hsh.prompt or ""):
+                                _hsh.prompt = ((_hsh.prompt or "") + "。" + fix_note).strip("。")
+                                s.commit()
+                        try:
+                            batch_shots(project_id, {"shot_ids": [h_sid], "episode": episode_no})
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        hv = gen_shot_video(h_sid, {"force": True, "audio_mode": audio_mode})
+                        if hv.get("status") == "生成中":
+                            heal_running.append((h_sid, h_sno))
+                            heal_sub_at[h_sid] = _t.time()
+                    except Exception:  # noqa: BLE001
+                        pass
+                heal_deadline = _t.time() + 10 * 60.0
+                while heal_running and _t.time() < heal_deadline:
+                    _abort_if_cancelled()
+                    _t.sleep(6.0)
+                    still_h = []
+                    for h_sid, h_sno in heal_running:
+                        try:
+                            hrq = refresh_shot_video(h_sid)
+                            if hrq.get("status") == "生成中":
+                                still_h.append((h_sid, h_sno))
+                        except Exception:  # noqa: BLE001
+                            still_h.append((h_sid, h_sno))
+                    heal_running = still_h
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 7) 合成完整 4 轨 MP4 成片 + 自动回写 SubtitleTrack
+    _abort_if_cancelled()
+    _beat(step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片并同步字幕轨…" % episode_no)
     comp = compose_episode_video(project_id, episode_no, {
         "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
         "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
     })
+
+    # 8) 自动运行全量发版门禁（12+3 项标准）并落库
+    rg_summary_txt = ""
+    try:
+        _beat(step="release_gate", message="正在运行第 %d 集全量发版验收门禁（S1-S3 / K1 / R1-R3 / M1-M4）…" % episode_no)
+        full_rg = run_episode_release_gate_api(project_id, episode_no, {"run_vlm": True})
+        rg_v = full_rg.get("verdict") or "PARTIAL"
+        rg_s = full_rg.get("summary") or {}
+        rg_summary_txt = " · 门禁 %s(%d/%d)" % (rg_v, rg_s.get("passed", 0), rg_s.get("total", 0))
+    except Exception:  # noqa: BLE001
+        pass
+
     done_cp = {
         "step": "done",
-        "message": "第 %d 集已 100%% 完工（%s 秒）" % (episode_no, comp.get("duration_sec", 0)),
+        "message": "第 %d 集已 100%% 完工（%s 秒%s）" % (episode_no, comp.get("duration_sec", 0), rg_summary_txt),
         "composed_url": comp.get("url") or "",
         "produced_keys": [comp.get("url") or "episode_%d.mp4" % episode_no],
         "error": "",

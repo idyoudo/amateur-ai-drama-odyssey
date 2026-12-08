@@ -356,3 +356,44 @@ def judge_episode_contact_sheet(
     )
     parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
     return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm", usage=usage)
+
+
+def judge_raw_video_clips(
+    shot_frames: Sequence[Tuple[int, str]],
+    episode_meta: Optional[Dict[str, Any]] = None,
+    text_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """新红线 R3：成片烧录字幕前的原始单镜视频抽帧巡检（单次拼图低 Token 拦截 AI 自生乱码字幕、场景缩水、人物分身/裁边）。"""
+    valid = [(int(sn), p) for sn, p in shot_frames if p and os.path.isfile(p)]
+    if not valid:
+        return _normalize_vlm_verdict(None, "缺少原始视频抽帧", "R3:raw_video_clip_vlm")
+    if len(valid) > 12:
+        idxs = [int(round(i * (len(valid) - 1) / 11.0)) for i in range(12)]
+        picked = [valid[i] for i in sorted(set(idxs))]
+    else:
+        picked = valid
+    grid = stitch_contact_grid([("#%02d" % sn, p) for sn, p in picked], cols=4)
+    if grid is None:
+        return _normalize_vlm_verdict(None, "原始视频抽帧网格图拼接失败", "R3:raw_video_clip_vlm")
+
+    em = episode_meta or {}
+    sys_p = (
+        "短剧原始视频质检官。输入为烧录字幕前的单镜视频中帧网格图，画面绝对不应出现任何文字！只输出单个精简JSON对象（禁止数组/Markdown，只列问题镜，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["GIBBERISH_TEXT|SCENE_SCALE_COLLAPSE|CLONE_OR_DRIFT|CROPPED_CHARACTER|DAY_NIGHT_JUMP"],'
+        '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"重拍修正提示词"}'
+    )
+    user_p = (
+        "《%s》第%s集原始视频（未烧字幕）｜%s｜角色:%s。\n"
+        "严查：1)画面内任意位置出现AI自生中英文/乱码假字幕或水印(GIBBERISH_TEXT=必fail);"
+        "2)场景尺度缩水变窄沟/乱换景(SCENE_SCALE_COLLAPSE);"
+        "3)人物变双胞胎撞衫/年龄服装错误(CLONE_OR_DRIFT)或严重裁边(CROPPED_CHARACTER);"
+        "4)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP)。有硬伤必判fail并精确列shot_issues。"
+    ) % (
+        str(em.get("title") or "未命名")[:24],
+        str(em.get("episode") or 1),
+        str(em.get("genre") or "")[:16],
+        str(em.get("cast_summary") or "")[:48],
+    )
+    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=560, max_side=720, timeout=60)
+    return _normalize_vlm_verdict(parsed, err, "R3:raw_video_clip_vlm", usage=usage)

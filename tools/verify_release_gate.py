@@ -157,6 +157,63 @@ def _run_offline_tests() -> int:
                   and any("19" in b for b in rg_blk["blockers"]),
                   str(rg_blk["blockers"]))
 
+        # 5b) 新红线 R1（静音灌水与黄金3秒开场红线）：5号项目式 62.5% 静音+8.2s 开场哑剧必须拦截；紧凑短剧放行
+        r1_bad = release_gate.check_pacing_and_subtitle_density([
+            {"shot_no": 1, "duration": 3.0, "dialogue": ""},
+            {"shot_no": 2, "duration": 3.0, "dialogue": ""},
+            {"shot_no": 3, "duration": 2.5, "dialogue": ""},
+            {"shot_no": 4, "duration": 3.5, "dialogue": "大鱼可看不上！"},
+            {"shot_no": 5, "duration": 3.5, "dialogue": "钓不着也没关系。"},
+            {"shot_no": 6, "duration": 3.0, "dialogue": ""},
+            {"shot_no": 7, "duration": 3.0, "dialogue": ""},
+        ])
+        r1_good = release_gate.check_pacing_and_subtitle_density([
+            {"shot_no": 1, "duration": 2.6, "dialogue": ""},
+            {"shot_no": 2, "duration": 3.5, "dialogue": "拿馒头渣钓鱼啊？"},
+            {"shot_no": 3, "duration": 3.5, "dialogue": "钓不着也没关系！"},
+            {"shot_no": 4, "duration": 3.2, "dialogue": "水里有怪兽！"},
+        ])
+        check("红线 R1 变异: 62%+ 静音灌水与 8.5s 开场静音被精准拦截",
+              r1_bad["verdict"] == "fail" and len(r1_bad["reasons"]) >= 2, str(r1_bad))
+        check("红线 R1 正样本: 开场 2.6s + 79% 对白密度短剧放行",
+              r1_good["verdict"] == "pass" and r1_good["metrics"]["dialogue_ratio"] >= 0.75, str(r1_good))
+
+        # 5c) 新红线 R2（声画同源耦合）：first_frame_tts 盲拍硬贴必拦；tts_r2v 音频驱动放行
+        r2_bad = release_gate.check_audio_motion_coupling(
+            [{"shot_no": 4, "dialogue": "大鱼可看不上！", "audio_mode": "first_frame_tts", "audio_driven": False, "use_native_audio": False}],
+            audio_mode="first_frame_tts",
+        )
+        r2_good = release_gate.check_audio_motion_coupling(
+            [{"shot_no": 4, "dialogue": "大鱼可看不上！", "audio_mode": "tts_r2v", "audio_driven": True, "use_native_audio": True}],
+            audio_mode="tts_r2v",
+        )
+        check("红线 R2 变异: first_frame_tts 盲拍硬贴被精准拦截", r2_bad["verdict"] == "fail", str(r2_bad))
+        check("红线 R2 正样本: tts_r2v 声画同源音频驱动放行",
+              r2_good["verdict"] == "pass" and r2_good["metrics"]["coupled_r2v"] == 1, str(r2_good))
+
+        # 5d) 新红线 R3（原始视频抽帧防 AI 乱码假字幕）+ acting tts_r2v 显式图1/音频1绑定
+        with mock.patch("httpx.post", return_value=_FakeResp({
+            "choices": [{"message": {"content": json.dumps({
+                "verdict": "fail", "score": 32, "defects": ["GIBBERISH_TEXT"],
+                "reasons": ["镜5原始视频画面出现AI乱码假字幕"],
+                "shot_issues": [{"shot_no": 5, "code": "GIBBERISH_TEXT", "detail": "出现乱码中文字"}],
+                "rewrite_hint": "纯净无文字画面重拍",
+            }, ensure_ascii=False)}}]
+        })):
+            r3_bad = vlm_judge.judge_raw_video_clips([(5, shot_noon)], episode_meta={"title": "大鱼", "episode": 1}, text_cfg=fake_cfg)
+            check("红线 R3 变异: 原始视频 AI 乱码字被精准拦截并定位镜 5",
+                  r3_bad["verdict"] == "fail" and any(i.get("shot_no") == 5 for i in r3_bad.get("shot_issues") or []),
+                  str(r3_bad))
+
+        from film import acting as acting_mod
+        r2v_prompt = acting_mod.compile_performance_video_prompt(
+            "河岸草坡上男孩拉紧竹竿", dialogue="水里有怪兽！", speaker="林小天",
+            audio_driven=True, compact_i2v=True,
+        )
+        check("tts_r2v 提示词显式绑定图1与音频1(Audio 1)同源同步",
+              ("图1" in r2v_prompt) and ("音频1" in r2v_prompt) and ("Audio 1" in r2v_prompt),
+              r2v_prompt)
+
         # 6) API 端点与 QC 报告集成验证（独立临时 SQLite）
         tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         tmp_db.close()

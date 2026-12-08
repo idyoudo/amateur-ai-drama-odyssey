@@ -359,7 +359,7 @@ def compile_performance_video_prompt(
         perf_parts.append(bridge_clause)
     if audio_driven:
         perf_parts.append(
-            "音频驱动精准对口型表演：%s%s正开口说出中文台词“%s”，口型、下颌与呼吸节奏与参考音频严丝合缝同步"
+            "严格保持图1的场景构图、光影与人物外貌服装完全一致，音频驱动精准对口型表演，说话声线、口型张合、呼吸与肢体节奏严格同步音频1（Audio 1）：%s%s情绪饱满地开口说出中文台词“%s”"
             % (spk_label, timbre_txt, dl[:48])
         )
     elif native_speech:

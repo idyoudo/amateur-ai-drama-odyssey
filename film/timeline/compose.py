@@ -836,6 +836,8 @@ def compose_episode_mp4(
     sub_count = 0
     sub_audit_failed = []
     segments_meta = []
+    global_sub_cues = []
+    global_t_acc = 0.0
 
     with tempfile.TemporaryDirectory(prefix="aado_compose_") as tmpdir:
         seg_v_paths = []
@@ -888,7 +890,8 @@ def compose_episode_mp4(
                 target_sec = 3.2 if dialogue else 2.6
 
             voice_offset = 0.0 if (is_audio_driven or use_native_audio) else 0.06
-            if use_native_audio and v_info["has_audio"] and dialogue and voice_dur <= 0:
+            # 关键修复：原生/音频驱动模式以视频自身真实音轨为唯一时间基，绝不拿外部 TTS 时长错配原声口型！
+            if use_native_audio and v_info["has_audio"] and dialogue:
                 probe_wav = os.path.join(tmpdir, "nat_probe_%04d.wav" % idx)
                 p_pr = subprocess.run(
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", vpath,
@@ -975,16 +978,8 @@ def compose_episode_mp4(
                 "setsar=1",
             ]
             if enable_color_grade:
+                # 仅显式闪回或显式指定 grade_preset 时应用风格化调色，禁止按单镜 bgm_mood 在同场景内乱跳青绿/橙黄破坏日照一致！
                 g_key = "flashback_desat" if clip.get("is_flashback") else str(clip.get("grade_preset") or "").strip()
-                if not g_key:
-                    _mood = str(clip.get("bgm_mood") or "").strip()
-                    g_key = {
-                        "mystery_tension": "mystery_teal",
-                        "confrontation_high": "confrontation_crush",
-                        "humiliation_cold": "humiliation_bleach",
-                        "payoff_rise": "payoff_gold",
-                        "warm_memory": "warm_amber",
-                    }.get(_mood, "")
                 if g_key in COLOR_GRADE_PRESETS:
                     vf_parts.append(COLOR_GRADE_PRESETS[g_key])
             vf_parts.append("format=yuv420p")
@@ -1010,6 +1005,26 @@ def compose_episode_mp4(
                 esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
                 vf_parts.append("ass='%s'" % esc_ass)
                 sub_count += 1
+                # 记录全局时间线字幕轨（与成片烧录硬字幕毫秒同源，供回写 SubtitleTrack 工作台）
+                for _ev_line in ass_txt.splitlines():
+                    if _ev_line.startswith("Dialogue:"):
+                        _ev_parts = _ev_line.split(",", 9)
+                        if len(_ev_parts) >= 10:
+                            def _parse_ass_ts(ts_str):
+                                _hm = str(ts_str or "").strip().split(":")
+                                if len(_hm) == 3:
+                                    return float(_hm[0]) * 3600.0 + float(_hm[1]) * 60.0 + float(_hm[2])
+                                return 0.0
+                            _c_st = round(global_t_acc + _parse_ass_ts(_ev_parts[1]), 3)
+                            _c_ed = round(global_t_acc + _parse_ass_ts(_ev_parts[2]), 3)
+                            _c_tx = _ev_parts[9].replace("\\N", " ").strip()
+                            if _c_tx and _c_ed > _c_st:
+                                global_sub_cues.append({
+                                    "start": _c_st,
+                                    "end": _c_ed,
+                                    "text": _c_tx,
+                                    "shot_no": clip.get("shot_no") or (idx + 1),
+                                })
 
             if trans_in in ("fade_from_black", "dip_to_black"):
                 vf_parts.append("fade=t=in:st=0:d=0.22:color=black")
@@ -1046,6 +1061,7 @@ def compose_episode_mp4(
                 "sfx_cue": clip.get("sfx_cue") or "none",
                 "has_voice": bool(apath or (use_native_audio and bool(dialogue))),
             })
+            global_t_acc += out_dur
 
         vlist = os.path.join(tmpdir, "vconcat.txt")
         with open(vlist, "w", encoding="utf-8") as f:
@@ -1172,6 +1188,7 @@ def compose_episode_mp4(
             "loudnorm_lufs": lufs_i,
         },
         "segment_durations": [m["out_dur"] for m in segments_meta],
+        "subtitle_cues": global_sub_cues,
     }
 
 

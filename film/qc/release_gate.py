@@ -348,7 +348,163 @@ def audit_composed_episode_mp4(
 
 
 # =====================================================================
-# 总控入口：12 条标准全自动发版验收（整合 S1-S3 / K1-K5 / M1-M4）
+# 新红线 R1 / R2 / R3：短剧节奏密度 + 声画同源耦合 + 原始视频防乱码/防崩坏
+# =====================================================================
+
+def check_pacing_and_subtitle_density(
+    shot_timeline: Optional[Sequence[Dict[str, Any]]],
+    min_dialogue_ratio: float = 0.50,
+    max_opening_mute_sec: float = 4.5,
+) -> Dict[str, Any]:
+    """红线 R1（0 费用）：拦截哑剧灌水（有对白时长占比 < 50%）与违背黄金 3 秒律的开场长静音（> 4.5s）。"""
+    tl = [s for s in (shot_timeline or []) if float(s.get("duration") or 0.0) > 0.05]
+    if not tl:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["无镜头时间线可测节奏与字幕覆盖密度"], "metrics": {}}
+    total_dur = sum(float(s.get("duration") or 0.0) for s in tl)
+    dlg_dur = 0.0
+    dlg_shots = 0
+    opening_mute = 0.0
+    seen_dlg = False
+    for s in tl:
+        d = float(s.get("duration") or 0.0)
+        has_dlg = bool(str(s.get("dialogue") or "").strip())
+        if has_dlg:
+            dlg_shots += 1
+            dlg_dur += d
+            seen_dlg = True
+        elif not seen_dlg:
+            opening_mute += d
+    if dlg_shots == 0:
+        return {
+            "ok": None, "verdict": "not_verified",
+            "reasons": ["全集无对白镜（纯视觉短片），跳过对白密度红线"],
+            "metrics": {"total_dur": round(total_dur, 2), "dialogue_shots": 0, "total_shots": len(tl)},
+        }
+    ratio = dlg_dur / max(0.1, total_dur)
+    silent_ratio = 1.0 - ratio
+    reasons: List[str] = []
+    if ratio < float(min_dialogue_ratio):
+        reasons.append(
+            "静音灌水占比过高：有对白/字幕时长仅占 %.1f%%（%d/%d 镜），低于红线 %.0f%%（静音占比 %.1f%%）"
+            % (ratio * 100.0, dlg_shots, len(tl), min_dialogue_ratio * 100.0, silent_ratio * 100.0)
+        )
+    if opening_mute > float(max_opening_mute_sec):
+        reasons.append(
+            "开场静音过长（%.1fs > %.1fs），违背短剧黄金 3 秒钩子律且易让观众误以为无字幕"
+            % (opening_mute, max_opening_mute_sec)
+        )
+    ok = len(reasons) == 0
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "reasons": reasons,
+        "metrics": {
+            "total_dur": round(total_dur, 2),
+            "dialogue_dur": round(dlg_dur, 2),
+            "dialogue_ratio": round(ratio, 3),
+            "silent_ratio": round(silent_ratio, 3),
+            "dialogue_shots": dlg_shots,
+            "total_shots": len(tl),
+            "opening_mute_sec": round(opening_mute, 2),
+        },
+    }
+
+
+def check_audio_motion_coupling(
+    shots_data: Optional[Sequence[Dict[str, Any]]],
+    audio_mode: str = "",
+) -> Dict[str, Any]:
+    """红线 R2（0 费用）：拦截对白戏使用盲拍硬贴模式（first_frame_tts / audio=False），强制声画同源耦合。"""
+    shots = list(shots_data or [])
+    dlg_shots = [s for s in shots if str(s.get("dialogue") or "").strip()]
+    if not dlg_shots:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["无对白镜，无需检测声画耦合模式"], "metrics": {}}
+
+    mode_l = str(audio_mode or "").strip().lower()
+    decoupled_shots: List[int] = []
+    coupled_r2v = 0
+    coupled_native = 0
+    fallback_shots: List[Dict[str, Any]] = []
+    has_shot_flags = False
+    for idx, sh in enumerate(dlg_shots):
+        sno = int(sh.get("shot_no") or (idx + 1))
+        sh_mode = str(sh.get("audio_mode") or mode_l).strip().lower()
+        if ("use_native_audio" in sh) or ("audio_driven" in sh) or sh_mode:
+            has_shot_flags = True
+        a_drv = bool(sh.get("audio_driven"))
+        u_nat = bool(sh.get("use_native_audio"))
+        fb = str(sh.get("video_fallback_reason") or "").strip()
+        if fb:
+            fallback_shots.append({"shot_no": sno, "reason": fb[:100]})
+        if sh_mode == "first_frame_tts":
+            decoupled_shots.append(sno)
+        elif ("use_native_audio" in sh or "audio_driven" in sh) and (not a_drv and not u_nat):
+            decoupled_shots.append(sno)
+        elif a_drv:
+            coupled_r2v += 1
+        elif u_nat:
+            coupled_native += 1
+
+    if not mode_l and not has_shot_flags:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["未提供音频耦合元数据"], "metrics": {}}
+
+    reasons: List[str] = []
+    if mode_l == "first_frame_tts":
+        reasons.append("项目采用盲拍硬贴模式 first_frame_tts（视频 audio=False 与 TTS 物理解耦），禁止发版；请切至 tts_r2v 或 first_frame_native")
+    elif decoupled_shots:
+        reasons.append(
+            "以下对白镜为静音盲拍后贴音（物理音画解耦）：镜 %s"
+            % "、".join(str(x) for x in decoupled_shots[:8])
+        )
+    ok = len(reasons) == 0
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "reasons": reasons,
+        "metrics": {
+            "audio_mode": mode_l or "unspecified",
+            "dialogue_shots": len(dlg_shots),
+            "coupled_r2v": coupled_r2v,
+            "coupled_native": coupled_native,
+            "decoupled_shots": decoupled_shots,
+            "fallback_shots": fallback_shots,
+        },
+    }
+
+
+def audit_raw_video_clips(
+    shots_data: Optional[Sequence[Dict[str, Any]]],
+    episode_meta: Optional[Dict[str, Any]] = None,
+    text_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """红线 R3（单次拼图低 Token VLM）：在烧录字幕前对原始单镜视频中帧巡检，拦截 AI 自生乱码字幕、场景缩水与分身。"""
+    shots = list(shots_data or [])
+    if not shots or not shutil.which("ffmpeg"):
+        return {"ok": None, "verdict": "not_verified", "reasons": ["缺少单镜视频或 ffmpeg，无法执行原始视频 R3 巡检"], "shot_issues": []}
+    with tempfile.TemporaryDirectory(prefix="aado_rg_r3_") as td:
+        shot_frames: List[Tuple[int, str]] = []
+        for idx, sh in enumerate(shots):
+            vp = str(sh.get("video_path") or "")
+            sno = int(sh.get("shot_no") or (idx + 1))
+            if not vp or not os.path.isfile(vp):
+                continue
+            dur = float(sh.get("duration") or 3.0)
+            probe_t = max(0.4, min(dur * 0.5, 2.2))
+            fp = os.path.join(td, "raw_v%02d.jpg" % sno)
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                 "-ss", "%.2f" % probe_t, "-i", vp, "-frames:v", "1", fp],
+                capture_output=True, text=True, timeout=15,
+            )
+            if os.path.isfile(fp):
+                shot_frames.append((sno, fp))
+        if not shot_frames:
+            return {"ok": None, "verdict": "not_verified", "reasons": ["无本地原始单镜视频文件可供抽帧"], "shot_issues": []}
+        return vlm_judge.judge_raw_video_clips(shot_frames, episode_meta=episode_meta, text_cfg=text_cfg)
+
+
+# =====================================================================
+# 总控入口：12+3 条标准全自动发版验收（整合 S1-S3 / K1-K5 / R1-R3 / M1-M4）
 # =====================================================================
 
 def run_episode_release_gate(
@@ -360,8 +516,9 @@ def run_episode_release_gate(
     target_lufs: float = -16.0,
     text_cfg: Optional[Dict[str, Any]] = None,
     run_vlm: bool = True,
+    audio_mode: str = "",
 ) -> Dict[str, Any]:
-    """执行整集 12 条标准自动化验收，返回明确 PASS / BLOCK 判决与逐镜缺陷台账。"""
+    """执行整集 12+3 条标准自动化验收，返回明确 PASS / BLOCK 判决与逐镜缺陷台账。"""
     shots = list(shots_data or [])
     locs = list(locations_data or [])
     loc_img_map: Dict[str, str] = {}
@@ -403,6 +560,23 @@ def run_episode_release_gate(
     # 2) K1: 同地跨镜色温/亮度漂移（0 费用 CV）
     k1_res = check_same_location_color_drift(shots, location_images=loc_img_map)
     gates["K1_color_continuity"] = k1_res
+
+    # 2.5) R1 + R2 + R3: 三条新模型硬红线（节奏字幕密度 / 声画同源耦合 / 原始视频防乱码）
+    timeline_for_r1 = [
+        {
+            "shot_no": sh.get("shot_no"),
+            "duration": float(sh.get("composed_duration") or sh.get("duration") or 0.0),
+            "dialogue": sh.get("dialogue") or "",
+        }
+        for sh in shots
+    ]
+    gates["R1_pacing_subtitle_density"] = check_pacing_and_subtitle_density(timeline_for_r1)
+    eff_audio_mode = str(audio_mode or (episode_meta or {}).get("audio_mode") or "").strip()
+    gates["R2_audio_motion_coupling"] = check_audio_motion_coupling(shots, audio_mode=eff_audio_mode)
+    if run_vlm and any(sh.get("video_path") for sh in shots):
+        gates["R3_raw_video_clip_vlm"] = audit_raw_video_clips(shots, episode_meta=episode_meta, text_cfg=text_cfg)
+    else:
+        gates["R3_raw_video_clip_vlm"] = {"verdict": "not_verified", "reasons": ["未启用 VLM 或无原始单镜视频路径"], "shot_issues": []}
 
     # 3) M1-M3: 成片黑盒验收（0 费用 FFmpeg/VAD/字幕像素）
     if mp4_path and os.path.isfile(mp4_path):
