@@ -25,10 +25,10 @@ colors:
   bad: "#DC2626"
   bad-soft: "#FEF2F2"
   bad-line: "#FECACA"
-  btn-bg: "#18181D"
-  btn-fg: "#FFFFFF"
-  btn-hover: "#2B2B34"
-  btn-line: "#18181D"
+  btn-bg: "#EEF0F8"
+  btn-fg: "#26294A"
+  btn-hover: "#E3E6F4"
+  btn-line: "#BFC4DC"
   on-ink: "#FFFFFF"
 dark_colors:
   bg: "#0B0B0F"
@@ -53,10 +53,10 @@ dark_colors:
   bad: "#F87171"
   bad-soft: "#2A1214"
   bad-line: "#5C1E22"
-  btn-bg: "#F4F4F6"
-  btn-fg: "#111116"
-  btn-hover: "#E2E2E8"
-  btn-line: "#F4F4F6"
+  btn-bg: "#25283C"
+  btn-fg: "#E6E8F6"
+  btn-hover: "#2F334D"
+  btn-line: "#3C4162"
   on-ink: "#111116"
 typography:
   families:
@@ -159,8 +159,8 @@ AADO 是「影视工业工具」，不是消费级娱乐 App，也不是通用 S
 | `--accent` | #6B6F9E | 链接、焦点环、选中、进度 |
 | `--accent-soft` | #F4F5F9 | 焦点环底色、强调区块底 |
 | `--accent-line` | #E4E6EF | 强调区块边框 |
-| `--btn-bg` / `--btn-fg` / `--btn-line` | #FFFFFF / #23263F / #C3C7D6 | 白底主按钮 |
-| `--btn-hover` | #F5F6FA | 主按钮悬停 |
+| `--btn-bg` / `--btn-fg` / `--btn-line` | #EEF0F8 / #26294A / #BFC4DC | 浅墨青紫底主按钮（柔和区分白底次按钮，避免纯黑厚重感） |
+| `--btn-hover` | #E3E6F4 | 主按钮悬停 |
 | `--ok` / `--ok-soft` / `--ok-line` | #0E9F6E / #EDFDF6 / #C7F3DF | 通过、健康、已完成 |
 | `--warn` / `--warn-soft` / `--warn-line` | #B45309 / #FFF8EB / #FBE3B6 | 警告、待标定、灰区 |
 | `--bad` / `--bad-soft` / `--bad-line` | #D92D20 / #FEF3F2 / #FBCDCA | 失败、阻断、删除 |
@@ -187,8 +187,8 @@ AADO 是「影视工业工具」，不是消费级娱乐 App，也不是通用 S
 | `--ok` / `--ok-soft` / `--ok-line` | #34D399 / #0C2A1F / #14532D |
 | `--warn` / `--warn-soft` / `--warn-line` | #FBBF24 / #2A2210 / #5C4310 |
 | `--bad` / `--bad-soft` / `--bad-line` | #F87171 / #2A1414 / #5C1A1A |
-| `--btn-bg` / `--btn-fg` / `--btn-line` | #1A1C24 / #E4E5EF / #2F3242 |
-| `--btn-hover` | #232633 |
+| `--btn-bg` / `--btn-fg` / `--btn-line` | #25283C / #E6E8F6 / #3C4162 |
+| `--btn-hover` | #2F334D |
 | `--on-ink` | #101014 |
 
 ### 2.4 禁止

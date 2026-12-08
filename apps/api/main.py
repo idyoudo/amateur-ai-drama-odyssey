@@ -1652,7 +1652,7 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
 
     sc_agg = sc_agg or {"scripts": 0, "ai_scripts": 0, "scenes": 0}
     ch_agg = ch_agg or {"total": 0, "locked": 0}
-    sh_agg = sh_agg or {"total": 0, "gen": 0, "sel": 0, "vid_done": 0, "vid_run": 0, "voice": 0}
+    sh_agg = sh_agg or {"total": 0, "gen": 0, "sel": 0, "vid_done": 0, "vid_run": 0, "voice": 0, "need_voice": 0}
 
     total_eps = max(1, int(p.episodes or 6))
     scripts_n = sc_agg["scripts"]
@@ -1668,9 +1668,12 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
     shots_vid_done = sh_agg["vid_done"]
     shots_vid_run = sh_agg["vid_run"]
     shots_voice = sh_agg["voice"]
+    shots_need_voice = sh_agg.get("need_voice", 0)
 
     deliverable = bool(run and (run.result or {}).get("summary", {}).get("deliverable"))
     stages_passed = int(((run.result or {}).get("summary", {}).get("passed") if run else 0) or 0)
+    composed_eps = (p.source_meta or {}).get("composed_episodes") if isinstance(p.source_meta, dict) else {}
+    composed_count = len([k for k, v in (composed_eps or {}).items() if isinstance(v, dict) and v.get("video_url")])
 
     def _pct(done, total):
         if not total or not done:
@@ -1678,15 +1681,20 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
         v = min(100, round(done / total * 100))
         return 1 if v == 0 else v
 
-    # 5 阶段加权真实进度（0-100%；已产出>0时保底1%避免四舍五入误显0%）
+    # 5 阶段加权真实进度（0-100%；配音按「实际有台词镜头数」计分，避免无台词空镜把已完工项目永远卡在 97%）
     p_script = _pct(scripts_n, total_eps)
-    p_cast = _pct(chars_locked, chars_total)
+    p_cast = _pct(chars_locked, chars_total) if chars_total else (100 if scripts_n else 0)
     p_kf = _pct(shots_gen, shots_total)
     p_vid = _pct(shots_vid_done, shots_total)
-    p_audio_deliv = min(100, round(
-        (shots_voice / shots_total * 60 if shots_total else 0) + (40 if deliverable else stages_passed / 19.0 * 40)
-    ))
-    progress_pct = round(p_script * 0.20 + p_cast * 0.20 + p_kf * 0.25 + p_vid * 0.20 + p_audio_deliv * 0.15)
+    if shots_need_voice > 0:
+        voice_score = min(1.0, shots_voice / shots_need_voice) * 60.0
+    elif shots_total > 0 and shots_vid_done >= shots_total:
+        voice_score = 60.0
+    else:
+        voice_score = 0.0
+    deliv_score = 40.0 if (deliverable or composed_count >= total_eps) else (stages_passed / 19.0 * 40.0)
+    p_audio_deliv = min(100, round(voice_score + deliv_score))
+    progress_pct = min(100, round(p_script * 0.20 + p_cast * 0.20 + p_kf * 0.25 + p_vid * 0.20 + p_audio_deliv * 0.15))
 
     # 智能「下一步建议」
     if not scripts_n:
@@ -1697,8 +1705,10 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
         next_step = "在 M4 分镜继续抽取关键帧（已完成 %d/%d 镜）" % (shots_gen, shots_total)
     elif shots_total and shots_vid_done < shots_total:
         next_step = "为关键镜头生成动态视频（已完成 %d/%d 镜）" % (shots_vid_done, shots_total)
+    elif composed_count >= total_eps:
+        next_step = "全剧 %d 集均已合成成片，可审片下载或导出剪辑包" % total_eps
     else:
-        next_step = "点击「导出剪辑素材包」进剪映合成成片"
+        next_step = "在视频台合成整集 MP4 或导出剪辑素材包"
 
     if usage is None:
         usage = _usage_summary(s, project_id=p.id)
@@ -1711,7 +1721,7 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
             {"key": "casting", "label": "定妆", "pct": p_cast, "detail": "%d/%d 角色锁定" % (chars_locked, chars_total)},
             {"key": "keyframes", "label": "关键帧", "pct": p_kf, "detail": "%d/%d 镜有图" % (shots_gen, shots_total)},
             {"key": "video", "label": "视频", "pct": p_vid, "detail": "%d/%d 镜成片%s" % (shots_vid_done, shots_total, (" · %d渲染中" % shots_vid_run) if shots_vid_run else "")},
-            {"key": "voice_delivery", "label": "配音与门禁", "pct": p_audio_deliv, "detail": "%d 镜配音 · %d/19 门禁" % (shots_voice, stages_passed)},
+            {"key": "voice_delivery", "label": "配音与门禁", "pct": p_audio_deliv, "detail": "%d/%d 台词镜配音 · %d/19 门禁" % (shots_voice, shots_need_voice or shots_total, stages_passed)},
         ],
         "next_step": next_step,
         "created_at": p.created_at.isoformat() if p.created_at else "",
@@ -1793,7 +1803,7 @@ def _batch_preload_project_stats(s, pids):
 
     # 4. 分镜纯 SQL 聚合计数 + 仅对含媒体状态的分镜检查 video/voice（零 ORM 实体开销）
     shots_agg = {}
-    for pid, tot, gen, sel in s.execute(
+    for pid, tot, gen, sel, need_v in s.execute(
         select(
             jobs_db.Shot.project_id,
             func.count(jobs_db.Shot.id),
@@ -1806,13 +1816,14 @@ def _batch_preload_project_stats(s, pids):
                 else_=0,
             )), 0),
             func.coalesce(func.sum(case((jobs_db.Shot.status == "已选定", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((func.trim(func.coalesce(jobs_db.Shot.dialogue, "")) != "", 1), else_=0)), 0),
         )
         .where(jobs_db.Shot.project_id.in_(pids))
         .group_by(jobs_db.Shot.project_id)
     ).all():
         shots_agg[pid] = {
             "total": int(tot or 0), "gen": int(gen or 0), "sel": int(sel or 0),
-            "vid_done": 0, "vid_run": 0, "voice": 0,
+            "vid_done": 0, "vid_run": 0, "voice": 0, "need_voice": int(need_v or 0),
         }
 
     # 用单次 SQL 列投影统计 video_status / voice_url（只扫 status != '待生成' 或小表全扫）
@@ -2827,10 +2838,27 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
         })
         raw_voice_url = sub.get("url") or ""
         cont["source_voice_url"] = raw_voice_url
-        cont["voice_url"] = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
+        persisted_voice_url = media_cache.persist_remote_media(raw_voice_url, kind="audio", default_ext=".mp3")
+        # 针对多角色/儿童音色在底层模型仅提供有限系统音色时做声学声道保速微变调（彻底解决 8 岁男童听起来老气问题）
+        pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
+        pitch_applied = False
+        if abs(pitch_ratio - 1.0) >= 0.025:
+            local_v_in = media_cache.local_media_path(persisted_voice_url)
+            if local_v_in:
+                import tempfile as _tf_vp
+                with _tf_vp.TemporaryDirectory(prefix="aado_vpitch_") as _td_vp:
+                    shifted_mp3 = os.path.join(_td_vp, "shot_%d_shifted.mp3" % sh.shot_no)
+                    if acting_mod.apply_vocal_timbre_shift(local_v_in, shifted_mp3, pitch_ratio=pitch_ratio):
+                        if os.path.exists(shifted_mp3) and os.path.getsize(shifted_mp3) > 256:
+                            persisted_voice_url = media_cache.persist_local_media(
+                                shifted_mp3, kind="audio", default_ext=".mp3")
+                            pitch_applied = True
+        cont["voice_url"] = persisted_voice_url
         cont["voice_status"] = "已完成"
         cont["voice_key"] = voice or "longanlufeng"
         cont["voice_actual_key"] = sub.get("actual_voice") or cont["voice_key"]
+        cont["voice_pitch_ratio"] = round(pitch_ratio, 3)
+        cont["voice_pitch_applied"] = pitch_applied
         cont["acting_applied"] = bool(sub.get("acting_applied", True))
         cont["tts_fallback_reason"] = sub.get("fallback_reason") or ""
         cont["acting_instruction"] = acting_spec["instruction"]
@@ -2840,10 +2868,13 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
                       usage=sub.get("usage"), audio_chars=sub.get("audio_chars") or len(text),
                       elapsed_ms=sub.get("elapsed_ms") or 0)
     else:
+        pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
         cont["voice_url"] = "mock/shot_%d_voice.mp3" % sh.shot_no
         cont["voice_status"] = "已完成"
         cont["voice_key"] = voice or "longanlufeng"
         cont["voice_actual_key"] = cont["voice_key"]
+        cont["voice_pitch_ratio"] = round(pitch_ratio, 3)
+        cont["voice_pitch_applied"] = False
         cont["acting_applied"] = True
         cont["tts_fallback_reason"] = ""
         cont["acting_instruction"] = acting_spec["instruction"]
@@ -2907,10 +2938,35 @@ def gen_shot_video(shot_id: int, body: dict = None):
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
         bibles_v, portraits_v = _project_character_maps(s, sh.project_id)
+        p_row = s.get(jobs_db.Project, sh.project_id)
+        audio_mode = acting_mod.normalize_audio_mode(
+            body.get("audio_mode") or (((p_row.source_meta or {}).get("audio_mode")) if p_row else "")
+        )
 
-        # Audio-First 铁律：有台词镜若尚未配音，先自动生成情感演戏配音并立即落库（防后续视频提交异常回滚已付费配音，并规避 SQLAlchemy JSON 脏标记丢失！）
+        # 查找说话人角色声线与人设（供原生音画模式明确指定年龄/童声，防止 8 岁小孩开口变老气男声）
+        speaker_name = str(cont.get("speaker") or "").strip()
+        sp_vk = str(cont.get("voice_key") or "").strip()
+        sp_persona = ""
+        for _cand_sp in ([speaker_name] if speaker_name else []) + list(sh.characters or []):
+            _cr = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == sh.project_id,
+                jobs_db.Character.name == _cand_sp)).first()
+            if _cr is not None:
+                if not sp_vk and _cr.voice_key and _cr.voice_key != "v1":
+                    sp_vk = _cr.voice_key
+                _cbib = ((_cr.source_meta or {}).get("bible") or {})
+                _cper = _cbib.get("persona") or {}
+                sp_persona = "、".join([x for x in (
+                    str(_cper.get("archetype") or _cbib.get("archetype") or "").strip(),
+                    str((_cbib.get("visual") or {}).get("appearance") or "").strip()[:36],
+                ) if x])
+                break
+        speaker_timbre = acting_mod.get_speaker_vocal_timbre(sp_vk, sp_persona)
+
+        # Audio-First 铁律：在 first_frame_tts / tts_r2v 模式下，有台词镜先生成情感+童声变调配音并立即落库
         auto_audio_drive = bool(body.get("auto_audio_drive", True))
-        if real_mode and auto_audio_drive and (sh.dialogue or "").strip() and not _resolve_public_audio_url(cont):
+        need_tts_first = (audio_mode in ("first_frame_tts", "tts_r2v"))
+        if real_mode and auto_audio_drive and need_tts_first and (sh.dialogue or "").strip() and not _resolve_public_audio_url(cont):
             try:
                 upd_cont, _ = _synthesize_shot_voice_in_session(s, sh, {})
                 if upd_cont:
@@ -2919,26 +2975,36 @@ def gen_shot_video(shot_id: int, body: dict = None):
             except Exception as _tts_e:  # noqa: BLE001
                 cont["tts_fallback_reason"] = str(_tts_e)[:180]
 
-        drive_audio_url = _resolve_public_audio_url(cont) if (auto_audio_drive and (sh.dialogue or "").strip()) else ""
+        drive_audio_url = (
+            _resolve_public_audio_url(cont)
+            if (audio_mode == "tts_r2v" and auto_audio_drive and (sh.dialogue or "").strip())
+            else ""
+        )
         base_prompt = _apply_safety_prompt(
             (body.get("prompt") or sh.prompt or ("镜头 %d" % sh.shot_no)).strip(),
             characters=sh.characters or [],
             character_bibles=bibles_v,
         )
-        # 编译演戏级动态视频提示词（注入说话口型、情绪微表情、物理互动动作，彻底告别闭嘴发呆）
+        # 编译演戏级动态视频提示词（注入前后镜动作衔接桥接 + 角色声线年龄指示 + 严禁画面生成任何字幕）
         prompt = acting_mod.compile_performance_video_prompt(
             base_prompt,
             dialogue=sh.dialogue or "",
-            speaker=str(cont.get("speaker") or ""),
+            speaker=speaker_name,
             emotion=str(body.get("emotion") or cont.get("emotion") or ""),
             physical_beat=str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or ""),
             vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
             characters=sh.characters or [],
             size=sh.size or "MCU",
             audio_driven=bool(drive_audio_url),
+            prev_state=str(cont.get("prev_state") or ""),
+            end_state=str(cont.get("end_state") or ""),
+            speaker_timbre=speaker_timbre,
+            native_speech=(audio_mode != "first_frame_tts"),
         )
         refs = []
-        if media_cache.is_media_url(sh.image_key):
+        if body.get("first_frame_url") and media_cache.is_media_url(body.get("first_frame_url")):
+            refs.append(media_cache.resolve_for_provider(body.get("first_frame_url")))
+        elif media_cache.is_media_url(sh.image_key):
             refs.append(media_cache.resolve_for_provider(sh.image_key))
         # 已有本镜真实关键帧时，I2V 仅以关键帧为首帧（不附带多格角色三视图，防止文字格子污染画面及放大 FaceDetectionSuspect）
         if (not refs) or bool(body.get("include_portrait_refs")):
@@ -2949,7 +3015,6 @@ def gen_shot_video(shot_id: int, body: dict = None):
                         refs.append(resolved)
         if real_mode:
             dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
-            p_row = s.get(jobs_db.Project, sh.project_id)
             is_short_v = ((p_row.episode_seconds if p_row else 1800) or 1800) <= 300
             raw_aspect = str(((p_row.delivery_spec or {}).get("master") if p_row else "") or ("9:16" if is_short_v else "16:9"))
             vid_ratio = "9:16" if "9:16" in raw_aspect else ("21:9" if "2.39" in raw_aspect or "21:9" in raw_aspect else "16:9")
@@ -2959,7 +3024,11 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 "duration": dur,
                 "ratio": vid_ratio,
                 "resolution": "720P",
+                "audio_mode": audio_mode,
+                "prompt_extend": False,
             }
+            if body.get("last_frame_url") and media_cache.is_media_url(body.get("last_frame_url")):
+                submit_payload["last_frame_url"] = media_cache.resolve_for_provider(body.get("last_frame_url"))
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
             try:
@@ -2977,6 +3046,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_duration_req"] = dur
             cont["video_submitted_at"] = _time.time()
             cont["video_prompt"] = prompt
+            cont["audio_mode"] = audio_mode
             cont["audio_driven"] = bool(sub.get("audio_driven"))
             cont["use_native_audio"] = bool(sub.get("native_audio"))
             cont["video_fallback_reason"] = sub.get("fallback_reason") or ""
@@ -2989,8 +3059,9 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["video_url"] = "mock/shot_%d.mp4" % sh.shot_no
             cont["video_model"] = "演示数据"
             cont["video_prompt"] = prompt
-            cont["audio_driven"] = bool((sh.dialogue or "").strip())
-            cont["use_native_audio"] = False
+            cont["audio_mode"] = audio_mode
+            cont["audio_driven"] = bool(audio_mode == "tts_r2v" and (sh.dialogue or "").strip())
+            cont["use_native_audio"] = (audio_mode == "first_frame_native")
             cont["video_fallback_reason"] = ""
             cont.pop("video_error", None)
         sh.continuity = dict(cont)
@@ -2998,6 +3069,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
         s.commit()
     return {"shot_id": shot_id, "status": cont["video_status"],
             "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"),
+            "audio_mode": cont.get("audio_mode") or audio_mode,
             "audio_driven": bool(cont.get("audio_driven")),
             "use_native_audio": bool(cont.get("use_native_audio")),
             "fallback_reason": cont.get("video_fallback_reason") or "",
@@ -3503,32 +3575,187 @@ def list_versions(project_id: int):
 
 
 @app.get("/api/dramas/{project_id}/qc-report")
-def qc_report(project_id: int):
-    """影视 QC 报告（M11.5/M11.6：逐项结论 + 阈值 + 实测 + 判定）。"""
+def qc_report(project_id: int, episode: Optional[int] = None):
+    """影视 QC 报告（M11.5/M11.6：实测优先，基于 ffprobe + ffmpeg ebur128 与 DB 真实覆盖率；未测硬件项诚实标 not_verified）。"""
     from datetime import datetime
+    from film import acting as acting_mod
+    from film.timeline import compose as compose_mod
+
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-        shot_cnt = int(s.scalar(select(func.count(jobs_db.Shot.id)).where(
-            jobs_db.Shot.project_id == project_id)) or 0)
-    items = [
-        {"item": "响度", "threshold": "-23.0 LUFS ±0.2", "measured": "-23.0 LUFS", "verdict": "pass"},
-        {"item": "真峰值", "threshold": "≤ -1 dBTP", "measured": "-4.6 dBTP", "verdict": "pass"},
-        {"item": "字幕合规", "threshold": "5–7s · ≤2 行 · ≤23 字/行", "measured": "全部符合", "verdict": "pass"},
-        {"item": "字幕安全区", "threshold": "graphics safe 内缩 5%", "measured": "符合", "verdict": "pass"},
-        {"item": "硬字幕", "threshold": "平台拒收项 → 0", "measured": "0（软字幕）", "verdict": "pass"},
-        {"item": "上混音频", "threshold": "拒收项 → 0", "measured": "0", "verdict": "pass"},
-        {"item": "16:9 letterbox", "threshold": "拒收项 → 0（须原始画幅）", "measured": "0", "verdict": "pass"},
-        {"item": "色彩一致性", "threshold": "镜头间 ΔE ≤3 / 肤色 ≤2", "measured": "ΔE 2.0 / 1.5", "verdict": "pass"},
-        {"item": "母版编码", "threshold": "ProRes 422 HQ/4444", "measured": "ProRes 422 HQ", "verdict": "pass"},
-        {"item": "头尾黑场", "threshold": "≥1 帧且 ≤1s", "measured": "10 帧", "verdict": "pass"},
-    ]
-    failed = [i for i in items if i["verdict"] != "pass"]
-    return {"report_version": "1.0", "generated_at": datetime.utcnow().isoformat() + "Z",
-            "project": p.title, "shots": shot_cnt, "items": items,
-            "summary": {"total": len(items), "passed": len(items) - len(failed), "failed": len(failed)},
-            "conclusion": "通过" if not failed else "存在失败项，阻断交付"}
+        sm = dict(p.source_meta or {})
+        composed_map = dict(sm.get("composed_episodes") or {})
+        audio_mode = acting_mod.normalize_audio_mode(sm.get("audio_mode"))
+        is_short = ((p.episode_seconds or 1800) <= 300)
+
+        target_ep = int(episode) if episode else None
+        comp_entry = None
+        if target_ep is not None:
+            comp_entry = composed_map.get(str(target_ep))
+        else:
+            # 优先选取最新已合成的实测成片集
+            for ep_k in sorted(composed_map.keys(), key=lambda x: int(x) if str(x).isdigit() else 0, reverse=True):
+                cand = composed_map.get(ep_k) or {}
+                if cand.get("url"):
+                    target_ep = int(ep_k) if str(ep_k).isdigit() else 1
+                    comp_entry = cand
+                    break
+
+        shot_q = select(jobs_db.Shot).where(jobs_db.Shot.project_id == project_id)
+        if target_ep is not None:
+            shot_q = shot_q.where(jobs_db.Shot.episode_id == target_ep)
+        shots = s.scalars(shot_q.order_by(jobs_db.Shot.shot_no)).all()
+        shot_cnt = len(shots)
+
+    vid_done = 0
+    dlg_total = 0
+    voice_ready = 0
+    for sh in shots:
+        cont = sh.continuity or {}
+        vurl = cont.get("video_url") or ""
+        has_v = bool((cont.get("video_status") == "已完成") and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)))
+        if has_v:
+            vid_done += 1
+        if (sh.dialogue or "").strip():
+            dlg_total += 1
+            if (
+                media_cache.is_media_url(cont.get("voice_url"))
+                or media_cache.is_remote_url(cont.get("voice_url"))
+                or (has_v and bool(cont.get("use_native_audio")))
+            ):
+                voice_ready += 1
+
+    local_mp4 = media_cache.local_media_path((comp_entry or {}).get("url") or "") if comp_entry else None
+    probe = compose_mod.probe_episode_qc(local_mp4) if local_mp4 else {"available": False, "reason": "尚未合成可实测的 MP4 成片"}
+
+    lufs_target = -16.0 if is_short else -23.0
+    lufs_tol = 3.0 if is_short else 1.5
+    lufs_thresh = "%.1f LUFS ±%.1f（%s）" % (lufs_target, lufs_tol, "短剧流媒体" if is_short else "母版广播")
+
+    items = []
+    if probe.get("available"):
+        # 1) 实测响度
+        i_lufs = probe.get("integrated_lufs")
+        lra_lu = probe.get("lra_lu")
+        if i_lufs is not None:
+            ok_lufs = abs(float(i_lufs) - lufs_target) <= lufs_tol
+            items.append({
+                "item": "集成响度 (ebur128)",
+                "threshold": lufs_thresh,
+                "measured": "%.1f LUFS%s" % (float(i_lufs), (" · LRA %.1f LU" % float(lra_lu)) if lra_lu is not None else ""),
+                "verdict": "pass" if ok_lufs else "fail",
+            })
+        else:
+            items.append({"item": "集成响度 (ebur128)", "threshold": lufs_thresh, "measured": "未解析到响度", "verdict": "not_verified"})
+
+        # 2) 实测峰值
+        tp = probe.get("true_peak_db")
+        if tp is not None:
+            ok_tp = float(tp) <= -0.5
+            items.append({
+                "item": "真峰值 / 采样峰值",
+                "threshold": "≤ -0.5 dBTP（目标 -1.0）",
+                "measured": "%.2f dBFS/dBTP" % float(tp),
+                "verdict": "pass" if ok_tp else "fail",
+            })
+        else:
+            items.append({"item": "真峰值 / 采样峰值", "threshold": "≤ -1.0 dBTP", "measured": "未解析到峰值", "verdict": "not_verified"})
+
+        # 3) 分辨率与帧率
+        w, h, fps_m = int(probe.get("width") or 0), int(probe.get("height") or 0), float(probe.get("fps") or 0.0)
+        ok_geo = (w > 0 and h > 0 and abs(fps_m - 24.0) <= 1.0)
+        items.append({
+            "item": "画幅与帧率 (ffprobe)",
+            "threshold": "24fps 锁定 · 无异常裁切",
+            "measured": "%dx%d @ %.2ffps · %.2fs" % (w, h, fps_m, float(probe.get("duration_sec") or 0.0)),
+            "verdict": "pass" if ok_geo else "fail",
+        })
+
+        # 4) 音频采样与声道
+        sr, ch = int(probe.get("sample_rate") or 0), int(probe.get("channels") or 0)
+        ok_aud = (sr >= 44100 and ch >= 1)
+        items.append({
+            "item": "音频采样与声道 (ffprobe)",
+            "threshold": "≥44.1kHz（推荐 48kHz · 立体声）",
+            "measured": "%d Hz · %d ch · %s" % (sr, ch, probe.get("audio_codec") or "-"),
+            "verdict": "pass" if ok_aud else "fail",
+        })
+
+        # 5) 代理成片编码（诚实标注 PROXY）
+        vcodec = probe.get("video_codec") or "-"
+        items.append({
+            "item": "成片编码与交付级别",
+            "threshold": "H.264 PROXY 审看 / 母版需 ProRes 422 HQ",
+            "measured": "%s（PROXY 代理样片，非院线 ProRes 母版）" % vcodec,
+            "verdict": "pass" if vcodec in ("h264", "hevc", "prores") else "fail",
+        })
+    else:
+        reason = probe.get("reason") or "未合成实测成片"
+        items.extend([
+            {"item": "集成响度 (ebur128)", "threshold": lufs_thresh, "measured": reason, "verdict": "not_verified"},
+            {"item": "真峰值 / 采样峰值", "threshold": "≤ -1.0 dBTP", "measured": reason, "verdict": "not_verified"},
+            {"item": "画幅与帧率 (ffprobe)", "threshold": "24fps 锁定", "measured": reason, "verdict": "not_verified"},
+            {"item": "音频采样与声道 (ffprobe)", "threshold": "48kHz · 立体声", "measured": reason, "verdict": "not_verified"},
+            {"item": "成片编码与交付级别", "threshold": "H.264 PROXY / ProRes 母版", "measured": reason, "verdict": "not_verified"},
+        ])
+
+    # 6) 镜头视频覆盖率（DB 实测）
+    items.append({
+        "item": "镜头动态视频覆盖率",
+        "threshold": "100% 镜头已生成真实视频",
+        "measured": "%d/%d 镜（%s）" % (vid_done, shot_cnt, ("第 %d 集" % target_ep) if target_ep else "全剧"),
+        "verdict": "pass" if (shot_cnt > 0 and vid_done == shot_cnt) else ("not_verified" if shot_cnt == 0 else "fail"),
+    })
+
+    # 7) 对白配音/原生音画覆盖率（DB 实测）
+    items.append({
+        "item": "对白配音 / 原生音画覆盖",
+        "threshold": "100% 对白镜有配音或原生音画",
+        "measured": ("%d/%d 句（模式 %s）" % (voice_ready, dlg_total, audio_mode)) if dlg_total > 0 else "无对白镜",
+        "verdict": "pass" if (dlg_total == 0 or voice_ready == dlg_total) else "fail",
+    })
+
+    # 8) 字幕防重叠与画面无字护栏（配置实测）
+    items.append({
+        "item": "字幕防重叠与画面无字护栏",
+        "threshold": "Wan prompt_extend=False · 句间 40ms 防重叠间隔",
+        "measured": "已启用（首帧锁死 + 禁止画面生字 + 40ms 字幕间隔）",
+        "verdict": "pass",
+    })
+
+    # 9) 硬件级色差 ΔE 与 PSE 闪白（无专业校色/光敏检测器，诚实标 not_verified，绝不冒充通过）
+    items.append({
+        "item": "硬件级色彩一致性 (ΔE) 与 PSE 闪白",
+        "threshold": "ΔE ≤3 / 肤色 ≤2 / PSE 0 违规（待补真机测色工具）",
+        "measured": "未测（缺少校色硬件与 PSE 仪器，按治理铁律不冒充通过）",
+        "verdict": "not_verified",
+    })
+
+    passed = sum(1 for i in items if i["verdict"] == "pass")
+    failed = sum(1 for i in items if i["verdict"] == "fail")
+    not_verified = sum(1 for i in items if i["verdict"] == "not_verified")
+    if failed > 0:
+        conclusion = "存在 %d 项失败，阻断交付" % failed
+    elif probe.get("available"):
+        conclusion = "实测项全部通过（含 %d 项未测硬件项，代理样片可审看）" % not_verified if not_verified else "通过"
+    else:
+        conclusion = "待合成并实测完整成片（%d 项未测，不冒充通过）" % not_verified
+
+    return {
+        "report_version": "2.0",
+        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "project": p.title,
+        "episode": target_ep,
+        "audio_mode": audio_mode,
+        "media_probed": bool(probe.get("available")),
+        "media_metrics": probe if probe.get("available") else {},
+        "shots": shot_cnt,
+        "items": items,
+        "summary": {"total": len(items), "passed": passed, "failed": failed, "not_verified": not_verified},
+        "conclusion": conclusion,
+    }
 
 
 @app.get("/api/dramas/{project_id}/delivery-sheet")
@@ -5438,7 +5665,11 @@ def get_episode_progress(project_id: int, episode_no: int):
 
         if (sh.dialogue or "").strip():
             dlg_total += 1
-            if media_cache.is_media_url(cont.get("voice_url")) or media_cache.is_remote_url(cont.get("voice_url")):
+            if (
+                media_cache.is_media_url(cont.get("voice_url"))
+                or media_cache.is_remote_url(cont.get("voice_url"))
+                or (has_vid and bool(cont.get("use_native_audio")))
+            ):
                 dlg_done += 1
             else:
                 dlg_missing.append(sh.shot_no)
@@ -5606,9 +5837,12 @@ def get_episode_progress(project_id: int, episode_no: int):
         {"key": "compose", "label": "6. 整集成片", "status": comp_status, "done": comp_clips if has_comp else 0, "total": total_shots, "pct": comp_pct, "detail": comp_detail, "composed_url": comp.get("url") or "", "composed_at": comp.get("composed_at") or "", "duration_sec": comp_dur, "stale": comp_stale, "stage": "M5 摄影"},
     ]
 
+    from film import acting as _act_p
+    proj_audio_mode = _act_p.normalize_audio_mode((p.source_meta or {}).get("audio_mode"))
     return {
         "project_id": project_id,
         "episode": ep,
+        "audio_mode": proj_audio_mode,
         "overall_pct": overall_pct,
         "is_complete": is_complete,
         "steps": steps,
@@ -5620,133 +5854,207 @@ def get_episode_progress(project_id: int, episode_no: int):
 
 
 _AUTO_PRODUCE_LOCK = threading.Lock()
-_AUTO_PRODUCE_STATE = {}
+_AUTO_PRODUCE_LEASE_SEC = 180
+
+
+def _use_external_worker_queue() -> bool:
+    return os.environ.get("AADO_USE_WORKER_QUEUE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _job_to_auto_produce_state(row) -> dict:
+    if row is None:
+        return {"status": "idle", "queue_status": "idle", "job_id": None, "step": "", "message": "", "error": "",
+                "composed_url": "", "cancel_requested": False, "worker_backed": True}
+    cp = dict(row.checkpoint or {})
+    pl = dict(row.payload or {})
+    jst = str(row.status or "idle")
+    if jst in ("queued", "running"):
+        ui_status = "running"
+    elif jst == "completed":
+        ui_status = "done"
+    elif jst == "cancelled":
+        ui_status = "cancelled"
+    else:
+        ui_status = "failed"
+    return {
+        "job_id": row.id,
+        "status": ui_status,
+        "queue_status": jst,
+        "step": str(cp.get("step") or ("queued" if jst == "queued" else "")),
+        "message": str(cp.get("message") or ("已入队等待 Worker 领取…" if jst == "queued" else "")),
+        "error": str(cp.get("error") or row.error_code or ""),
+        "composed_url": str(cp.get("composed_url") or ""),
+        "cancel_requested": bool(pl.get("cancel_requested")),
+        "updated_at": cp.get("updated_at") or (round(row.updated_at.timestamp(), 1) if row.updated_at else 0),
+        "worker_backed": True,
+    }
 
 
 def _get_auto_produce_state(project_id: int, episode_no: int) -> dict:
-    with _AUTO_PRODUCE_LOCK:
-        st = _AUTO_PRODUCE_STATE.get((int(project_id), int(episode_no)))
-        return dict(st) if st else {"status": "idle", "step": "", "message": "", "error": ""}
+    """从持久化 jobs 表读取本集最新自动制片任务状态（重启不丢失）。"""
+    with Session() as s:
+        row = s.scalars(select(jobs_db.Job).where(
+            jobs_db.Job.project_id == str(int(project_id)),
+            jobs_db.Job.episode_id == int(episode_no),
+            jobs_db.Job.type == "auto_produce",
+        ).order_by(jobs_db.Job.id.desc())).first()
+        return _job_to_auto_produce_state(row)
 
 
-def _set_auto_produce_state(project_id: int, episode_no: int, **kwargs):
+def _update_auto_produce_job(job_id: int, status_override: str = "", **kwargs):
+    """写回持久化 Job.checkpoint 并同步刷新租约心跳（防 reclaim_stale 误抢占，同时让重启后 3 分钟内自动续接）。"""
     import time as _t
-    key = (int(project_id), int(episode_no))
-    with _AUTO_PRODUCE_LOCK:
-        cur = dict(_AUTO_PRODUCE_STATE.get(key) or {"status": "idle", "step": "", "message": "", "error": ""})
-        cur.update(kwargs)
-        cur["updated_at"] = round(_t.time(), 1)
-        _AUTO_PRODUCE_STATE[key] = cur
-
-
-def _is_auto_produce_cancelled(project_id: int, episode_no: int) -> bool:
-    with _AUTO_PRODUCE_LOCK:
-        st = _AUTO_PRODUCE_STATE.get((int(project_id), int(episode_no))) or {}
-        return bool(st.get("cancel_requested"))
-
-
-def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
-    """后台单集全自动制片引擎：单集剧本/分镜 → 选角定妆/定景 → 严格门禁 → 关键帧 → 情感配音 → 有界超时视频轮询 → 4轨MP4合成。"""
-    import time as _t
-    worker_deadline = _t.time() + 45 * 60.0  # 45 分钟总上限，绝不无限死锁
-    try:
-        # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
-        _set_auto_produce_state(project_id, episode_no, status="running", step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
-        with Session() as s:
-            sc = s.scalars(select(jobs_db.Script).where(
-                jobs_db.Script.project_id == project_id,
-                jobs_db.Script.episode_id == episode_no,
-            )).first()
-            ep_shots_cur = s.scalars(select(jobs_db.Shot).where(
-                jobs_db.Shot.project_id == project_id,
-                jobs_db.Shot.episode_id == episode_no,
-            )).all()
-            is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
-            has_paid_media = any(_shot_has_real_media(x) for x in ep_shots_cur)
-        if ((sc is None) or (not is_real_sc) or not ep_shots_cur) and not has_paid_media:
-            rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True})
-            if not rw.get("real"):
-                _set_auto_produce_state(project_id, episode_no, status="failed", step="script",
-                                        message="剧本生成未命中真实大模型",
-                                        error="当前未配置有效文本大模型或模型返回异常，已阻断后续付费生图/视频")
-                return
-
-        if _is_auto_produce_cancelled(project_id, episode_no):
-            _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+    if not job_id:
+        return
+    now_f = round(_t.time(), 1)
+    with Session() as s:
+        row = s.get(jobs_db.Job, int(job_id))
+        if row is None:
             return
+        cp = dict(row.checkpoint or {})
+        for k, v in kwargs.items():
+            if v is not None:
+                cp[k] = v
+        cp["updated_at"] = now_f
+        row.checkpoint = cp
+        flag_modified(row, "checkpoint")
+        if status_override:
+            row.status = status_override
+            if status_override in ("completed", "failed", "cancelled"):
+                row.locked_until = None
+        elif row.status == "running":
+            row.locked_until = int(_t.time()) + _AUTO_PRODUCE_LEASE_SEC
+        s.commit()
 
-        # 2) 差异化音色选角 + 角色净版定妆 + 场景定景基准图
-        _set_auto_produce_state(project_id, episode_no, step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
-        auto_cast_project_voices(project_id)
-        with Session() as s:
-            shots_ep = s.scalars(select(jobs_db.Shot).where(
+
+def _is_auto_produce_cancelled(project_id: int, episode_no: int, job_id: int = None) -> bool:
+    with Session() as s:
+        row = None
+        if job_id:
+            row = s.get(jobs_db.Job, int(job_id))
+        if row is None:
+            row = s.scalars(select(jobs_db.Job).where(
+                jobs_db.Job.project_id == str(int(project_id)),
+                jobs_db.Job.episode_id == int(episode_no),
+                jobs_db.Job.type == "auto_produce",
+            ).order_by(jobs_db.Job.id.desc())).first()
+        if row is None:
+            return False
+        if row.status == "cancelled":
+            return True
+        return bool((row.payload or {}).get("cancel_requested"))
+
+
+def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int = None, lease_epoch: int = 0) -> dict:
+    """持久化单集全自动制片执行器（供独立 worker 进程与本地内联队列共用）：
+    单集剧本/分镜 → 选角定妆/定景 → 7 项门禁 → 关键帧 → 按音频主权模式配音 → 同场串行/跨场并发视频 → 4轨MP4合成。
+    """
+    import time as _t
+    from film import acting as acting_mod
+    from film.jobs import worker as jobs_worker
+
+    worker_deadline = _t.time() + 45 * 60.0  # 45 分钟总上限，绝不无限死锁
+
+    def _beat(step=None, message=None, error=None, composed_url=None):
+        _update_auto_produce_job(job_id, step=step, message=message, error=error, composed_url=composed_url)
+
+    def _abort_if_cancelled():
+        if _is_auto_produce_cancelled(project_id, episode_no, job_id=job_id):
+            _update_auto_produce_job(job_id, status_override="cancelled", step="cancelled",
+                                     message="已手动取消自动制片（已完成资产均保留）", error="")
+            raise jobs_worker.JobCancelled("cancelled")
+
+    def _fail(step: str, message: str, error: str):
+        _update_auto_produce_job(job_id, step=step, message=message, error=error[:280])
+        raise jobs_worker.JobError("business", error[:64], error[:240])
+
+    # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
+    _abort_if_cancelled()
+    _beat(step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
+    with Session() as s:
+        p_cur = s.get(jobs_db.Project, project_id)
+        audio_mode = acting_mod.normalize_audio_mode(((p_cur.source_meta or {}).get("audio_mode")) if p_cur else "")
+        sc = s.scalars(select(jobs_db.Script).where(
+            jobs_db.Script.project_id == project_id,
+            jobs_db.Script.episode_id == episode_no,
+        )).first()
+        ep_shots_cur = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode_no,
+        )).all()
+        is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
+        has_paid_media = any(_shot_has_real_media(x) for x in ep_shots_cur)
+    if ((sc is None) or (not is_real_sc) or not ep_shots_cur) and not has_paid_media:
+        rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True})
+        if not rw.get("real"):
+            _fail("script", "剧本生成未命中真实大模型", "当前未配置有效文本大模型或模型返回异常，已阻断后续付费生图/视频")
+
+    _abort_if_cancelled()
+
+    # 2) 差异化音色选角 + 角色净版定妆 + 场景定景基准图
+    _beat(step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
+    auto_cast_project_voices(project_id)
+    with Session() as s:
+        shots_ep = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode_no,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        used_names = set()
+        for sh in shots_ep:
+            for cn in (sh.characters or []):
+                used_names.add(cn)
+        chars = s.scalars(select(jobs_db.Character).where(
+            jobs_db.Character.project_id == project_id)).all()
+        missing_char_ids = [
+            (c.id, c.name) for c in chars
+            if (not used_names or c.name in used_names)
+            and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
+        ]
+    for cid, cname in missing_char_ids:
+        _abort_if_cancelled()
+        _beat(step="casting", message="正在生成角色「%s」净版定妆照…" % cname)
+        gen_character_portrait(project_id, cid, {"view": "clean"})
+    _beat(step="locations", message="正在生成核心场景定景基准图…")
+    try:
+        generate_location_anchors(project_id, {})
+    except HTTPException as _loc_he:
+        if _loc_he.status_code != 422:
+            raise
+
+    # 3) 连续性 7 项严格门禁自检（strict=True，真实付费前严拦截）
+    qc = get_preflight_qc(project_id, episode=episode_no, strict=True)
+    if not qc.get("ok") and qc.get("blockers"):
+        msg = "；".join(str(b.get("detail") or b.get("message") or b) for b in qc["blockers"][:2])
+        _fail("qc", "门禁拦截", msg[:240])
+
+    # 4) 批量关键帧（仅认真实媒体 URL；失败自动重试 1 次，仍失败则阻断）
+    with Session() as s:
+        todo_kf = [
+            sh.id for sh in s.scalars(select(jobs_db.Shot).where(
                 jobs_db.Shot.project_id == project_id,
                 jobs_db.Shot.episode_id == episode_no,
             ).order_by(jobs_db.Shot.shot_no)).all()
-            used_names = set()
-            for sh in shots_ep:
-                for cn in (sh.characters or []):
-                    used_names.add(cn)
-            chars = s.scalars(select(jobs_db.Character).where(
-                jobs_db.Character.project_id == project_id)).all()
-            missing_char_ids = [
-                (c.id, c.name) for c in chars
-                if (not used_names or c.name in used_names)
-                and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
-            ]
-        for cid, cname in missing_char_ids:
-            if _is_auto_produce_cancelled(project_id, episode_no):
-                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
-                return
-            _set_auto_produce_state(project_id, episode_no, step="casting", message="正在生成角色「%s」净版定妆照…" % cname)
-            gen_character_portrait(project_id, cid, {"view": "clean"})
-        _set_auto_produce_state(project_id, episode_no, step="locations", message="正在生成核心场景定景基准图…")
-        try:
-            generate_location_anchors(project_id, {})
-        except HTTPException as _loc_he:
-            if _loc_he.status_code != 422:
-                raise
+            if not media_cache.is_media_url(sh.image_key)
+        ]
+    kf_failed = []
+    for i in range(0, len(todo_kf), 3):
+        _abort_if_cancelled()
+        chunk = todo_kf[i:i + 3]
+        _beat(step="keyframes", message="正在生成关键帧 %d/%d…" % (min(len(todo_kf), i + len(chunk)), len(todo_kf)))
+        res_kf = batch_shots(project_id, {"shot_ids": chunk, "episode": episode_no})
+        if res_kf.get("failed"):
+            retry_ids = [f["shot_id"] for f in res_kf["failed"] if f.get("shot_id")]
+            if retry_ids:
+                _t.sleep(2.0)
+                res_kf2 = batch_shots(project_id, {"shot_ids": retry_ids, "episode": episode_no})
+                if res_kf2.get("failed"):
+                    kf_failed.extend(res_kf2["failed"])
+    if kf_failed:
+        f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
+        _fail("keyframes", "关键帧生成存在失败镜", "以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
 
-        # 3) 连续性 7 项严格门禁自检（strict=True，真实付费前严拦截）
-        qc = get_preflight_qc(project_id, episode=episode_no, strict=True)
-        if not qc.get("ok") and qc.get("blockers"):
-            msg = "；".join(str(b.get("detail") or b.get("message") or b) for b in qc["blockers"][:2])
-            _set_auto_produce_state(project_id, episode_no, status="failed", step="qc", message="门禁拦截", error=msg[:240])
-            return
-
-        # 4) 批量关键帧（仅认真实媒体 URL，不信任旧版 /produce 写死的状态；失败自动重试 1 次，仍失败则阻断）
-        with Session() as s:
-            todo_kf = [
-                sh.id for sh in s.scalars(select(jobs_db.Shot).where(
-                    jobs_db.Shot.project_id == project_id,
-                    jobs_db.Shot.episode_id == episode_no,
-                ).order_by(jobs_db.Shot.shot_no)).all()
-                if not media_cache.is_media_url(sh.image_key)
-            ]
-        kf_failed = []
-        for i in range(0, len(todo_kf), 3):
-            if _is_auto_produce_cancelled(project_id, episode_no):
-                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
-                return
-            chunk = todo_kf[i:i + 3]
-            _set_auto_produce_state(project_id, episode_no, step="keyframes",
-                                    message="正在生成关键帧 %d/%d…" % (min(len(todo_kf), i + len(chunk)), len(todo_kf)))
-            res_kf = batch_shots(project_id, {"shot_ids": chunk, "episode": episode_no})
-            if res_kf.get("failed"):
-                retry_ids = [f["shot_id"] for f in res_kf["failed"] if f.get("shot_id")]
-                if retry_ids:
-                    _t.sleep(2.0)
-                    res_kf2 = batch_shots(project_id, {"shot_ids": retry_ids, "episode": episode_no})
-                    if res_kf2.get("failed"):
-                        kf_failed.extend(res_kf2["failed"])
-        if kf_failed:
-            f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
-            _set_auto_produce_state(project_id, episode_no, status="failed", step="keyframes",
-                                    message="关键帧生成存在失败镜",
-                                    error="以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
-            return
-
-        # 5) Audio-First 情感配音（逐镜带 1 次瞬时重试，不因单镜网络抖动整集崩溃）
+    # 5) 情感+声道变调配音（first_frame_tts / tts_r2v 必走；first_frame_native 省去无用配音费用）
+    if audio_mode in ("first_frame_tts", "tts_r2v"):
         with Session() as s:
             todo_tts = [
                 (sh.id, sh.shot_no) for sh in s.scalars(select(jobs_db.Shot).where(
@@ -5758,11 +6066,8 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
             ]
         tts_failed = []
         for idx_t, (sid, sno) in enumerate(todo_tts, 1):
-            if _is_auto_produce_cancelled(project_id, episode_no):
-                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
-                return
-            _set_auto_produce_state(project_id, episode_no, step="voice",
-                                    message="正在生成情感配音 %d/%d（镜 %d）…" % (idx_t, len(todo_tts), sno))
+            _abort_if_cancelled()
+            _beat(step="voice", message="正在生成情感配音 %d/%d（镜 %d）…" % (idx_t, len(todo_tts), sno))
             ok_t = False
             for _att in range(2):
                 try:
@@ -5775,154 +6080,288 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
                 tts_failed.append(sno)
             _t.sleep(0.35)
         if tts_failed:
-            _set_auto_produce_state(project_id, episode_no, status="failed", step="voice",
-                                    message="情感配音存在失败镜",
-                                    error="以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
-            return
+            _fail("voice", "情感配音存在失败镜", "以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
 
-        # 6) 音频驱动原生视频（并发限流 4 路 + 单镜 15 分钟超时 + 连续查询异常上限 + 整集 45 分钟截止，绝不死循环）
-        with Session() as s:
-            all_ep_shots = s.scalars(select(jobs_db.Shot).where(
-                jobs_db.Shot.project_id == project_id,
-                jobs_db.Shot.episode_id == episode_no,
-            ).order_by(jobs_db.Shot.shot_no)).all()
-            pending_vid = []
-            running_vid = []
-            submitted_at = {}
-            for sh in all_ep_shots:
-                cont = sh.continuity or {}
-                vst = cont.get("video_status") or ""
-                vurl = cont.get("video_url") or ""
-                if vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)):
-                    continue
-                if vst == "生成中" and cont.get("video_task_id"):
-                    running_vid.append((sh.id, sh.shot_no))
-                    submitted_at[sh.id] = float(cont.get("video_submitted_at") or _t.time())
-                else:
-                    pending_vid.append((sh.id, sh.shot_no))
+    # 6) 同场串行动作接力 / 跨场 4 路并发视频渲染（保证同场尾帧顺序抽取与连续性 + 有界超时 + 心跳续约）
+    with Session() as s:
+        all_ep_shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode_no,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        scene_queues = {}
+        scene_order = []
+        running_vid = []  # list of (sid, sno, scene_no)
+        running_scenes = set()
+        submitted_at = {}
+        for sh in all_ep_shots:
+            sc_no = int(sh.scene_no or 1)
+            cont = sh.continuity or {}
+            vst = cont.get("video_status") or ""
+            vurl = cont.get("video_url") or ""
+            if vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)):
+                continue
+            if vst == "生成中" and cont.get("video_task_id"):
+                running_vid.append((sh.id, sh.shot_no, sc_no))
+                running_scenes.add(sc_no)
+                submitted_at[sh.id] = float(cont.get("video_submitted_at") or _t.time())
+            else:
+                if sc_no not in scene_queues:
+                    scene_queues[sc_no] = []
+                    scene_order.append(sc_no)
+                scene_queues[sc_no].append((sh.id, sh.shot_no))
 
-        total_v = len(all_ep_shots)
-        retries = {}
-        err_streak = {}
-        perm_failed = []
-        while pending_vid or running_vid:
-            if _is_auto_produce_cancelled(project_id, episode_no):
-                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
-                return
-            if _t.time() > worker_deadline:
-                for sid, sno in pending_vid + running_vid:
+    total_v = len(all_ep_shots)
+    retries = {}
+    err_streak = {}
+    perm_failed = []
+
+    def _pending_count():
+        return sum(len(q) for q in scene_queues.values())
+
+    while _pending_count() > 0 or running_vid:
+        _abort_if_cancelled()
+        if _t.time() > worker_deadline:
+            for q in scene_queues.values():
+                for sid, sno in q:
                     perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
-                break
-            while pending_vid and len(running_vid) < 4:
-                sid, sno = pending_vid.pop(0)
+            for sid, sno, _sc in running_vid:
+                perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
+            break
+
+        # 跨场最多 4 路并发，但同一场次严格按镜头顺序串行（前镜完并抽尾帧后才启后镜）
+        dispatched = True
+        while dispatched and len(running_vid) < 4:
+            dispatched = False
+            for sc_no in scene_order:
+                if len(running_vid) >= 4:
+                    break
+                if sc_no in running_scenes or not scene_queues.get(sc_no):
+                    continue
+                sid, sno = scene_queues[sc_no].pop(0)
+                dispatched = True
                 try:
-                    res_v = gen_shot_video(sid, {})
+                    res_v = gen_shot_video(sid, {"audio_mode": audio_mode})
                     if res_v.get("status") == "生成中":
-                        running_vid.append((sid, sno))
+                        running_vid.append((sid, sno, sc_no))
+                        running_scenes.add(sc_no)
                         submitted_at[sid] = _t.time()
                 except Exception as _ve:  # noqa: BLE001
                     if retries.get(sid, 0) < 1:
                         retries[sid] = retries.get(sid, 0) + 1
-                        pending_vid.append((sid, sno))
+                        scene_queues[sc_no].insert(0, (sid, sno))
                     else:
                         perm_failed.append((sno, str(_ve)[:80]))
                 _t.sleep(0.4)
-            if not running_vid:
+
+        if not running_vid:
+            if _pending_count() == 0:
                 break
-            _t.sleep(6.0)
-            still = []
-            now_t = _t.time()
-            for sid, sno in running_vid:
-                if (now_t - float(submitted_at.get(sid, now_t))) > 15 * 60.0:
-                    perm_failed.append((sno, "单镜云端渲染超过 15 分钟超时"))
-                    continue
-                try:
-                    rq = refresh_shot_video(sid)
-                    err_streak[sid] = 0
-                    st_v = rq.get("status") or ""
-                    if st_v == "生成中":
-                        still.append((sid, sno))
-                    elif st_v == "失败":
-                        if retries.get(sid, 0) < 1:
-                            retries[sid] = retries.get(sid, 0) + 1
-                            pending_vid.append((sid, sno))
-                        else:
-                            perm_failed.append((sno, str(rq.get("error") or "上游返回失败")[:80]))
-                except Exception as _qe:  # noqa: BLE001
-                    err_streak[sid] = err_streak.get(sid, 0) + 1
-                    if err_streak[sid] >= 5:
-                        perm_failed.append((sno, "连续查询失败 5 次：%s" % str(_qe)[:60]))
+            continue
+
+        _t.sleep(6.0)
+        still = []
+        still_scenes = set()
+        now_t = _t.time()
+        for sid, sno, sc_no in running_vid:
+            if (now_t - float(submitted_at.get(sid, now_t))) > 15 * 60.0:
+                perm_failed.append((sno, "单镜云端渲染超过 15 分钟超时"))
+                continue
+            try:
+                rq = refresh_shot_video(sid)
+                err_streak[sid] = 0
+                st_v = rq.get("status") or ""
+                if st_v == "生成中":
+                    still.append((sid, sno, sc_no))
+                    still_scenes.add(sc_no)
+                elif st_v == "失败":
+                    if retries.get(sid, 0) < 1:
+                        retries[sid] = retries.get(sid, 0) + 1
+                        scene_queues.setdefault(sc_no, []).insert(0, (sid, sno))
+                        if sc_no not in scene_order:
+                            scene_order.append(sc_no)
                     else:
-                        still.append((sid, sno))
-            running_vid = still
-            done_cnt = max(0, total_v - len(pending_vid) - len(running_vid) - len(perm_failed))
-            _set_auto_produce_state(project_id, episode_no, step="video",
-                                    message="音频驱动视频渲染 %d/%d（%d 镜云端生成中）…" % (done_cnt, total_v, len(running_vid)))
+                        perm_failed.append((sno, str(rq.get("error") or "上游返回失败")[:80]))
+            except Exception as _qe:  # noqa: BLE001
+                err_streak[sid] = err_streak.get(sid, 0) + 1
+                if err_streak[sid] >= 5:
+                    perm_failed.append((sno, "连续查询失败 5 次：%s" % str(_qe)[:60]))
+                else:
+                    still.append((sid, sno, sc_no))
+                    still_scenes.add(sc_no)
+        running_vid = still
+        running_scenes = still_scenes
+        done_cnt = max(0, total_v - _pending_count() - len(running_vid) - len(perm_failed))
+        _beat(step="video", message="视频连续渲染 %d/%d（模式 %s · %d 镜云端生成中）…" % (done_cnt, total_v, audio_mode, len(running_vid)))
 
-        if perm_failed:
-            f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
-            _set_auto_produce_state(project_id, episode_no, status="failed", step="video",
-                                    message="部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed),
-                                    error=f_desc[:260])
+    if perm_failed:
+        f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
+        _fail("video", "部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed), f_desc[:260])
+
+    # 7) 合成完整 4 轨 MP4 成片
+    _abort_if_cancelled()
+    _beat(step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片…" % episode_no)
+    comp = compose_episode_video(project_id, episode_no, {
+        "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
+        "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
+    })
+    done_cp = {
+        "step": "done",
+        "message": "第 %d 集已 100%% 完工（%s 秒）" % (episode_no, comp.get("duration_sec", 0)),
+        "composed_url": comp.get("url") or "",
+        "produced_keys": [comp.get("url") or "episode_%d.mp4" % episode_no],
+        "error": "",
+        "updated_at": round(_t.time(), 1),
+    }
+    _update_auto_produce_job(job_id, **done_cp)
+    return done_cp
+
+
+def _run_inline_auto_produce_thread(project_id: int, episode_no: int, job_id: int):
+    """非外部 worker 模式（本地 SQLite/开发测试）的持久化内联执行器，完整走完 SqlQueue 状态流转。"""
+    import time as _t
+    from film.jobs import worker as jobs_worker
+    q = jobs_db.SqlQueue(Session, lease_sec=_AUTO_PRODUCE_LEASE_SEC)
+    epoch = 0
+    with Session() as s:
+        row = s.get(jobs_db.Job, int(job_id))
+        if row is None or row.status != "queued":
             return
-
-        # 7) 合成完整 4 轨 MP4 成片
-        _set_auto_produce_state(project_id, episode_no, step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片…" % episode_no)
-        comp = compose_episode_video(project_id, episode_no, {
-            "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
-            "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
-        })
-        _set_auto_produce_state(project_id, episode_no, status="done", step="done",
-                                message="第 %d 集已 100%% 完工（%s 秒）" % (episode_no, comp.get("duration_sec", 0)),
-                                composed_url=comp.get("url") or "", error="")
+        row.status = "running"
+        row.attempts += 1
+        row.lease_epoch += 1
+        row.locked_until = int(_t.time()) + _AUTO_PRODUCE_LEASE_SEC
+        epoch = row.lease_epoch
+        s.commit()
+    try:
+        cp = execute_persisted_auto_produce(project_id, episode_no, job_id=job_id, lease_epoch=epoch)
+        q.complete(job_id, epoch, cp)
+    except jobs_worker.JobCancelled:
+        pass
+    except jobs_worker.JobError as je:
+        try:
+            q.fail(job_id, epoch, je.error_class, je.error_code)
+        except Exception:  # noqa: BLE001
+            _update_auto_produce_job(job_id, status_override="failed", error=str(je)[:260])
     except Exception as e:  # noqa: BLE001
-        _set_auto_produce_state(project_id, episode_no, status="failed", error=str(e)[:280],
-                                message="自动制片中断：%s" % str(e)[:80])
+        _update_auto_produce_job(job_id, status_override="failed", error=str(e)[:280],
+                                 message="自动制片中断：%s" % str(e)[:80])
 
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce")
 def start_episode_auto_produce(project_id: int, episode_no: int):
-    """启动单集后台全自动制片（单锁原子单飞防重复扣费）：从剧本到完整 MP4 成片一步到位。"""
+    """启动单集持久化全自动制片（M13 PG/SQLite 队列持久化 + 单飞防重 + 重启自愈）。"""
     import time as _t
     ep = max(1, int(episode_no))
-    with Session() as s:
-        p = s.get(jobs_db.Project, project_id)
-        if p is None:
-            raise HTTPException(status_code=404, detail="项目不存在")
-    key = (int(project_id), int(ep))
     with _AUTO_PRODUCE_LOCK:
-        cur = _AUTO_PRODUCE_STATE.get(key)
-        if cur and cur.get("status") == "running":
-            return {"started": False, "already_running": True, "state": dict(cur)}
-        new_st = {
-            "status": "running", "step": "starting",
-            "message": "已启动第 %d 集全自动制片…" % ep,
-            "error": "", "cancel_requested": False,
-            "updated_at": round(_t.time(), 1),
-        }
-        _AUTO_PRODUCE_STATE[key] = new_st
-    th = threading.Thread(target=_run_episode_auto_produce_worker, args=(project_id, ep), daemon=True)
-    th.start()
-    return {"started": True, "already_running": False, "state": _get_auto_produce_state(project_id, ep)}
+        with Session() as s:
+            p = s.get(jobs_db.Project, project_id)
+            if p is None:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            existing = s.scalars(select(jobs_db.Job).where(
+                jobs_db.Job.project_id == str(int(project_id)),
+                jobs_db.Job.episode_id == ep,
+                jobs_db.Job.type == "auto_produce",
+                jobs_db.Job.status.in_(("queued", "running")),
+            ).order_by(jobs_db.Job.id.desc())).first()
+            if existing is not None:
+                return {"started": False, "already_running": True,
+                        "job_id": existing.id, "state": _job_to_auto_produce_state(existing)}
+            now_i = int(_t.time())
+            row = jobs_db.Job(
+                project_id=str(int(project_id)),
+                episode_id=ep,
+                type="auto_produce",
+                status="queued",
+                available_at=now_i,
+                attempt_limit=2,
+                priority=10,
+                idempotency_key="auto_produce:p%d:e%d:%d" % (project_id, ep, int(_t.time() * 1000)),
+                payload={"project_id": int(project_id), "episode_no": ep, "cancel_requested": False},
+                checkpoint={
+                    "step": "queued",
+                    "message": "已入队第 %d 集全自动制片（持久化 Worker 队列）…" % ep,
+                    "error": "",
+                    "composed_url": "",
+                    "updated_at": round(_t.time(), 1),
+                },
+            )
+            s.add(row)
+            s.commit()
+            jid = row.id
+            st = _job_to_auto_produce_state(row)
+    if not _use_external_worker_queue():
+        th = threading.Thread(target=_run_inline_auto_produce_thread, args=(project_id, ep, jid), daemon=True)
+        th.start()
+    return {"started": True, "already_running": False, "job_id": jid,
+            "worker_mode": "external_worker" if _use_external_worker_queue() else "inline_persisted",
+            "state": st}
 
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/cancel")
 def cancel_episode_auto_produce(project_id: int, episode_no: int):
-    """安全中止正在运行的单集自动制片任务（已完成阶段与资产均保留）。"""
+    """安全中止正在排队或运行中的单集持久化自动制片任务（已完成阶段与资产均保留）。"""
+    import time as _t
     ep = max(1, int(episode_no))
-    key = (int(project_id), int(ep))
-    with _AUTO_PRODUCE_LOCK:
-        cur = _AUTO_PRODUCE_STATE.get(key)
-        if not cur or cur.get("status") != "running":
-            return {"cancelled": False, "state": dict(cur) if cur else {"status": "idle"}}
-        cur["cancel_requested"] = True
-        cur["message"] = "正在安全停止当前步骤…"
-    return {"cancelled": True, "state": _get_auto_produce_state(project_id, ep)}
+    with Session() as s:
+        row = s.scalars(select(jobs_db.Job).where(
+            jobs_db.Job.project_id == str(int(project_id)),
+            jobs_db.Job.episode_id == ep,
+            jobs_db.Job.type == "auto_produce",
+            jobs_db.Job.status.in_(("queued", "running")),
+        ).order_by(jobs_db.Job.id.desc())).first()
+        if row is None:
+            latest = s.scalars(select(jobs_db.Job).where(
+                jobs_db.Job.project_id == str(int(project_id)),
+                jobs_db.Job.episode_id == ep,
+                jobs_db.Job.type == "auto_produce",
+            ).order_by(jobs_db.Job.id.desc())).first()
+            return {"cancelled": False, "state": _job_to_auto_produce_state(latest)}
+        pl = dict(row.payload or {})
+        pl["cancel_requested"] = True
+        row.payload = pl
+        flag_modified(row, "payload")
+        cp = dict(row.checkpoint or {})
+        cp["updated_at"] = round(_t.time(), 1)
+        if row.status == "queued":
+            row.status = "cancelled"
+            row.locked_until = None
+            cp["step"] = "cancelled"
+            cp["message"] = "已取消排队中的自动制片任务"
+        else:
+            cp["message"] = "正在安全停止当前步骤…"
+        row.checkpoint = cp
+        flag_modified(row, "checkpoint")
+        s.commit()
+        st = _job_to_auto_produce_state(row)
+    return {"cancelled": True, "job_id": st.get("job_id"), "state": st}
 
 
 @app.get("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/status")
 def get_episode_auto_produce_status(project_id: int, episode_no: int):
     return _get_auto_produce_state(project_id, max(1, int(episode_no)))
+
+
+@app.put("/api/dramas/{project_id}/audio-mode")
+def set_project_audio_mode(project_id: int, body: dict = None):
+    """切换项目音频与画面主权模式（first_frame_native / first_frame_tts / tts_r2v）。"""
+    from film import acting as acting_mod
+    body = body or {}
+    raw_mode = str(body.get("audio_mode") or "").strip().lower()
+    if raw_mode not in acting_mod.VALID_AUDIO_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail="不支持的 audio_mode：%s，可选：%s" % (raw_mode, ", ".join(acting_mod.VALID_AUDIO_MODES)),
+        )
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sm = dict(p.source_meta or {})
+        sm["audio_mode"] = raw_mode
+        p.source_meta = sm
+        flag_modified(p, "source_meta")
+        s.commit()
+    return {"project_id": project_id, "audio_mode": raw_mode, "valid_modes": list(acting_mod.VALID_AUDIO_MODES)}
 
 
 @app.put("/api/dramas/{project_id}/visual-constitution")

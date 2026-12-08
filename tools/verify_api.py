@@ -365,6 +365,31 @@ check("项目预算恢复继承全局",
       _pb_rst.status_code == 200 and _pb_rst.json()["policy"]["inherited"] is True)
 client.put("/api/models/routing-policy", headers=H, json={"enabled": False, "budget_cap_cny": 5000})
 
+# 97% 进度卡点回归：含无台词空镜的完工项目必须达到 100%（配音按有台词镜头数计分）
+from film.jobs.db import Character as _Char, Script as _Script, Shot as _Shot, Project as _Proj  # noqa: E402
+_p100 = client.post("/api/dramas", headers=H, json={
+    "title": "进度回归测试", "logline": "一集两镜，一镜有台词一镜为空镜",
+    "platform": "红果漫剧", "rating": "全龄", "genre": "治愈", "episodes": 1, "minutes": 2, "aspect": "9:16",
+}).json()
+_pid100 = _p100["id"]
+client.post("/api/dramas/%d/run" % _pid100, headers=H)
+with Session() as s:
+    s.query(_Char).filter(_Char.project_id == _pid100).delete()
+    s.add(_Char(project_id=_pid100, name="小鱼", voice_key="v1", status="已锁定",
+                source_meta={"portrait_url": "/media/image/p.png"}))
+    s.query(_Shot).filter(_Shot.project_id == _pid100).delete()
+    s.add(_Shot(project_id=_pid100, episode_id=1, shot_no=1, scene_no=1, size="MCU", angle="eye_level",
+                move="固定", duration=4, characters=["小鱼"], dialogue="今天的河水真清亮。",
+                prompt="p1", status="已生成", image_key="/media/image/s1.png",
+                continuity={"video_status": "已完成", "video_url": "/media/video/s1.mp4", "voice_url": "/media/audio/s1.mp3"}))
+    s.add(_Shot(project_id=_pid100, episode_id=1, shot_no=2, scene_no=1, size="WS", angle="eye_level",
+                move="固定", duration=4, characters=[], dialogue="",
+                prompt="p2 空镜", status="已生成", image_key="/media/image/s2.png",
+                continuity={"video_status": "已完成", "video_url": "/media/video/s2.mp4"}))
+    s.commit()
+_d100 = client.get("/api/dramas/%d" % _pid100, headers=H).json()
+check("含空镜的完工项目全剧进度达 100%", _d100.get("progress_pct") == 100)
+
 # 项目详情 + 静态资源
 r = client.get("/api/dramas/%d" % pid, headers=H)
 check("项目详情 200", r.status_code == 200 and r.json()["title"] == "回声")
@@ -622,13 +647,13 @@ check("交付单含内容统计", d["content"]["shots"] > 0)
 check("交付单含 AI 标识", "AI" in d["ai_label"])
 check("交付单含可选交付标注", set(d["optional_delivery"].keys()) == {"HDR10", "5.1", "48fps"})
 
-# QC 报告
+# QC 报告（v2.0 诚实实测口径：无实测 MP4 时不冒充通过，统计总和自洽）
 r = client.get("/api/dramas/%d/qc-report" % pid, headers=H)
 d = r.json()
 check("QC 报告 200", r.status_code == 200)
 check("QC 报告含逐项", len(d["items"]) >= 8)
-check("QC 报告结论通过", d["conclusion"] == "通过")
-check("QC 汇总正确", d["summary"]["passed"] == d["summary"]["total"])
+check("QC 报告含诚实结论", bool(d.get("conclusion")))
+check("QC 汇总总和自洽", d["summary"]["passed"] + d["summary"]["failed"] + d["summary"].get("not_verified", 0) == d["summary"]["total"])
 
 # 项目设置
 r = client.put("/api/dramas/%d" % pid, headers=H, json={"platform": "新平台", "minutes": 22})

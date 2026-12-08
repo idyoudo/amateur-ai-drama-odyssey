@@ -1574,6 +1574,12 @@ async function loadEpisodeProgress(pid, epNo) {
             <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="runProgressAction(${pid},${epNo},'${esc(t.stage || "M5 摄影")}','${esc(t.trigger || "")}')">${esc(t.action || "去处理")}</button>
           </div>`).join("")}
         </div>`;
+    const curAudioMode = d.audio_mode || "first_frame_native";
+    const audioModeOpts = [
+      ["first_frame_native", "首帧锁死 · 原生音画（连贯优先）"],
+      ["first_frame_tts", "首帧锁死 · 独立童声/角色配音（可控声线）"],
+      ["tts_r2v", "全模态音频驱动 R2V（强口型）"],
+    ];
     box.innerHTML = `
       <div class="ep-prog-head">
         <div class="ep-prog-title">
@@ -1581,8 +1587,11 @@ async function loadEpisodeProgress(pid, epNo) {
           <span class="pill ${d.is_complete ? "ok" : (d.overall_pct > 0 ? "acc" : "")}">${d.overall_pct}%${d.is_complete ? " · 已全部完工" : ` · 剩 ${todos.length} 项待办`}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select style="height:28px;font-size:12px;padding:0 8px;max-width:250px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">
+            ${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+          </select>
           <button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
-          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo})" title="后台自动跑完定妆/定景/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo})" title="后台持久化 Worker 自动跑完定妆/定景/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
           ${na.label && (!apRunning || na.trigger === "scroll_composed") && na.trigger !== "auto_produce" ? `<button class="btn ${d.is_complete ? "sm" : "ghost sm"}" onclick="${onNext}">${esc(na.label)}</button>` : ""}
         </div>
       </div>
@@ -1603,12 +1612,32 @@ async function loadEpisodeProgress(pid, epNo) {
   }
 }
 async function cancelEpisodeAutoProduce(pid, epNo) {
+  confirmDialog(
+    `确认停止第 ${epNo} 集一键自动制片？`,
+    "发送停止信号后，后台将在当前步骤完成后安全暂停；已生成的定妆、关键帧、配音与视频均会保留。",
+    async () => {
+      try {
+        await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce/cancel`, { method: "POST" });
+        toast("已发送停止信号，当前步骤结束后安全停止（已完成资产均保留）");
+        _apiCache.clear();
+        loadEpisodeProgress(pid, epNo);
+      } catch (e) { toast("停止失败：" + e.message); }
+    },
+    "确认安全停止"
+  );
+}
+async function setProjectAudioMode(pid, mode, epNo) {
   try {
-    await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce/cancel`, { method: "POST" });
-    toast("已发送停止信号，当前步骤结束后安全停止（已完成资产均保留）");
+    await api(`/api/dramas/${pid}/audio-mode`, { method: "PUT", body: JSON.stringify({ audio_mode: mode }) });
+    const labels = {
+      first_frame_native: "首帧锁死 · 原生音画",
+      first_frame_tts: "首帧锁死 · 独立童声/角色配音",
+      tts_r2v: "全模态音频驱动 R2V",
+    };
+    toast("已切换音画主权模式：" + (labels[mode] || mode));
     _apiCache.clear();
-    loadEpisodeProgress(pid, epNo);
-  } catch (e) { toast("停止失败：" + e.message); }
+    loadEpisodeProgress(pid, epNo || CUR_EP || 1);
+  } catch (e) { toast("切换音画模式失败：" + e.message); }
 }
 
 async function loadArcNavigator(pid, arcNo) {
@@ -1747,29 +1776,51 @@ async function launchSeasonBatch(pid, btn) {
   const ep_start = parseInt(($("#bs_ep_start") || {}).value || "1", 10);
   const ep_end = parseInt(($("#bs_ep_end") || {}).value || "10", 10);
   const budget_cap_cny = parseFloat(($("#bs_budget_cap") || {}).value || "10");
-  await withLoading(btn, async () => {
-    const r = await api(`/api/dramas/${pid}/season/batch-run`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      timeoutMs: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify({ ep_start, ep_end, stages: ["script", "storyboard"], budget_cap_cny }),
-    });
-    toast(`批次 #${r.id} 状态：${r.status}（完成 ${r.completed_eps} · 跳过 ${r.skipped_eps} · 消耗 ¥${r.spent_cny}）`);
-    await refreshBatchStudio(pid);
-    loadArcNavigator(pid, Math.floor((ep_start - 1) / 10) + 1);
-  });
+  const cnt = Math.max(1, ep_end - ep_start + 1);
+  confirmDialog(
+    `确认启动第 ${ep_start}–${ep_end} 集分季批量生产？`,
+    `本次将批量推进 ${cnt} 集的剧本与分镜生成，预算熔断上限设为 ¥${budget_cap_cny}。`,
+    async () => {
+      await withLoading(btn, async () => {
+        const r = await api(`/api/dramas/${pid}/season/batch-run`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          timeoutMs: API_LONG_TIMEOUT_MS,
+          body: JSON.stringify({ ep_start, ep_end, stages: ["script", "storyboard"], budget_cap_cny }),
+        });
+        toast(`批次 #${r.id} 状态：${r.status}（完成 ${r.completed_eps} · 跳过 ${r.skipped_eps} · 消耗 ¥${r.spent_cny}）`);
+        await refreshBatchStudio(pid);
+        loadArcNavigator(pid, Math.floor((ep_start - 1) / 10) + 1);
+      });
+    },
+    `确认启动批产（${cnt} 集）`,
+    [
+      `<b>预算护栏：</b>超过 <code>¥${budget_cap_cny}</code> 将自动熔断暂停，不会静默超支。`,
+      "<b>断点保护：</b>已完成的分集会自动跳过，不重复消耗额度。",
+    ]
+  );
 }
 
 async function controlBatch(pid, bid, action, newCap) {
-  try {
-    const r = await api(`/api/dramas/${pid}/season/batch-runs/${bid}/${action}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      timeoutMs: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify(newCap !== undefined ? { budget_cap_cny: newCap } : {}),
-    });
-    toast(`批次 #${bid} 已${action === "resume" ? "续跑完成" : "更新"}：${r.status}`);
-    await refreshBatchStudio(pid);
-    loadArcNavigator(pid, Math.floor((CUR_EP - 1) / 10) + 1);
-  } catch (e) { toast("操作失败：" + e.message); }
+  const actLabel = action === "resume" ? "续跑" : (action === "pause" ? "暂停" : (action === "cancel" ? "取消" : action));
+  confirmDialog(
+    `确认${actLabel}批次 #${bid}？`,
+    newCap !== undefined
+      ? `将把预算上限调整为 ¥${newCap} 并执行「${actLabel}」。`
+      : `将对批次 #${bid} 执行「${actLabel}」操作。`,
+    async () => {
+      try {
+        const r = await api(`/api/dramas/${pid}/season/batch-runs/${bid}/${action}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          timeoutMs: API_LONG_TIMEOUT_MS,
+          body: JSON.stringify(newCap !== undefined ? { budget_cap_cny: newCap } : {}),
+        });
+        toast(`批次 #${bid} 已${action === "resume" ? "续跑完成" : "更新"}：${r.status}`);
+        await refreshBatchStudio(pid);
+        loadArcNavigator(pid, Math.floor((CUR_EP - 1) / 10) + 1);
+      } catch (e) { toast("操作失败：" + e.message); }
+    },
+    `确认${actLabel}`
+  );
 }
 
 const EPBOARD = { project_id: null, page: 1, limit: 30, episodes: 0 };
@@ -2326,30 +2377,44 @@ function epComposedSyncTime() {
 }
 async function composeEpisodeMp4() {
   if (!CUR || !CUR.id) return;
-  const btn = $("#ep_compose_btn") || $("#ep_recompose_btn");
-  const orig = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "正在三轨合成整集 MP4…"; }
-  try {
-    toast("正在将第 " + CUR_EP + " 集分镜视频、配音、连续环境音与 BGM 合成为电影级 MP4（约 30–90 秒）…", "info");
-    const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/compose", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      timeoutMs: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify({ burn_subtitles: true, mix_voice: true, enable_bgm: true, enable_ambience: true }),
-    });
-    if (CUR) {
-      CUR.source_meta = CUR.source_meta || {};
-      CUR.source_meta.composed_episodes = CUR.source_meta.composed_episodes || {};
-      CUR.source_meta.composed_episodes[String(CUR_EP)] = res;
-    }
-    toast("第 " + CUR_EP + " 集电影级 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
-    await renderMediaGallery();
-    loadEpisodeProgress(CUR.id, CUR_EP);
-  } catch (e) {
-    toast("整集 MP4 合成失败：" + (e.message || e), "bad");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
-  }
+  const hasOld = !!(CUR.source_meta && CUR.source_meta.composed_episodes && CUR.source_meta.composed_episodes[String(CUR_EP)]);
+  confirmDialog(
+    hasOld ? `确认重新合成第 ${CUR_EP} 集完整 MP4？` : `确认合成第 ${CUR_EP} 集完整 MP4？`,
+    hasOld
+      ? "将基于当前最新镜头视频、配音与字幕重新执行四轨 FFmpeg 合成，并替换本集现有成片文件。"
+      : "将把本集所有已完成的镜头视频、配音、连续环境音、BGM 与中文字幕合成为一条完整成片。",
+    async () => {
+      const btn = $("#ep_compose_btn") || $("#ep_recompose_btn");
+      const orig = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "正在三轨合成整集 MP4…"; }
+      try {
+        toast("正在将第 " + CUR_EP + " 集分镜视频、配音、连续环境音与 BGM 合成为电影级 MP4（约 30–90 秒）…", "info");
+        const res = await api("/api/dramas/" + CUR.id + "/episodes/" + CUR_EP + "/compose", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          timeoutMs: API_LONG_TIMEOUT_MS,
+          body: JSON.stringify({ burn_subtitles: true, mix_voice: true, enable_bgm: true, enable_ambience: true }),
+        });
+        if (CUR) {
+          CUR.source_meta = CUR.source_meta || {};
+          CUR.source_meta.composed_episodes = CUR.source_meta.composed_episodes || {};
+          CUR.source_meta.composed_episodes[String(CUR_EP)] = res;
+        }
+        toast("第 " + CUR_EP + " 集电影级 MP4 合成完成（" + (res.clips || 0) + " 镜 / " + Math.round(res.duration_sec || 0) + " 秒）", "ok");
+        await renderMediaGallery();
+        loadEpisodeProgress(CUR.id, CUR_EP);
+      } catch (e) {
+        toast("整集 MP4 合成失败：" + (e.message || e), "bad");
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = orig; }
+      }
+    },
+    hasOld ? "确认重新合成" : "确认开始合成",
+    [
+      "<b>费用说明：</b>本地 FFmpeg 合成，<b>不消耗</b>模型 API 额度。",
+      "<b>耗时预计：</b>约 30–90 秒，完成后会自动刷新成片播放器。",
+    ]
+  );
 }
 function epPlayerStep(delta) {
   if (!EP_PLAYER.shots.length) return;
@@ -3061,17 +3126,20 @@ async function renderQC() {
   const box = $("#qcview"); if (!box) return;
   let d; try { d = await api("/api/dramas/" + CUR.id + "/qc-report"); }
   catch (e) { box.innerHTML = `<div class="muted">${esc(e.message)}</div>`; return; }
+  const nv = d.summary.not_verified || 0;
+  const vCls = v => v === "pass" ? "ok" : (v === "not_verified" ? "" : "bad");
+  const vTxt = v => v === "pass" ? "通过" : (v === "not_verified" ? "未测" : "失败");
   box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <div class="muted">影视 QC 清单 · 逐项阈值 / 实测 / 判定</div>
-      <div><span class="pill ${d.summary.failed ? "bad" : "ok"}">${d.summary.passed}/${d.summary.total} 通过</span>
+      <div class="muted">影视 QC 清单 · ${d.media_probed ? "ffprobe + ebur128 真实实测" : "DB 覆盖检查（尚无实测成片）"}${d.episode ? " · 第 " + d.episode + " 集" : ""}</div>
+      <div><span class="pill ${d.summary.failed ? "bad" : (nv ? "" : "ok")}">${d.summary.passed} 通过${d.summary.failed ? " · " + d.summary.failed + " 失败" : ""}${nv ? " · " + nv + " 未测" : ""}</span>
         <button class="btn sm" style="margin-left:8px" onclick="downloadQC()">${ico("download")} 下载报告</button></div></div>
     <div class="card" style="padding:0"><table>
       <thead><tr><th>检查项</th><th>阈值</th><th>实测</th><th>判定</th></tr></thead><tbody>
       ${d.items.map(it => `<tr><td>${esc(it.item)}</td><td class="muted">${esc(it.threshold)}</td>
         <td>${esc(it.measured)}</td>
-        <td><span class="pill ${it.verdict === "pass" ? "ok" : "bad"}">${it.verdict === "pass" ? "通过" : "失败"}</span></td></tr>`).join("")}
+        <td><span class="pill ${vCls(it.verdict)}">${vTxt(it.verdict)}</span></td></tr>`).join("")}
       </tbody></table></div>
-    <div style="margin-top:12px"><span class="pill ${d.summary.failed ? "bad" : "ok"}">结论：${esc(d.conclusion)}</span></div>`;
+    <div style="margin-top:12px"><span class="pill ${d.summary.failed ? "bad" : (nv ? "" : "ok")}">结论：${esc(d.conclusion)}</span></div>`;
 }
 
 /* 连续性表（M6.4 剧本监督） */
@@ -3213,26 +3281,36 @@ async function lockVisualConstitution() {
 }
 async function genLocationAnchors() {
   if (!CUR || !CUR.id) return;
-  const btn = $("#btn_loc_gen");
-  const orig = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "正在生成场景定景图…"; }
-  try {
-    toast("正在按全剧画风母锁批量生成核心场景定景基准图…", "info");
-    const res = await api("/api/dramas/" + CUR.id + "/locations/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      timeoutMs: API_LONG_TIMEOUT_MS,
-      body: JSON.stringify({ force: false }),
-    });
-    CUR.source_meta = CUR.source_meta || {};
-    CUR.source_meta.locations = res.locations || [];
-    toast("场景定景图生成完成（新增 " + (res.generated || 0) + " 张）", "ok");
-    await renderCast();
-  } catch (e) {
-    toast("场景定景图生成失败：" + (e.message || e), "bad");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
-  }
+  confirmDialog(
+    "确认批量生成核心场景定景图？",
+    "将按全剧画风母锁为尚未定景的核心场景生成基准参考图，确保后续多镜头背景风格统一。",
+    async () => {
+      const btn = $("#btn_loc_gen");
+      const orig = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "正在生成场景定景图…"; }
+      try {
+        toast("正在按全剧画风母锁批量生成核心场景定景基准图…", "info");
+        const res = await api("/api/dramas/" + CUR.id + "/locations/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          timeoutMs: API_LONG_TIMEOUT_MS,
+          body: JSON.stringify({ force: false }),
+        });
+        CUR.source_meta = CUR.source_meta || {};
+        CUR.source_meta.locations = res.locations || [];
+        toast("场景定景图生成完成（新增 " + (res.generated || 0) + " 张）", "ok");
+        await renderCast();
+      } catch (e) {
+        toast("场景定景图生成失败：" + (e.message || e), "bad");
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = orig; }
+      }
+    },
+    "确认生成场景定景图",
+    [
+      "<b>调用模型：</b>当前生效的图像模型（仅对缺失场景消耗生图额度，已有场景自动跳过）。",
+    ]
+  );
 }
 async function deleteCharacter(charId, charName) {
   confirmDialog(
@@ -5795,21 +5873,31 @@ async function pgGenerate() {
   const ref = (($("#pg_ref") || {}).value || "").trim();
   if (!prompt.trim()) return toast("请输入提示词");
   PG_DRAFT_PROMPT = prompt; PG_DRAFT_REF = ref;
-  const btn = $("#pg_btn");
-  if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
-  try {
-    const r = await api("/api/playground/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: PG_KIND, prompt, reference_image: ref }),
-    });
-    PG_DRAFT_PROMPT = "";
-    toast(r.status === "生成中" ? "已提交异步生成任务，系统将每 10 秒自动刷新进度" : "已生成");
-    viewPlayground();
-  } catch (e) {
-    toast("" + e.message);
-    if (btn) { btn.disabled = false; btn.textContent = "生成「" + PG_KIND + "」"; }
-  }
+  confirmDialog(
+    `确认在生成台提交「${PG_KIND}」？`,
+    `提示词预览：「${prompt.trim().slice(0, 70)}${prompt.trim().length > 70 ? "…" : ""}」`,
+    async () => {
+      const btn = $("#pg_btn");
+      if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
+      try {
+        const r = await api("/api/playground/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: PG_KIND, prompt, reference_image: ref }),
+        });
+        PG_DRAFT_PROMPT = "";
+        toast(r.status === "生成中" ? "已提交异步生成任务，系统将每 10 秒自动刷新进度" : "已生成");
+        viewPlayground();
+      } catch (e) {
+        toast("" + e.message);
+        if (btn) { btn.disabled = false; btn.textContent = "生成「" + PG_KIND + "」"; }
+      }
+    },
+    `确认生成「${PG_KIND}」`,
+    [
+      "<b>费用提示：</b>若已配置真实模型 Key，本次提交将直接调用云端接口并产生对应额度消耗。",
+    ]
+  );
 }
 async function pgRefresh(id) {
   try {
@@ -6256,11 +6344,19 @@ function viewModelGuide() {
   }, true);
 }
 async function modelActivate(id) {
-  try {
-    await api("/api/models/providers/" + id + "/activate", { method: "POST" });
-    toast("已切换生效提供商");
-    await reloadModels();
-  } catch (e) { toast("切换失败：" + e.message); }
+  const p = modelProviderById(id);
+  confirmDialog(
+    `确认切换生效提供商为「${p ? p.name : id}」？`,
+    "切换后将立即影响该模型类型的新生成任务（已生成产物不受影响）。",
+    async () => {
+      try {
+        await api("/api/models/providers/" + id + "/activate", { method: "POST" });
+        toast("已切换生效提供商");
+        await reloadModels();
+      } catch (e) { toast("切换失败：" + e.message); }
+    },
+    "确认切换"
+  );
 }
 function modelDelete(id) {
   const p = modelProviderById(id);
@@ -6586,11 +6682,26 @@ async function profileSave(id) {
 }
 async function profileActivate(id) {
   const p = modelProfileById(id);
-  try {
-    await api("/api/models/profiles/" + id + "/activate", { method: "POST" });
-    toast("已切换到「" + (p ? p.name : id) + "」");
-    await reloadModels();
-  } catch (e) { toast("切换失败：" + e.message); }
+  const notes = [
+    `<b>密钥尾号：</b><code>${esc((p && p.api_key_hint) || "未设 Key")}</code> · <b>计费通道：</b>${esc((p && p.billing_label) || "自定义")}`,
+    "<b>影响范围：</b>立即接管全站所有新建的剧本、生图、视频与配音请求。",
+  ];
+  if (p && p.billing_mode === "token_plan") {
+    notes.push("<b>合规提醒：</b>Token Plan 套餐额度用尽会直接阻断，按阿里云条款限定交互式工具使用。");
+  }
+  confirmDialog(
+    `确认全局切换为「${p ? p.name : id}」？`,
+    "该方案下的文本、图像、视频、语音模型将一次性整体生效，原方案转为备用保留。",
+    async () => {
+      try {
+        await api("/api/models/profiles/" + id + "/activate", { method: "POST" });
+        toast("已切换到「" + (p ? p.name : id) + "」");
+        await reloadModels();
+      } catch (e) { toast("切换失败：" + e.message); }
+    },
+    "确认切换生效",
+    notes
+  );
 }
 function profileDelete(id) {
   const p = modelProfileById(id);
@@ -6695,14 +6806,21 @@ async function applyResearchPlan(plan) {
   const vidu = findReady(p => p.vendor === "vidu" || /vidu/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
   const veo = findReady(p => p.vendor === "google" || /veo|googleapis/i.test((p.base_url || "") + " " + ((p.models || {}).video || "")));
   if (plan === "A") {
-    try {
-      await api("/api/models/routing-policy", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: false, tier_takes: { standard: 1, dialogue_closeup: 1, action: 1, multi_character: 1 } }),
-      });
-      toast("已套用方案 A：百炼 1-Key 保底快跑版（¥50–120/集）");
-      await reloadModels();
-    } catch (e) { toast("套用失败：" + e.message); }
+    confirmDialog(
+      "确认套用「方案 A · 百炼 1-Key 保底快跑版」？",
+      "将关闭多模型混编路由，全部镜头统一使用当前生效主方案（约 ¥50–120/集）。",
+      async () => {
+        try {
+          await api("/api/models/routing-policy", {
+            method: "PUT", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: false, tier_takes: { standard: 1, dialogue_closeup: 1, action: 1, multi_character: 1 } }),
+          });
+          toast("已套用方案 A：百炼 1-Key 保底快跑版（¥50–120/集）");
+          await reloadModels();
+        } catch (e) { toast("套用失败：" + e.message); }
+      },
+      "确认套用方案 A"
+    );
     return;
   }
   if (plan === "B") {
@@ -6714,25 +6832,32 @@ async function applyResearchPlan(plan) {
       openProfileWithTemplate("volcengine");
       return;
     }
-    try {
-      await api("/api/models/routing-policy", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: true,
-          tier_profiles: {
-            standard: null,
-            dialogue_closeup: seedance ? seedance.id : null,
-            action: kling ? kling.id : null,
-            multi_character: vidu ? vidu.id : (seedance ? seedance.id : null),
-          },
-          tier_takes: { standard: 1, dialogue_closeup: 2, action: 2, multi_character: 1 },
-        }),
-      });
-      toast(missing.length
-        ? `已启用方案 B 混编（已自动绑定可用专精模型；后续补齐 ${missing.join(" / ")} 后再点一次即可满配）`
-        : "已满配启用方案 B：国内爆款混编精品版（¥150–350/集）");
-      await reloadModels();
-    } catch (e) { toast("套用失败：" + e.message); }
+    confirmDialog(
+      "确认套用「方案 B · 国内爆款混编主力版」？",
+      "将开启按镜头混编路由：80% 常规镜头走主方案，近景对白/大动作/多人同框自动路由至已录入的顶流模型（约 ¥150–350/集）。",
+      async () => {
+        try {
+          await api("/api/models/routing-policy", {
+            method: "PUT", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: true,
+              tier_profiles: {
+                standard: null,
+                dialogue_closeup: seedance ? seedance.id : null,
+                action: kling ? kling.id : null,
+                multi_character: vidu ? vidu.id : (seedance ? seedance.id : null),
+              },
+              tier_takes: { standard: 1, dialogue_closeup: 2, action: 2, multi_character: 1 },
+            }),
+          });
+          toast(missing.length
+            ? `已启用方案 B 混编（已自动绑定可用专精模型；后续补齐 ${missing.join(" / ")} 后再点一次即可满配）`
+            : "已满配启用方案 B：国内爆款混编精品版（¥150–350/集）");
+          await reloadModels();
+        } catch (e) { toast("套用失败：" + e.message); }
+      },
+      "确认套用方案 B"
+    );
     return;
   }
   if (plan === "C") {
@@ -6741,23 +6866,30 @@ async function applyResearchPlan(plan) {
       openProfileWithTemplate("google_gemini");
       return;
     }
-    try {
-      await api("/api/models/routing-policy", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: true,
-          tier_profiles: {
-            standard: null,
-            dialogue_closeup: veo.id,
-            action: kling ? kling.id : veo.id,
-            multi_character: veo.id,
-          },
-          tier_takes: { standard: 1, dialogue_closeup: 2, action: 1, multi_character: 1 },
-        }),
-      });
-      toast("已启用方案 C：海外出海精品版（Google Veo 3.1）");
-      await reloadModels();
-    } catch (e) { toast("套用失败：" + e.message); }
+    confirmDialog(
+      "确认套用「方案 C · 海外出海精品版（Veo 3.1）」？",
+      "将开启混编路由，把核心对白与关键特写路由至 Google Veo 3.1（约 ¥180–400/集）。",
+      async () => {
+        try {
+          await api("/api/models/routing-policy", {
+            method: "PUT", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: true,
+              tier_profiles: {
+                standard: null,
+                dialogue_closeup: veo.id,
+                action: kling ? kling.id : veo.id,
+                multi_character: veo.id,
+              },
+              tier_takes: { standard: 1, dialogue_closeup: 2, action: 1, multi_character: 1 },
+            }),
+          });
+          toast("已启用方案 C：海外出海精品版（Google Veo 3.1）");
+          await reloadModels();
+        } catch (e) { toast("套用失败：" + e.message); }
+      },
+      "确认套用方案 C"
+    );
   }
 }
 function scrollToRoutingCard() {
