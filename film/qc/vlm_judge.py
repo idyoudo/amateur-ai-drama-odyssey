@@ -340,21 +340,21 @@ def judge_episode_contact_sheet(
 
     em = episode_meta or {}
     sys_p = (
-        "短剧终审总导演。输入为按#镜号排列的成片网格图。只输出单个精简JSON对象（禁止数组/Markdown，只列问题镜，理由<=25字）："
+        "短剧终审总导演。输入为按#镜号排列的成片缩略网格图（左上角#数字为系统编号，底部白色描边字为系统烧录的正规中文字幕，缩略图较小可能导致正常中文字笔画偏细，绝不要把缩略图导致的正常白字误判为乱码）。只输出单个精简JSON对象（禁止数组/Markdown，只列真正硬伤镜，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
-        '"defects":["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF|GIBBERISH_TEXT"],'
+        '"defects":["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF"],'
         '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"优先修复建议"}'
     )
     user_p = (
         "《%s》第%s集｜%s｜画风%s。\n"
-        "查：1)同场晴日跳夕阳/黑夜;2)场景缩水变窄沟/乱换场;3)人物严重裁边或双胞胎分身;4)画风突变/画面乱码字/字幕遮挡。有硬伤判fail并列shot_issues。"
+        "查：1)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP);2)场景缩水变窄沟/乱换场(SCENE_SCALE_COLLAPSE);3)人物严重裁边或双胞胎分身(CROPPED_CHARACTER);4)画风突变(STYLE_DRIFT)或底部字幕被裁出画外/双行严重重叠(SUBTITLE_CUTOFF)。忽略缩略图正常中文字幕清晰度，无硬伤判pass且shot_issues为空。"
     ) % (
         str(em.get("title") or "")[:24],
         str(em.get("episode") or 1),
         str(em.get("genre") or "")[:12],
         str(em.get("style") or "")[:16],
     )
-    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
+    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=960, timeout=60)
     return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm", usage=usage)
 
 
