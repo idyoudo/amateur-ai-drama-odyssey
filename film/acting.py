@@ -330,22 +330,21 @@ def compile_performance_video_prompt(
     if target_sec and float(target_sec) >= 1.5:
         bridge_parts.append("前%.1f秒内完成核心动作与台词节拍" % min(4.5, float(target_sec)))
     bridge_clause = "，".join(bridge_parts)
-    no_text_guard = "纯净无文字电影画面，严禁在画面中生成任何中英文字幕、文字气泡、花字或水印"
+    no_text_guard = "纯净无文字画面，严禁在画面中生成任何中英文字幕或水印"
+    one_shot_guard = "单镜头一镜到底，严禁镜内切镜"
     is_locked_cam = (str(move or "").strip() == "固定") or ("固定运镜" in raw_base)
 
     if not dl:
-        parts = []
+        parts = [one_shot_guard]
         if physical_beat:
-            parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。")))
-        if bridge_clause:
-            parts.append(bridge_clause)
+            parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。"))[:60])
         if is_locked_cam:
-            parts.append("固定机位稳拍，人物动作、呼吸与微表情真实自然流动，严禁画面静止凝固")
+            parts.append("固定机位稳拍，人物动作与微表情自然流动，人物闭口不说话")
         else:
-            parts.append("电影感连续实拍级动态运镜，人物动作连贯自然、呼吸与微表情真实流动，严禁画面静止凝固")
+            parts.append("电影感平滑运镜，人物动作连贯自然，人物闭口不说话")
         parts.append(no_text_guard)
         motion_clause = "，".join(p for p in parts if p)
-        return "%s。动态表演：%s。" % (base, motion_clause) if base else motion_clause + "。"
+        return "%s。%s。" % (base[:110], motion_clause) if base else motion_clause + "。"
 
     acting = resolve_vocal_acting(emotion=emotion, dialogue=dl, vocal_delivery=vocal_delivery)
     pb = safety_mod.scrub_ip_names(str(physical_beat or "").strip().rstrip("。"))
@@ -353,43 +352,44 @@ def compile_performance_video_prompt(
     chars = list(characters or [])
     has_listener = len(chars) >= 2
 
-    raw_spk = str(speaker or "").strip() or (chars[0] if chars else "画面中主角")
-    spk_label = "说话角色" if raw_spk in safety_mod._KNOWN_IP_VISUAL_MAP or (
+    raw_spk = str(speaker or "").strip() or (chars[0] if chars else "说话人")
+    spk_label = "说话人" if raw_spk in safety_mod._KNOWN_IP_VISUAL_MAP or (
         "·" in raw_spk and raw_spk.split("·", 1)[0].strip() in safety_mod._KNOWN_IP_VISUAL_MAP
     ) else raw_spk
     timbre_txt = ("用%s" % str(speaker_timbre).strip()) if str(speaker_timbre or "").strip() else ""
 
-    perf_parts = []
+    perf_parts = [one_shot_guard]
     if is_locked_cam:
         perf_parts.append("固定机位稳拍")
-    if bridge_clause:
-        perf_parts.append(bridge_clause)
     if audio_driven:
+        # 零串词第一性原理：tts_r2v 禁用【】中文括号与冗长桥接语，避免 Wan 3.0 音频头把提示词当台词念出！
         perf_parts.append(
-            "严格保持图1的场景构图、光影与人物外貌服装完全一致，音频驱动精准对口型表演，说话声线、口型张合、呼吸与肢体节奏严格同步音频1（Audio 1）：%s%s情绪饱满地开口说出中文台词“%s”"
-            % (spk_label, timbre_txt, dl[:48])
+            "保持图1人物外貌服装与场景光影不变，音频驱动精准对口型，说话人跟随音频1（Audio 1）只说这一句：“%s”，说完立刻闭口做表情，绝不念其他任何字词"
+            % dl[:48]
         )
     elif native_speech:
+        if ps and "开场建立" not in ps:
+            perf_parts.append("承接%s起步" % ps[:36])
+        if es:
+            perf_parts.append("收尾定格%s" % es[:36])
         perf_parts.append(
-            "原生声画同步表演镜头：%s%s情绪饱满地开口说出中文台词“%s”，唇部自然张合与语句节奏一致"
+            "原生声画同步表演：%s%s只说这一句：“%s”，唇部张合自然，说完立刻闭口，绝不念多余字词"
             % (spk_label, timbre_txt, dl[:48])
         )
     else:
         perf_parts.append(
-            "说话表演镜头：%s情绪饱满地开口说出本镜台词，唇部自然张合、眉眼微表情随语句起伏"
+            "说话表演镜头：%s情绪饱满地开口说话，唇部自然张合"
             % spk_label
         )
     perf_parts.append(acting["visual_acting_cue"])
-    if vd:
-        perf_parts.append("语气神态：%s" % vd[:40])
     if pb:
-        perf_parts.append("同步肢体互动：%s" % pb[:64])
+        perf_parts.append("肢体动作：%s" % pb[:48])
     if has_listener:
-        perf_parts.append("同框对手角色实时产生眼神回避、紧绷或反击的互动反应")
-    perf_parts.append("严禁人物闭嘴发呆、严禁静态PPT式慢平移")
+        perf_parts.append("对手角色自然产生眼神或表情互动反应")
+    perf_parts.append("严禁人物闭嘴发呆")
     perf_parts.append(no_text_guard)
 
-    return "%s。动态表演：%s。" % (base, "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
+    return "%s。%s。" % (base[:100], "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
 
 
 def detect_book_reading_dialogue(line: str) -> Optional[str]:

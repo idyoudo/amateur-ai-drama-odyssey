@@ -209,10 +209,28 @@ def _run_offline_tests() -> int:
         r2v_prompt = acting_mod.compile_performance_video_prompt(
             "河岸草坡上男孩拉紧竹竿", dialogue="水里有怪兽！", speaker="林小天",
             audio_driven=True, compact_i2v=True,
+            prev_state="小天握紧竹竿", end_state="张叔脸色大变",
         )
-        check("tts_r2v 提示词显式绑定图1与音频1(Audio 1)同源同步",
-              ("图1" in r2v_prompt) and ("音频1" in r2v_prompt) and ("Audio 1" in r2v_prompt),
+        check("tts_r2v 提示词显式绑定图1与音频1(Audio 1)同源同步且无【】串词括号",
+              ("图1" in r2v_prompt) and ("音频1" in r2v_prompt) and ("Audio 1" in r2v_prompt)
+              and ("【" not in r2v_prompt) and ("单镜头一镜到底" in r2v_prompt),
               r2v_prompt)
+
+        # 5e) 新红线 R4（静音镜禁原生音频 + 对白节奏紧剪）：静音镜开 native audio 或平均 4.9s 拖沓必拦
+        r4_bad = release_gate.check_speech_pacing_cleanliness([
+            {"shot_no": 1, "dialogue": "", "use_native_audio": True, "composed_duration": 3.0},
+            {"shot_no": 2, "dialogue": "馒头渣钓大鱼？", "use_native_audio": True, "composed_duration": 4.9},
+            {"shot_no": 3, "dialogue": "钓不着就吹吹风！", "use_native_audio": True, "composed_duration": 4.9},
+        ])
+        r4_good = release_gate.check_speech_pacing_cleanliness([
+            {"shot_no": 1, "dialogue": "", "use_native_audio": False, "composed_duration": 2.6},
+            {"shot_no": 2, "dialogue": "馒头渣钓大鱼？", "use_native_audio": True, "composed_duration": 3.1},
+            {"shot_no": 3, "dialogue": "钓不着就吹吹风！", "use_native_audio": True, "composed_duration": 2.8},
+        ])
+        check("红线 R4 变异: 静音镜泄露原声与平均 4.9s 拖沓被精准拦截",
+              r4_bad["verdict"] == "fail" and len(r4_bad["reasons"]) == 2, str(r4_bad))
+        check("红线 R4 正样本: 静音镜关原声且平均 2.95s 紧凑短剧节奏放行",
+              r4_good["verdict"] == "pass" and r4_good["metrics"]["avg_dialogue_shot_sec"] < 3.5, str(r4_good))
 
         # 6) API 端点与 QC 报告集成验证（独立临时 SQLite）
         tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)

@@ -472,6 +472,49 @@ def check_audio_motion_coupling(
     }
 
 
+def check_speech_pacing_cleanliness(
+    shots_data: Optional[Sequence[Dict[str, Any]]],
+    max_avg_dialogue_shot_sec: float = 4.3,
+) -> Dict[str, Any]:
+    """红线 R4（0 费用声学与节奏门禁）：拦截静音镜泄露模型原声（防自言自语乱码声）与对白镜平均拖沓超时（>4.3s 死板发呆）。"""
+    shots = list(shots_data or [])
+    if not shots:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["无镜头元数据可测声学与节奏洁净度"], "metrics": {}}
+    silent_leaks: List[int] = []
+    dlg_durs: List[float] = []
+    has_flag = False
+    for idx, sh in enumerate(shots):
+        sno = int(sh.get("shot_no") or (idx + 1))
+        has_dlg = bool(str(sh.get("dialogue") or "").strip())
+        if "use_native_audio" in sh:
+            has_flag = True
+        if (not has_dlg) and bool(sh.get("use_native_audio")):
+            silent_leaks.append(sno)
+        if has_dlg:
+            d = float(sh.get("composed_duration") or sh.get("duration") or 0.0)
+            if d > 0.1:
+                dlg_durs.append(d)
+    if not dlg_durs and not has_flag:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["缺少对白时长与原生音频标记"], "metrics": {}}
+    avg_dlg = round(sum(dlg_durs) / float(len(dlg_durs)), 2) if dlg_durs else 0.0
+    reasons: List[str] = []
+    if silent_leaks:
+        reasons.append("静音镜开启了模型原生音频（易生乱码自言自语）：镜 %s" % "、".join(str(x) for x in silent_leaks[:6]))
+    if dlg_durs and avg_dlg > float(max_avg_dialogue_shot_sec):
+        reasons.append("对白镜平均时长过长（%.2fs > %.1fs），节奏拖沓且尾部易发呆/串词" % (avg_dlg, max_avg_dialogue_shot_sec))
+    ok = len(reasons) == 0
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "reasons": reasons,
+        "metrics": {
+            "avg_dialogue_shot_sec": avg_dlg,
+            "silent_audio_leaks": silent_leaks,
+            "dialogue_shots": len(dlg_durs),
+        },
+    }
+
+
 def audit_raw_video_clips(
     shots_data: Optional[Sequence[Dict[str, Any]]],
     episode_meta: Optional[Dict[str, Any]] = None,
@@ -573,6 +616,7 @@ def run_episode_release_gate(
     gates["R1_pacing_subtitle_density"] = check_pacing_and_subtitle_density(timeline_for_r1)
     eff_audio_mode = str(audio_mode or (episode_meta or {}).get("audio_mode") or "").strip()
     gates["R2_audio_motion_coupling"] = check_audio_motion_coupling(shots, audio_mode=eff_audio_mode)
+    gates["R4_speech_pacing_cleanliness"] = check_speech_pacing_cleanliness(shots)
     if run_vlm and any(sh.get("video_path") for sh in shots):
         gates["R3_raw_video_clip_vlm"] = audit_raw_video_clips(shots, episode_meta=episode_meta, text_cfg=text_cfg)
     else:

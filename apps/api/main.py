@@ -2764,41 +2764,88 @@ def batch_shots(project_id: int, body: dict):
                         seen_pu.add(pu)
                         char_pairs.append((cn, pu))
 
-                # 核心一致性铁律（完全动态、题材中立，绝不硬编码特定剧集地貌）：
-                # 1) 空镜场景母图 loc_img 置于图1（动态继承该场景名称/时段/天气/空间锚点）；
-                # 2) 最多 3 位出场角色净版定妆照置于图2..图4（说话人优先、统一 IP 安全槽位「人物A/B/C」）；
-                # 3) 显式人数锁定 + negative_prompt 防克隆分身/背景路人/画面文字。
+                # 核心一致性与电影景别铁律（第一性原理：广角全景锚定空间，中近/特写以角色定妆置顶+虚化背景裁片，彻底打破固定三脚架舞台剧感！）：
                 ordered_raw_refs = []
                 bind_clauses = []
-                if loc_img:
-                    ordered_raw_refs.append(loc_img)
-                    sh_size_lbl = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}.get(str(r.size or "").upper(), str(r.size or "中近景"))
-                    loc_desc_parts = []
-                    if isinstance(loc_meta, dict):
-                        if loc_meta.get("name"):
-                            loc_desc_parts.append("场景「%s」" % str(loc_meta["name"])[:24])
-                        tod_w = "/".join(x for x in (str(loc_meta.get("time_of_day") or "").strip(), str(loc_meta.get("weather") or "").strip()) if x)
-                        if tod_w:
-                            loc_desc_parts.append("时段天气%s" % tod_w)
-                        if loc_meta.get("visual_anchor"):
-                            loc_desc_parts.append("核心空间特征：%s" % str(loc_meta["visual_anchor"])[:40])
-                    loc_desc = "、".join(loc_desc_parts) or "同一固定场景环境与时段光线"
-                    if str(r.size or "").upper() in ("WS", "LS", "MLS"):
+                sh_size_u = str(r.size or "MCU").upper()
+                sh_size_lbl = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}.get(sh_size_u, sh_size_u)
+                is_closeup = sh_size_u in ("CU", "ECU", "MCU") and bool(char_pairs)
+                loc_desc_parts = []
+                if isinstance(loc_meta, dict):
+                    if loc_meta.get("name"):
+                        loc_desc_parts.append("场景「%s」" % str(loc_meta["name"])[:24])
+                    tod_w = "/".join(x for x in (str(loc_meta.get("time_of_day") or "").strip(), str(loc_meta.get("weather") or "").strip()) if x)
+                    if tod_w:
+                        loc_desc_parts.append("时段天气%s" % tod_w)
+                    if loc_meta.get("visual_anchor"):
+                        loc_desc_parts.append("核心空间特征：%s" % str(loc_meta["visual_anchor"])[:40])
+                loc_desc = "、".join(loc_desc_parts) or "同一固定场景环境与时段光线"
+
+                def _bokeh_crop_loc(loc_u):
+                    """为特写/中近景裁切 2.2× 放大背景虚化切片（去地面与全身比例锚），防止生图模型强行退回广角全身舞台构图。"""
+                    lp_src = media_cache.local_media_path(loc_u)
+                    if not lp_src:
+                        return loc_u
+                    try:
+                        from PIL import Image as _PilImg, ImageFilter as _PilFilt
+                        import tempfile as _tf_b
+                        with _PilImg.open(lp_src) as raw_im:
+                            im = raw_im.convert("RGB")
+                            iw, ih = im.size
+                            # 取中上部 52% 区域（保留天空/河面/树叶色温与材质，裁掉地面苔石和全身站位比例）
+                            x0, x1 = int(iw * 0.24), int(iw * 0.78)
+                            y0, y1 = int(ih * 0.14), int(ih * 0.66)
+                            crop = im.crop((x0, y0, x1, y1)).resize((iw, ih), _PilImg.LANCZOS)
+                            crop = crop.filter(_PilFilt.GaussianBlur(radius=3.5))
+                            with _tf_b.NamedTemporaryFile(suffix=".png", delete=False) as tfp:
+                                crop.save(tfp.name, format="PNG")
+                                tmp_b = tfp.name
+                            try:
+                                return media_cache.persist_local_media(tmp_b, kind="image", default_ext=".png")
+                            finally:
+                                try:
+                                    os.unlink(tmp_b)
+                                except OSError:
+                                    pass
+                    except Exception:  # noqa: BLE001
+                        return loc_u
+
+                slot_labels = ["人物A", "人物B", "人物C"]
+                bound_chars = char_pairs[:2] if sh_size_u in ("CU", "ECU") else char_pairs[:3]
+                if is_closeup:
+                    # 特写/中近景：说话主角定妆照置图1，强锁定面部表情与景别占比；背景虚化切片放末位仅锁光线色温！
+                    for c_idx, (cn, pu) in enumerate(bound_chars):
+                        ordered_raw_refs.append(pu)
+                        idx_ref = len(ordered_raw_refs)
+                        slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
+                        safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
+                        bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
+                    if loc_img:
+                        bg_ref = _bokeh_crop_loc(loc_img)
+                        ordered_raw_refs.append(bg_ref)
+                        idx_bg = len(ordered_raw_refs)
+                        if sh_size_u in ("CU", "ECU"):
+                            bind_clauses.append(
+                                "严格按「%s」大特写构图：主角头部与肩部占画面60%%以上，浅景深虚化背景，严禁拍成全身远景或露出脚部地面；图%d仅作%s的光影色温与虚化背景参考"
+                                % (sh_size_lbl, idx_bg, loc_desc)
+                            )
+                        else:
+                            bind_clauses.append(
+                                "严格按「%s」胸上/腰上中近景构图（可带自然侧身或过肩正反打角度），浅景深虚化背景，严禁退回全身全景拍脚部和草地；图%d仅作%s的光影色温与环境参考"
+                                % (sh_size_lbl, idx_bg, loc_desc)
+                            )
+                else:
+                    if loc_img:
+                        ordered_raw_refs.append(loc_img)
                         bind_clauses.append(
                             "图1为固定空镜场景设定图，严格继承图1的%s、空间尺度、陈设道具与色温，严禁改变场景结构或时段天色；按本镜「%s」与剧情动作自然调度人物姿态" % (loc_desc, sh_size_lbl)
                         )
-                    else:
-                        bind_clauses.append(
-                            "图1仅为同一地点的环境设定参考（保持图1的%s与光影色温一致），但必须按本镜「%s」机位重新构图聚焦人物动态表演，严禁照搬远景原图生硬贴人或让人物僵直站立" % (loc_desc, sh_size_lbl)
-                        )
-                slot_labels = ["人物A", "人物B", "人物C"]
-                bound_chars = char_pairs[:3]
-                for c_idx, (cn, pu) in enumerate(bound_chars):
-                    ordered_raw_refs.append(pu)
-                    idx_ref = len(ordered_raw_refs)
-                    slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
-                    safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
-                    bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
+                    for c_idx, (cn, pu) in enumerate(bound_chars):
+                        ordered_raw_refs.append(pu)
+                        idx_ref = len(ordered_raw_refs)
+                        slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
+                        safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
+                        bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
                 if not loc_img:
                     prev_ref = scene_last_frame.get(sc_key)
                     if not prev_ref:
@@ -3234,7 +3281,15 @@ def gen_shot_video(shot_id: int, body: dict = None):
             compact_i2v=bool(refs),
         )
         if real_mode:
-            dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
+            has_dlg_v = bool((sh.dialogue or "").strip())
+            is_wan3_v = str(vid_cfg.get("model") or "").lower().startswith("wan3")
+            # Wan 3.0 官方支持 duration=2..30；对白镜紧贴实测 TTS+0.5s 请求 3..8s（告别硬凑 5s 导致的 3 秒空窗串词废话！）
+            if is_wan3_v:
+                min_d = 3
+                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 3.0)
+                dur = min(max(int(_math.ceil(tight_sec)), min_d), 8)
+            else:
+                dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
             aspec_v = _project_aspect_spec(p_row)
             vid_ratio = aspec_v["vid_ratio"]
             submit_payload = {
@@ -3248,6 +3303,9 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 "audio_mode": audio_mode,
                 "prompt_extend": False,
             }
+            # 静音/无对白镜头显式关闭模型原生音频（audio=False），彻底根除 Wan 3.0 在空镜/结尾镜自言自语乱码声！
+            if not has_dlg_v:
+                submit_payload["audio"] = False
             if body.get("last_frame_url") and media_cache.is_media_url(body.get("last_frame_url")):
                 submit_payload["last_frame_url"] = media_cache.resolve_for_provider(body.get("last_frame_url"))
             if drive_audio_url:

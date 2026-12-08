@@ -567,13 +567,38 @@ def _synthesize_mood_bgm(segments_meta, out_wav, sr=48000):
                 break
             tb = np.linspace(0.0, clen / float(sr), clen, endpoint=False, dtype=np.float32)
             freqs = chords[bar_i % len(chords)]
+            # 钢琴/拨弦式自然 ADSR 音符琶音 + 极轻暖和弦踏板延音（告别单调嗡鸣且跨小节零静音断层）
             cl = np.zeros(clen, dtype=np.float32)
             cr = np.zeros(clen, dtype=np.float32)
-            for fi, f in enumerate(freqs):
-                w = 0.34 if fi == 0 else (0.24 if fi == 1 else 0.16)
-                cl += w * np.sin(2.0 * math.pi * f * tb)
-                cr += w * np.sin(2.0 * math.pi * (f * 1.003) * tb + 0.4 * fi)
-            pulse = (1.0 - spec["pulse_depth"]) + spec["pulse_depth"] * np.sin(2.0 * math.pi * spec["pulse_hz"] * tb)
+            note_step = max(0.38, min(0.75, bar_sec / 6.0))
+            n_notes = max(2, int(round((clen / float(sr)) / note_step)))
+            # 轻柔钢琴延音踏板底床（高频泛音轻柔呼吸，绝非单频低频嗡声）
+            pedal = (
+                0.14 * np.sin(2.0 * math.pi * freqs[1] * tb)
+                + 0.11 * np.sin(2.0 * math.pi * freqs[2] * tb + 0.5)
+                + 0.08 * np.sin(2.0 * math.pi * freqs[3] * tb + 1.1)
+            )
+            cl += pedal
+            cr += pedal * 0.96
+            for ni in range(n_notes):
+                f_note = freqs[ni % len(freqs)] * (2.0 if (ni % 4 == 3) else 1.0)
+                st_i = int(round(ni * note_step * sr))
+                nt_len = min(clen - st_i, int(round(note_step * 2.1 * sr)))
+                if nt_len <= 16:
+                    continue
+                tn = np.linspace(0.0, nt_len / float(sr), nt_len, endpoint=False, dtype=np.float32)
+                atk = np.minimum(1.0, tn / 0.018)
+                dec = np.exp(-2.1 * tn)
+                env_n = atk * dec
+                wave_n = (
+                    0.56 * np.sin(2.0 * math.pi * f_note * tn)
+                    + 0.24 * np.sin(2.0 * math.pi * (f_note * 2.0) * tn) * np.exp(-2.0 * tn)
+                    + 0.10 * np.sin(2.0 * math.pi * (f_note * 3.0) * tn) * np.exp(-3.5 * tn)
+                ) * env_n * 0.52
+                pan_l = 0.62 if (ni % 2 == 0) else 0.42
+                pan_r = 0.42 if (ni % 2 == 0) else 0.62
+                cl[st_i:st_i + nt_len] += wave_n * pan_l
+                cr[st_i:st_i + nt_len] += wave_n * pan_r
             cenv = np.ones(clen, dtype=np.float32)
             fn = min(bar_ov, clen // 3)
             if fn > 1:
@@ -582,8 +607,8 @@ def _synthesize_mood_bgm(segments_meta, out_wav, sr=48000):
                     cenv[:fn] *= np.sin(th)
                 if seg_e < blen:
                     cenv[-fn:] *= np.cos(th)
-            pad_l[seg_s:seg_e] += cl * pulse * cenv
-            pad_r[seg_s:seg_e] += cr * pulse * cenv
+            pad_l[seg_s:seg_e] += cl * cenv
+            pad_r[seg_s:seg_e] += cr * cenv
             pos += bar_samples
             bar_i += 1
 
@@ -890,8 +915,11 @@ def compose_episode_mp4(
                 target_sec = 3.2 if dialogue else 2.6
 
             voice_offset = 0.0 if (is_audio_driven or use_native_audio) else 0.06
-            # 关键修复：原生/音频驱动模式以视频自身真实音轨为唯一时间基，绝不拿外部 TTS 时长错配原声口型！
-            if use_native_audio and v_info["has_audio"] and dialogue:
+            # 静音镜严禁混入视频模型原生音轨（彻底根除 Wan 3.0 静音镜自言自语乱码声！）
+            eff_use_native = bool(use_native_audio and v_info["has_audio"] and dialogue)
+            tts_ref_dur = voice_dur
+            # 关键修复：原生/音频驱动模式以视频自身真实音轨为唯一时间基，但以参考 TTS 时长作为上限防尾部空呆或串词
+            if eff_use_native:
                 probe_wav = os.path.join(tmpdir, "nat_probe_%04d.wav" % idx)
                 p_pr = subprocess.run(
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", vpath,
@@ -899,14 +927,17 @@ def compose_episode_mp4(
                     capture_output=True, text=True, timeout=60,
                 )
                 if p_pr.returncode == 0 and os.path.isfile(probe_wav):
-                    _, nat_ed, _ = _detect_speech_islands(probe_wav, 0.06, avail_dur)
+                    nat_st, nat_ed, _ = _detect_speech_islands(probe_wav, 0.06, avail_dur)
                     if nat_ed > 0.6:
                         voice_dur = nat_ed
+                        # 若有参考 TTS 且视频原声尾部拖长超过 TTS+1.2s，收紧出镜点防尾部废话/空呆
+                        if tts_ref_dur > 0.4 and nat_ed > (nat_st + tts_ref_dur + 1.25):
+                            voice_dur = min(nat_ed, nat_st + tts_ref_dur + 0.95)
 
             out_dur, trim_head, v_pts_scale, a_tempo = compute_clip_retiming(
                 raw_dur=raw_dur, trim_head=trim_head, avail_dur=avail_dur,
                 target_sec=target_sec, voice_dur=voice_dur, voice_offset=voice_offset,
-                is_audio_driven=is_audio_driven, use_native_audio=(use_native_audio and v_info["has_audio"]),
+                is_audio_driven=is_audio_driven, use_native_audio=eff_use_native,
                 dialogue=dialogue,
             )
             n_frames = max(int(round(1.4 * float(fps))), int(round(out_dur * float(fps))))
@@ -914,10 +945,9 @@ def compose_episode_mp4(
             n_samples = int(round(float(n_frames) * 48000.0 / float(fps)))
 
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
-            if use_native_audio and v_info["has_audio"]:
-                if dialogue:
-                    voice_count += 1
-                nat_vol = "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=120," if dialogue else "volume=0.55,"
+            if eff_use_native:
+                voice_count += 1
+                nat_vol = "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=120,"
                 af_nat = (
                     "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,"
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
@@ -928,7 +958,7 @@ def compose_episode_mp4(
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", vpath, "-vn", "-af", af_nat, "-ar", "48000", "-ac", "2", seg_dlg,
                 ]
-            elif apath:
+            elif apath and dialogue:
                 voice_count += 1
                 delay_ms = int(round(voice_offset * 1000))
                 tempo_flt = ("atempo=%.4f," % a_tempo) if abs(a_tempo - 1.0) >= 0.01 else ""

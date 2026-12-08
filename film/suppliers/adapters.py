@@ -473,25 +473,40 @@ class DashScopeVideoProvider:
         try:
             resp_json = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            # 若上游拒绝 audio_url / reference_audio（400），降级为首帧原生图生视频并显式记录原因（不静默隐瞒）
-            if audio_driven_used and "400" in str(e):
-                fallback_reason = str(e)[:180]
-                fb_inp = {"prompt": payload.get("prompt", "")}
-                fb_params = dict(params)
-                if is_wan3 and refs:
-                    fb_inp["media"] = [{"type": "first_frame", "url": refs[0]}]
-                else:
-                    if refs:
-                        fb_inp["img_url"] = refs[0]
-                    fb_params.pop("audio", None)
-                    native_audio_used = False
-                fb_body = {"model": self.model, "input": fb_inp}
-                if fb_params:
-                    fb_body["parameters"] = fb_params
-                resp_json = _with_retry(lambda: _do(fb_body), retries=1)
-                audio_driven_used = False
+            # 1) 若网关限制短时长（如 duration=3/4 报 400），自动回退到 5 秒并保留全部多模态参考
+            if "400" in str(e) and params.get("duration") and int(params["duration"]) < 5:
+                fb_dur_params = dict(params)
+                fb_dur_params["duration"] = 5
+                fb_dur_body = {"model": self.model, "input": inp, "parameters": fb_dur_params}
+                try:
+                    resp_json = _with_retry(lambda: _do(fb_dur_body), retries=1)
+                except ProviderError as e_dur:
+                    e = e_dur
+                    resp_json = None
             else:
-                raise
+                resp_json = None
+            # 2) 若上游拒绝 audio_url / reference_audio（400），降级为首帧原生图生视频并显式记录原因（不静默隐瞒）
+            if resp_json is None:
+                if audio_driven_used and "400" in str(e):
+                    fallback_reason = str(e)[:180]
+                    fb_inp = {"prompt": payload.get("prompt", "")}
+                    fb_params = dict(params)
+                    if fb_params.get("duration") and int(fb_params["duration"]) < 5:
+                        fb_params["duration"] = 5
+                    if is_wan3 and refs:
+                        fb_inp["media"] = [{"type": "first_frame", "url": refs[0]}]
+                    else:
+                        if refs:
+                            fb_inp["img_url"] = refs[0]
+                        fb_params.pop("audio", None)
+                        native_audio_used = False
+                    fb_body = {"model": self.model, "input": fb_inp}
+                    if fb_params:
+                        fb_body["parameters"] = fb_params
+                    resp_json = _with_retry(lambda: _do(fb_body), retries=1)
+                    audio_driven_used = False
+                else:
+                    raise
         out = (resp_json.get("output") or {})
         return {
             "task_id": out.get("task_id"),
