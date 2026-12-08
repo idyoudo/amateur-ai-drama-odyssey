@@ -2696,9 +2696,15 @@ def batch_shots(project_id: int, body: dict):
                 bind_clauses = []
                 if loc_img:
                     ordered_raw_refs.append(loc_img)
-                    bind_clauses.append(
-                        "图1为固定空镜场景环境母图，必须严格保持图1的水面宽度、河岸地形、树木/建筑与陈设道具的相对空间布局及日光色温完全一致，严禁改变水面宽窄、严禁镜像翻转场景"
-                    )
+                    sh_size_lbl = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}.get(str(r.size or "").upper(), str(r.size or "中近景"))
+                    if str(r.size or "").upper() in ("WS", "LS", "MLS"):
+                        bind_clauses.append(
+                            "图1为固定空镜场景设定图，严格继承图1的宽阔水面尺度、河岸地貌、树木与道具风格及晴朗日光色温，严禁把宽水面缩成窄水沟或改变时段天色；按本镜「%s」与剧情动作自然调度人物姿态" % sh_size_lbl
+                        )
+                    else:
+                        bind_clauses.append(
+                            "图1仅为同一地点的环境设定参考（保持图1宽阔河面质感、大树/道具风格与日光色温一致，严禁变成窄水沟或变天色），但必须按本镜「%s」机位重新构图聚焦人物动态表演，严禁照搬图1远景原图生硬贴人或让人物僵直站立" % sh_size_lbl
+                        )
                 for cn, pu in char_pairs[:2]:
                     ordered_raw_refs.append(pu)
                     idx_ref = len(ordered_raw_refs)
