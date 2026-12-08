@@ -151,16 +151,17 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
             return fallback_start, fallback_end
         frames = raw[: n_frames * win].reshape(n_frames, win)
         rms = np.sqrt(np.mean(frames ** 2, axis=1))
-        peak = float(np.max(rms)) if len(rms) else 0.0
-        if peak < 0.008:
+        # 使用 90 分位数而非单点 max 峰，防止单个水花/撞击声抬高阈值吞掉真实台词导致字幕缺失
+        ref_level = float(np.percentile(rms, 90)) if len(rms) else 0.0
+        if ref_level < 0.008:
             return fallback_start, fallback_end
-        thr = max(0.008, peak * 0.12)
+        thr = max(0.008, ref_level * 0.22)
         active = np.where(rms >= thr)[0]
         if not len(active):
             return fallback_start, fallback_end
-        st = max(0.02, float(active[0]) * 0.02 - 0.03)
-        ed = min(float(len(raw)) / float(sr) - 0.03, float(active[-1] + 1) * 0.02 + 0.06)
-        if ed - st < 0.25:
+        st = max(0.02, float(active[0]) * 0.02 - 0.04)
+        ed = min(float(len(raw)) / float(sr) - 0.03, float(active[-1] + 1) * 0.02 + 0.08)
+        if ed - st < 0.45:
             return fallback_start, fallback_end
         return round(st, 3), round(ed, 3)
     except Exception:  # noqa: BLE001
@@ -180,12 +181,16 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height):
 
     events = []
     cur = max(0.02, float(start_sec))
+    gap = 0.04
     for ci, cl in enumerate(clauses):
         seg_d = total_span * (weights[ci] / w_sum)
-        nxt = min(float(end_sec), cur + seg_d) if ci < len(clauses) - 1 else max(cur + 0.22, float(end_sec))
+        if ci < len(clauses) - 1:
+            nxt = max(cur + 0.28, min(float(end_sec) - gap, cur + seg_d - gap))
+        else:
+            nxt = max(cur + 0.30, float(end_sec))
         wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
         events.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (_fmt_ass_time(cur), _fmt_ass_time(nxt), wrapped))
-        cur = nxt
+        cur = min(float(end_sec) - 0.05, nxt + gap)
 
     content = (
         "[Script Info]\n"
@@ -729,10 +734,16 @@ def compose_episode_mp4(
             vf_parts.append("format=yuv420p")
             if dialogue:
                 ass_file = os.path.join(tmpdir, "sub_%04d.ass" % idx)
-                fb_start = voice_offset if (apath and voice_dur > 0) else 0.08
-                fb_end = min(out_dur - 0.04, (fb_start + voice_dur + 0.08) if (apath and voice_dur > 0) else max(0.6, out_dur - 0.10))
-                if apath or (use_native_audio and v_info["has_audio"]):
+                fb_start = voice_offset if (apath and voice_dur > 0) else 0.06
+                fb_end = min(out_dur - 0.04, (fb_start + voice_dur + 0.12) if (apath and voice_dur > 0) else max(0.8, out_dur - 0.08))
+                if use_native_audio and v_info["has_audio"]:
+                    # 原生音画轨道含环境声，保底确保字幕从 0.06..0.25s 起显并持续覆盖到镜头末前 0.08s，绝不漏显/早消失
+                    d_st, d_ed = _detect_speech_bounds(seg_dlg, fb_start, fb_end)
+                    sub_start = min(d_st, 0.25)
+                    sub_end = max(d_ed, min(out_dur - 0.06, max(sub_start + 1.4, out_dur - 0.12)))
+                elif apath:
                     sub_start, sub_end = _detect_speech_bounds(seg_dlg, fb_start, fb_end)
+                    sub_end = max(sub_end, min(out_dur - 0.06, sub_start + max(1.2, voice_dur)))
                 else:
                     sub_start, sub_end = fb_start, fb_end
                 _write_clip_ass(ass_file, dialogue, sub_start, sub_end, w, h)

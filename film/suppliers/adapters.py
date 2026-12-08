@@ -369,22 +369,49 @@ class DashScopeVideoProvider:
             params["prompt_extend"] = bool(payload["prompt_extend"])
 
         if is_wan3:
-            # Wan 3.0 All-in-One 官方协议：必须通过 input.media 传入图像/音频（旧字段 img_url 会被静默忽略退化为 16:9 文生视频！）
+            # Wan 3.0 All-in-One 官方协议：支持 3 种音频主权模式
+            # 1) first_frame_native（默认推荐）：first_frame 像素锁死首帧（零跳变）+ 可选 last_frame + 原生音画 + prompt_extend=False（防 AI 自绘重叠字幕！）
+            # 2) first_frame_tts：first_frame 像素锁死首帧 + audio=False（静音表演，后期混入纯净情感配音轨）
+            # 3) tts_r2v：reference_image + reference_audio 全模态音频参考驱动
+            audio_mode = str(payload.get("audio_mode") or "").strip().lower()
+            if not audio_mode:
+                audio_mode = "tts_r2v" if (audio_url.startswith(("http://", "https://")) and refs) else "first_frame_native"
+            last_frame_url = str(payload.get("last_frame_url") or "").strip()
             media = []
-            if audio_url.startswith(("http://", "https://")) and refs:
+            if audio_mode == "tts_r2v" and audio_url.startswith(("http://", "https://")) and refs:
                 media.append({"type": "reference_image", "url": refs[0]})
                 media.append({"type": "reference_audio", "url": audio_url})
+                params.setdefault("audio", True)
+                audio_driven_used = True
+                native_audio_used = bool(params.get("audio", True))
+            elif audio_mode == "first_frame_tts" and refs:
+                media.append({"type": "first_frame", "url": refs[0]})
+                if last_frame_url:
+                    media.append({"type": "last_frame", "url": last_frame_url})
+                params["audio"] = False
+                audio_driven_used = False
+                native_audio_used = False
             elif refs:
                 media.append({"type": "first_frame", "url": refs[0]})
+                if last_frame_url:
+                    media.append({"type": "last_frame", "url": last_frame_url})
+                params.setdefault("audio", True)
+                audio_driven_used = False
+                native_audio_used = bool(params.get("audio", True))
             elif audio_url.startswith(("http://", "https://")):
                 media.append({"type": "reference_audio", "url": audio_url})
+                params.setdefault("audio", True)
+                audio_driven_used = True
+                native_audio_used = bool(params.get("audio", True))
+            else:
+                params.setdefault("audio", True)
+                audio_driven_used = False
+                native_audio_used = bool(params.get("audio", True))
             if media:
                 inp["media"] = media
             params.setdefault("resolution", "720P")
-            params.setdefault("audio", True)
-            params.setdefault("prompt_extend", True)
-            audio_driven_used = bool(audio_url.startswith(("http://", "https://")))
-            native_audio_used = bool(params.get("audio", True))
+            # 关键：关闭 prompt_extend，彻底阻断 Wan 3.0 提示词扩写器自加「配中文字幕」导致画面出现重叠乱码字幕！
+            params.setdefault("prompt_extend", False)
         else:
             if refs:
                 inp["img_url"] = refs[0]
