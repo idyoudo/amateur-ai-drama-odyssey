@@ -97,6 +97,31 @@ with tempfile.TemporaryDirectory(prefix="aado_act_test_") as td:
     dlg_lines = [ln for ln in ass_txt.splitlines() if ln.startswith("Dialogue:")]
     check("多句台词自动拆分为分句真同步 ASS 事件", len(dlg_lines) == 2, "lines=%d" % len(dlg_lines))
 
+    # 5b. WAV 语音岛停顿谷值吸附验证（非对称两句停顿：第一句 0.20-0.80s，真实停顿 0.80-1.30s，第二句 1.30-2.50s）
+    sig2 = np.zeros(int(3.0 * sr), dtype=np.float32)
+    a0, a1 = int(0.20 * sr), int(0.80 * sr)
+    b0, b1 = int(1.30 * sr), int(2.50 * sr)
+    sig2[a0:a1] = 0.35 * np.sin(2.0 * math.pi * 220.0 * np.linspace(0, 0.60, a1 - a0, endpoint=False, dtype=np.float32))
+    sig2[b0:b1] = 0.35 * np.sin(2.0 * math.pi * 260.0 * np.linspace(0, 1.20, b1 - b0, endpoint=False, dtype=np.float32))
+    wav_p2 = os.path.join(td, "two_islands.wav")
+    compose._write_wav_stereo(wav_p2, sig2, sig2, sr=sr)
+    st2, ed2, pauses2 = compose._detect_speech_islands(wav_p2, 0.05, 2.90)
+    check("WAV 静音谷值精准捕获双句真实停顿（~1.05s）", len(pauses2) >= 1 and 0.90 <= pauses2[0][0] <= 1.20, str(pauses2))
+    ass_p2 = os.path.join(td, "sub_island.ass")
+    compose._write_clip_ass(ass_p2, "救命啊！水里有怪兽快跑呀！", st2, ed2, 720, 1280, pauses=pauses2)
+    dlg2 = [ln for ln in open(ass_p2, encoding="utf-8").read().splitlines() if ln.startswith("Dialogue:")]
+    # 解析第一句结束时间，应吸附到停顿中点 ~1.03s 附近
+    c1_end_str = dlg2[0].split(",")[2]
+    c1_sec = float(c1_end_str.split(":")[2])
+    check("双句 ASS 切分点精准吸附到真实语音停顿谷值", 0.88 <= c1_sec <= 1.18, "c1_end=%.2f (%s)" % (c1_sec, dlg2))
+
+# 5c. 日间同场景光影锁（不同情绪下绝不把午后蓝天跳成粉红夕阳）
+l_cold = director_storyboard.resolve_lighting_script("humiliation_cold", tod="午后", weather="晴")
+l_warm = director_storyboard.resolve_lighting_script("warm_memory", tod="午后", weather="晴")
+check("日间同场景跨情绪锁死同一太阳方向与 5400K 自然日光",
+      l_cold["clock"] == l_warm["clock"] and "5400K" in l_cold["key_cct"] and l_cold["key_cct"] == l_warm["key_cct"],
+      str((l_cold["key_cct"], l_warm["key_cct"])))
+
 # 6. 分镜引擎默认产出 video_prompt（含说话表演指令）
 shots, _ = director_storyboard.generate_continuous_storyboard(
     [{"number": 1, "location_id": "LOC_01", "location": "客厅", "time_of_day": "夜", "weather": "暴雨",

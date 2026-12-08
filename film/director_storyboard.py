@@ -82,7 +82,7 @@ _MOOD_ALIASES = {
 
 
 def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_lighting="", is_flashback=False):
-    """按场景情绪/昼夜/天气解析结构化光影脚本，严格遵守 M5.3-F06（无介质不写体积光）与 Q2 零画风词冲突。"""
+    """按场景情绪/昼夜/天气解析结构化光影脚本：同一日间场景严格锁死日光色温与太阳方向，绝不因情绪切换把午后改成粉红夕阳。"""
     raw_mood = str(bgm_mood or "mystery_tension").strip()
     mood_key = _MOOD_ALIASES.get(raw_mood, raw_mood)
     if is_flashback:
@@ -90,9 +90,18 @@ def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_light
         base["grade_preset"] = "flashback_desat"
     else:
         base = dict(LIGHTING_COLOR_SCRIPTS.get(mood_key) or LIGHTING_COLOR_SCRIPTS["mystery_tension"])
+    tod_str = str(tod or "").strip()
+    is_daytime = any(k in tod_str for k in ("日", "白天", "午", "上午", "下午", "晴", "晨")) and not any(k in tod_str for k in ("黄昏", "傍晚", "夕阳", "夜"))
     env_probe = "%s %s %s" % (weather or "", loc_name or "", loc_lighting or "")
     has_media = any(k in env_probe for k in _VOLUMETRIC_MEDIA_KEYWORDS)
-    clause_parts = [base["clock"], base["key_cct"], base["face_pattern"], base["ratio"]]
+    if is_daytime and not is_flashback:
+        # 日间连续场景强锁稳定太阳方向与 5400K 自然日光，防止 4 场戏跨度内从正午冷白跳成粉红夕阳！
+        base["clock"] = "10点方向稳定自然日光"
+        base["key_cct"] = "5400K恒定自然日光"
+        base["grade_preset"] = "warm_amber" if mood_key in ("payoff_rise", "warm_memory") else base.get("grade_preset", "mystery_teal")
+        clause_parts = [base["clock"], base["key_cct"], "场景光影色温前后一致"]
+    else:
+        clause_parts = [base["clock"], base["key_cct"], base["face_pattern"], base["ratio"]]
     if has_media:
         clause_parts.append("空气介质轻薄光束层次")
     if loc_lighting:

@@ -25,6 +25,7 @@
 | M4-T03 | AI 导演连续分镜引擎与同场三层视觉接力 | 已完成 | 2026-12-07 | [连续性生产架构与模块精简设计](../designs/AADO-连续性生产架构与模块精简设计.md) | 新增 `film/director_storyboard.py`、`POST .../director-storyboard`、多角色与状态机因果链、`batch_shots` 同场尾帧接力与 `refresh_shot_video` 自动抽尾帧 |
 | M4-T04 | 黄金 3 秒硬切钩子、五情绪程序化光影脚本与断章特写 | 已完成 | 2026-12-07 | [四方评审与工业化升级决议](../plans/AADO-四方评审与工业化升级决议.md) | `director_storyboard.py` 落地 5 情绪色温/光位/面光脚本（遵守 M5.3-F06 体积介质锁与零 Q2 风格词冲突）、首镜黄金 3s 硬切+`impact_boom`、尾镜强特写+`cliff_sting` |
 | M4-T05 | 分镜/预检门禁/三层视觉接力全链路可靠性加固 | 已完成 | 2026-12-08 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard` 兼容数组包裹 JSON、两阶段人名匹配、支持 6 轮对白与第 3 角色保留、`speaker` 置顶；`preflight_qc` 消除 Q1/Q2/Q7 误报并堵住 Q3/Q5/Q6 漏报；`batch_shots` 保全场景锚点与拒绝空图假成功；`sbBatch` 改为跨场并发、同场串行接力 |
+| M4-T06 | 日间同场景光影恒定锁与多图锚点强绑定防分身防缩水 | 已完成 | 2026-12-08 | [P1-实施计划](../plans/P1-实施计划.md) | 根治宽阔河面变小水沟、跨场中午跳夕阳与双胞胎分身：`resolve_lighting_script` 对日间场景锁死 5400K 自然日光与太阳方向；`batch_shots` 改 `1080*1920` 真 9:16 尺寸、永远将空镜场景母图置顶图 1 并显式写入【图1/图2/图3强绑定】防角色克隆 |
 
 ## 3. 专题文档索引
 
@@ -46,3 +47,4 @@
 | 2026-12-07 | Agent | 完成 M4-T03：落地 AI 导演连续分镜引擎（`film/director_storyboard.py`）替代机械取模与单角色硬限制；`batch_shots` 接入场景图+多角色净图+同场上一镜尾帧三层视觉接力；修复 `_apply_safety_prompt` 漏传角色圣经与 `gen_shot_voice` 按 `speaker` 精准取音色 |
 | 2026-12-07 | Agent | 完成 M4-T04：落地 `LIGHTING_COLOR_SCRIPTS` 五情绪程序化光影脚本（M5.3-F06 体积介质条件锁，零 Q2 冲突），强制首镜黄金 3s 硬切开炸与尾镜强断章特写，修复前端 `runDirectorStoryboard` 确认弹窗 `[object Object]` 缺陷 |
 | 2026-12-08 | Agent | 完成 M4-T05：深度审计修复 `director_storyboard.py`（数组 JSON 解包、两阶段精确人名匹配、6 轮对白与 3 角色保留、`lighting` 不截断）、`preflight_qc.py`（修复 Q1/Q2/Q7 误杀与 Q3/Q5/Q6 漏报）、`batch_shots`（拒绝空 URL 写 `mock/` 假成功 + 保全场景图 + 传 `size`）与前端 `sbBatch` 同场串行接力（`verify_pipeline_reliability.py` 26/26） |
+| 2026-12-08 | Agent | 完成 M4-T06：根治场景一致性塌方——`resolve_lighting_script` 为日间连续场景锁死恒定 5400K 自然日光；`batch_shots` 与 `generate_location_anchors` 升级为 `1080*1920` 真 9:16 尺寸消除 `wan2.7-image-pro` 多图退化 1:1 方图被裁 44% 缺陷；空镜场景母图恒居图 1 并显式绑定图 1/图 2/图 3 杜绝双胞胎克隆分身 |

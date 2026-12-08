@@ -113,31 +113,37 @@ def _wrap_dialogue(text, max_chars=14):
 
 
 def _split_dialogue_clauses(text, max_chars=13):
-    """按口语停顿标点切分为短剧节拍分句（避免 18 字长字幕死定屏幕上与口型脱节）。"""
+    """按口语停顿标点切分为短剧节拍分句：强句末标点（！？。；）即使总字数 ≤13 也拆句，配合 WAV 停顿实现抖音/红果级卡点弹字。"""
     import re as _re
     t = " ".join(str(text or "").strip().split())
     if not t:
         return []
     t = t.replace("\\", "").replace("{", "(").replace("}", ")")
-    if len(t) <= max_chars:
-        return [t]
     parts = [p.strip() for p in _re.split(r"(?<=[！？。；…!?])", t) if p.strip()]
-    if len(parts) <= 1:
-        parts = [p.strip() for p in _re.split(r"(?<=[，,、])", t) if p.strip()]
-    # 合并极短碎片（<=3字）并限制单段长度
-    merged = []
-    for p in parts:
-        if merged and len(merged[-1]) + len(p) <= max_chars:
-            merged[-1] += p
-        else:
-            merged.append(p)
+    # 若本身就有 2 句以上独立短句（且每句含实质内容 >=3 字），保留断句以精准卡点真实语音停顿
+    if len(parts) >= 2 and all(len(p) >= 3 for p in parts):
+        merged = parts
+    elif len(t) <= max_chars:
+        return [t]
+    else:
+        if len(parts) <= 1:
+            parts = [p.strip() for p in _re.split(r"(?<=[，,、])", t) if p.strip()]
+        merged = []
+        for p in parts:
+            if merged and len(merged[-1]) + len(p) <= max_chars:
+                merged[-1] += p
+            else:
+                merged.append(p)
     if len(merged) > 4:
         merged = merged[:3] + ["".join(merged[3:])]
     return merged if merged else [t]
 
 
-def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
-    """从已对齐的 48kHz WAV 音轨用 RMS 能量包络实测人声真实起止毫秒（消灭前导静音导致的字幕抢跑/滞后）。"""
+def _detect_speech_islands(wav_path, fallback_start, fallback_end):
+    """从 48kHz 对白 WAV 中实测人声起止与真实停顿谷值，返回 (sp_start, sp_end, pauses)。
+
+    pauses 为按静音深度降序排列的内部真实停顿中点列表，供多分句字幕吸附到真实气口，告别字数盲猜错位。
+    """
     try:
         with wave.open(wav_path, "rb") as wf:
             sr = wf.getframerate()
@@ -148,49 +154,98 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
         win = max(1, int(sr * 0.02))  # 20ms 窗
         n_frames = len(raw) // win
         if n_frames < 3:
-            return fallback_start, fallback_end
+            return fallback_start, fallback_end, []
         frames = raw[: n_frames * win].reshape(n_frames, win)
         rms = np.sqrt(np.mean(frames ** 2, axis=1))
         # 使用 90 分位数而非单点 max 峰，防止单个水花/撞击声抬高阈值吞掉真实台词导致字幕缺失
         ref_level = float(np.percentile(rms, 90)) if len(rms) else 0.0
         if ref_level < 0.008:
-            return fallback_start, fallback_end
-        thr = max(0.008, ref_level * 0.22)
+            return fallback_start, fallback_end, []
+        thr = max(0.008, ref_level * 0.20)
         active = np.where(rms >= thr)[0]
         if not len(active):
-            return fallback_start, fallback_end
-        st = max(0.02, float(active[0]) * 0.02 - 0.04)
-        ed = min(float(len(raw)) / float(sr) - 0.03, float(active[-1] + 1) * 0.02 + 0.08)
-        if ed - st < 0.45:
-            return fallback_start, fallback_end
-        return round(st, 3), round(ed, 3)
+            return fallback_start, fallback_end, []
+        first_i, last_i = int(active[0]), int(active[-1])
+        st = max(0.01, float(first_i) * 0.02 - 0.02)
+        ed = min(float(len(raw)) / float(sr) - 0.02, float(last_i + 1) * 0.02 + 0.06)
+        if ed - st < 0.35:
+            return fallback_start, fallback_end, []
+
+        # 扫描 [first_i, last_i] 内部连续 >= 80ms（4 窗）的低能量停顿谷值
+        pauses = []
+        i = first_i + 2
+        while i < last_i - 2:
+            if rms[i] < thr:
+                j = i
+                while j < last_i - 1 and rms[j] < thr:
+                    j += 1
+                run_len = j - i
+                if run_len >= 4:
+                    mid_t = ((i + j) * 0.5) * 0.02
+                    depth = float(run_len) * 0.02 / max(1e-4, float(np.mean(rms[i:j])) + 0.002)
+                    pauses.append((mid_t, depth, float(i) * 0.02, float(j) * 0.02))
+                i = j
+            else:
+                i += 1
+        return round(st, 3), round(ed, 3), pauses
     except Exception:  # noqa: BLE001
-        return fallback_start, fallback_end
+        return fallback_start, fallback_end, []
 
 
-def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height):
-    """生成现代竖屏安全区真同步分句字幕：按人声起止边界与字数占比精准弹字，拒绝整句死板铺屏。"""
+def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
+    """兼容接口：返回实测人声起止毫秒 (start_sec, end_sec)。"""
+    st, ed, _ = _detect_speech_islands(wav_path, fallback_start, fallback_end)
+    return st, ed
+
+
+def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None):
+    """生成现代竖屏安全区真同步分句字幕：优先把分句切换点吸附到 WAV 真实气口停顿，消灭字幕与语音错位。"""
     font_size = max(28, int(min(width, height) * 0.056))
     margin_v = max(120, int(height * 0.19)) if height >= width else max(48, int(height * 0.10))
     margin_lr = max(44, int(width * 0.08))
     max_chars = 13 if height >= width else 24
     clauses = _split_dialogue_clauses(dialogue, max_chars=max_chars)
-    total_span = max(0.35, float(end_sec) - float(start_sec))
+    st_f = max(0.01, float(start_sec))
+    ed_f = max(st_f + 0.35, float(end_sec))
+    total_span = ed_f - st_f
     weights = [max(2, len(c)) for c in clauses]
     w_sum = float(sum(weights) or 1)
 
+    # 计算 K-1 个分句切分点：优先在期望时间 ±0.55s 窗口内吸附真实 WAV 静音停顿中点
+    split_pts = []
+    avail_pauses = list(pauses or [])
+    acc_w = 0.0
+    prev_t = st_f
+    for ci in range(len(clauses) - 1):
+        acc_w += weights[ci]
+        ideal_t = st_f + total_span * (acc_w / w_sum)
+        best_p = None
+        best_score = -1.0
+        for p in avail_pauses:
+            pt = float(p[0])
+            if pt <= prev_t + 0.28 or pt >= ed_f - 0.28:
+                continue
+            dist = abs(pt - ideal_t)
+            if dist <= max(0.55, total_span * 0.26):
+                score = float(p[1]) / (0.15 + dist)
+                if score > best_score:
+                    best_score = score
+                    best_p = pt
+        chosen = best_p if best_p is not None else ideal_t
+        chosen = max(prev_t + 0.28, min(ed_f - 0.28, chosen))
+        split_pts.append(chosen)
+        prev_t = chosen
+
+    bounds = [st_f] + split_pts + [ed_f]
     events = []
-    cur = max(0.02, float(start_sec))
-    gap = 0.04
+    gap = 0.03
     for ci, cl in enumerate(clauses):
-        seg_d = total_span * (weights[ci] / w_sum)
-        if ci < len(clauses) - 1:
-            nxt = max(cur + 0.28, min(float(end_sec) - gap, cur + seg_d - gap))
-        else:
-            nxt = max(cur + 0.30, float(end_sec))
+        c_st = bounds[ci] + (gap * 0.5 if ci > 0 else 0.0)
+        c_ed = bounds[ci + 1] - (gap * 0.5 if ci < len(clauses) - 1 else 0.0)
+        if c_ed < c_st + 0.22:
+            c_ed = c_st + 0.22
         wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
-        events.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (_fmt_ass_time(cur), _fmt_ass_time(nxt), wrapped))
-        cur = min(float(end_sec) - 0.05, nxt + gap)
+        events.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), wrapped))
 
     content = (
         "[Script Info]\n"
@@ -656,23 +711,25 @@ def compose_episode_mp4(
                     out_dur = min(raw_dur - trim_head, needed)
             else:
                 out_dur = min(avail_dur, target_sec)
-            # 严格对齐 24fps 整帧时长，彻底消除 30–60 镜累积音画漂移
-            out_dur = max(1.4, round(round(out_dur * float(fps)) / float(fps), 4))
+            # 严格帧级+采样级锁定：每镜视频精确 N 帧、对白音轨精确 N*2000 采样（48kHz/24fps），500 镜零毫秒累积漂移！
+            n_frames = max(int(round(1.4 * float(fps))), int(round(out_dur * float(fps))))
+            out_dur = round(float(n_frames) / float(fps), 6)
+            n_samples = int(round(float(n_frames) * 48000.0 / float(fps)))
 
-            # 先构建 Track 1 对白 WAV，再用 RMS 能量包络实测人声起止时间给字幕精准对齐！
+            # 先构建精确采样数的 Track 1 对白 WAV，再用 RMS 能量包络+静音停顿实测人声起止给字幕精准对齐！
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
             if use_native_audio and v_info["has_audio"]:
                 if dialogue:
                     voice_count += 1
                 nat_vol = "" if dialogue else "volume=0.55,"
                 af_nat = (
+                    "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,"
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    "highpass=f=85,%sapad=whole_dur=%.3f,atrim=0:%.3f,"
-                    "afade=t=in:st=0:d=0.015,afade=t=out:st=%.3f:d=0.03"
-                ) % (nat_vol, out_dur, out_dur, max(0.0, out_dur - 0.03))
+                    "highpass=f=85,%sapad=whole_len=%d,atrim=end_sample=%d,"
+                    "afade=t=in:st=0:d=0.015,afade=t=out:st=%.4f:d=0.03"
+                ) % (trim_head, out_dur, nat_vol, n_samples, n_samples, max(0.0, out_dur - 0.03))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", "%.3f" % trim_head, "-t", "%.3f" % out_dur,
                     "-i", vpath, "-vn", "-af", af_nat, "-ar", "48000", "-ac", "2", seg_dlg,
                 ]
             elif apath:
@@ -681,29 +738,29 @@ def compose_episode_mp4(
                 af_dlg = (
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                     "highpass=f=95,acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
-                    "adelay=%d|%d,apad=whole_dur=%.3f,atrim=0:%.3f,"
-                    "afade=t=in:st=0:d=0.015,afade=t=out:st=%.3f:d=0.03"
-                ) % (delay_ms, delay_ms, out_dur, out_dur, max(0.0, out_dur - 0.03))
+                    "adelay=%d|%d,apad=whole_len=%d,atrim=end_sample=%d,"
+                    "afade=t=in:st=0:d=0.015,afade=t=out:st=%.4f:d=0.03"
+                ) % (delay_ms, delay_ms, n_samples, n_samples, max(0.0, out_dur - 0.03))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", apath, "-af", af_dlg, "-ar", "48000", "-ac", "2", seg_dlg,
                 ]
             elif keep_raw_audio and v_info["has_audio"]:
                 af_raw = (
+                    "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,"
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    "volume=0.20,apad=whole_dur=%.3f,atrim=0:%.3f,"
-                    "afade=t=in:st=0:d=0.03,afade=t=out:st=%.3f:d=0.03"
-                ) % (out_dur, out_dur, max(0.0, out_dur - 0.03))
+                    "volume=0.20,apad=whole_len=%d,atrim=end_sample=%d,"
+                    "afade=t=in:st=0:d=0.03,afade=t=out:st=%.4f:d=0.03"
+                ) % (trim_head, out_dur, n_samples, n_samples, max(0.0, out_dur - 0.03))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", "%.3f" % trim_head, "-t", "%.3f" % out_dur,
                     "-i", vpath, "-vn", "-af", af_raw, "-ar", "48000", "-ac", "2", seg_dlg,
                 ]
             else:
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-t", "%.3f" % out_dur,
-                    "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-af", "atrim=end_sample=%d" % n_samples,
                     "-ar", "48000", "-ac", "2", seg_dlg,
                 ]
             pa = subprocess.run(acmd, capture_output=True, text=True)
@@ -711,12 +768,14 @@ def compose_episode_mp4(
                 raise RuntimeError("镜头 %s 音轨构建失败：%s" % (clip.get("shot_no"), (pa.stderr or "")[:300]))
             seg_dlg_paths.append(seg_dlg)
 
-            # 满屏裁切（零黑边）→ 统一帧率 → 轻量电影调色 → yuv420p → RMS实测真同步分句字幕 → 语义转场淡入淡出
+            # 精确帧级裁剪 + PTS归零（消灭 -ss/-t 前置与 B帧 edit-list 造成的音画字幕漂移！）→ 满屏裁切 → 调色 → 语音停顿对齐字幕 → 转场
             vf_parts = [
+                "trim=start=%.6f:duration=%.6f" % (trim_head, out_dur),
+                "setpts=PTS-STARTPTS",
+                "fps=%d" % int(fps),
                 "scale=%d:%d:force_original_aspect_ratio=increase" % (w, h),
                 "crop=%d:%d" % (w, h),
                 "setsar=1",
-                "fps=%d" % int(fps),
             ]
             if enable_color_grade:
                 g_key = "flashback_desat" if clip.get("is_flashback") else str(clip.get("grade_preset") or "").strip()
@@ -735,18 +794,19 @@ def compose_episode_mp4(
             if dialogue:
                 ass_file = os.path.join(tmpdir, "sub_%04d.ass" % idx)
                 fb_start = voice_offset if (apath and voice_dur > 0) else 0.06
-                fb_end = min(out_dur - 0.04, (fb_start + voice_dur + 0.12) if (apath and voice_dur > 0) else max(0.8, out_dur - 0.08))
+                fb_end = min(out_dur - 0.04, (fb_start + voice_dur) if (apath and voice_dur > 0) else max(0.8, out_dur - 0.08))
+                pauses = []
                 if use_native_audio and v_info["has_audio"]:
-                    # 原生音画轨道含环境声，保底确保字幕从 0.06..0.25s 起显并持续覆盖到镜头末前 0.08s，绝不漏显/早消失
-                    d_st, d_ed = _detect_speech_bounds(seg_dlg, fb_start, fb_end)
+                    d_st, d_ed, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
                     sub_start = min(d_st, 0.25)
-                    sub_end = max(d_ed, min(out_dur - 0.06, max(sub_start + 1.4, out_dur - 0.12)))
+                    sub_end = max(d_ed, min(out_dur - 0.06, max(sub_start + 1.2, out_dur - 0.12)))
                 elif apath:
-                    sub_start, sub_end = _detect_speech_bounds(seg_dlg, fb_start, fb_end)
-                    sub_end = max(sub_end, min(out_dur - 0.06, sub_start + max(1.2, voice_dur)))
+                    # 严格信任实测纯人声起止（不再人为把 sub_end 拉长到尾静音导致分句切点整体滞后！）
+                    sub_start, sub_end, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
+                    sub_end = min(out_dur - 0.03, max(sub_end, sub_start + 0.55))
                 else:
                     sub_start, sub_end = fb_start, fb_end
-                _write_clip_ass(ass_file, dialogue, sub_start, sub_end, w, h)
+                _write_clip_ass(ass_file, dialogue, sub_start, sub_end, w, h, pauses=pauses)
                 esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
                 vf_parts.append("ass='%s'" % esc_ass)
                 sub_count += 1
@@ -758,17 +818,18 @@ def compose_episode_mp4(
             if is_scene_out or is_last_shot:
                 fade_d = (0.08 if clip.get("is_cliffhanger") else 0.35) if is_last_shot else 0.22
                 fade_st = max(0.0, out_dur - fade_d)
-                vf_parts.append("fade=t=out:st=%.3f:d=%.3f:color=black" % (fade_st, fade_d))
+                vf_parts.append("fade=t=out:st=%.4f:d=%.4f:color=black" % (fade_st, fade_d))
 
             vf_str = ",".join(vf_parts)
             seg_v = os.path.join(tmpdir, "seg_v_%04d.mp4" % idx)
             vcmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", "%.3f" % trim_head, "-t", "%.3f" % out_dur,
                 "-i", vpath,
                 "-vf", vf_str,
+                "-frames:v", str(n_frames),
                 "-an",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-bf", "0", "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
                 seg_v,
             ]
             pv = subprocess.run(vcmd, capture_output=True, text=True)

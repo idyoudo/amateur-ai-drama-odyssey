@@ -2671,57 +2671,68 @@ def batch_shots(project_id: int, body: dict):
         scene_last_frame = {}
         p_is_short = ((p.episode_seconds if p else 1800) or 1800) <= 300
         p_aspect = str(((p.delivery_spec or {}).get("master") if p else "") or ("9:16" if p_is_short else "16:9"))
-        img_size = "720*1280" if "9:16" in p_aspect else "1280*720"
+        # Wan 2.7 多图编辑要求像素落在 [768*768, 2048*2048]，1080*1920 保证严格 9:16 竖图不退化为 2048x2048 方图！
+        img_size = "1080*1920" if "9:16" in p_aspect else "1920*1080"
         portrait_keys = list(portraits.keys())
         for r in rows:
             if real_mode:
+                sc_key = (r.episode_id, r.scene_no)
                 cont = r.continuity or {}
                 loc_img = _project_location_image(p, cont.get("location_id") or "", cont.get("location") or "") if p else ""
-                char_refs = []
+                char_pairs = []  # list of (char_name, portrait_url)
+                seen_pu = set()
                 for cn in (r.characters or []):
                     m_cn = _pqc._match_char_name(cn, portrait_keys) if cn else ""
                     pu = portraits.get(cn) or (portraits.get(m_cn) if m_cn else "")
-                    if pu and pu not in char_refs:
-                        char_refs.append(pu)
-                sc_key = (r.episode_id, r.scene_no)
-                prev_ref = scene_last_frame.get(sc_key)
-                if not prev_ref:
-                    # 也从数据库查询同场上一镜是否已有尾帧/关键帧
-                    prev_row = s.scalars(select(jobs_db.Shot).where(
-                        jobs_db.Shot.project_id == project_id,
-                        jobs_db.Shot.episode_id == r.episode_id,
-                        jobs_db.Shot.scene_no == r.scene_no,
-                        jobs_db.Shot.shot_no < r.shot_no,
-                    ).order_by(jobs_db.Shot.shot_no.desc())).first()
-                    if prev_row:
-                        pcont = prev_row.continuity or {}
-                        cand_ref = pcont.get("extracted_tail_frame") or prev_row.image_key or ""
-                        if media_cache.is_media_url(cand_ref):
-                            prev_ref = cand_ref
+                    if pu and pu not in seen_pu:
+                        seen_pu.add(pu)
+                        char_pairs.append((cn, pu))
+
+                # 核心一致性铁律：
+                # 1) 始终将空镜场景母图 loc_img 置于图1（锁死河面宽度/大树/道具空间位置，绝不缩水成水沟或左右翻转）；
+                # 2) 出场角色净版定妆照置于图2..图3（每人唯一一张，绝不同时塞「含该角色的上一镜 + 该角色定妆照」诱发双胞胎分身！）；
+                # 3) 显式在提示词头部写入【图1/图2/图3多图强绑定】指令，符合 Wan 2.7 / Vidu / Seedream 官方多图语义对齐规范。
                 ordered_raw_refs = []
-                if prev_ref:
-                    # 镜 2..K：上一镜尾帧 + 说话主角 + 场景基准图（3 槽齐全不挤掉场景锚点）
-                    ordered_raw_refs.append(prev_ref)
-                    if char_refs:
-                        ordered_raw_refs.append(char_refs[0])
-                    if loc_img and loc_img not in ordered_raw_refs:
-                        ordered_raw_refs.append(loc_img)
-                    elif len(char_refs) > 1 and char_refs[1] not in ordered_raw_refs:
-                        ordered_raw_refs.append(char_refs[1])
-                else:
-                    # 镜 1：场景基准图 + 最多 2 位角色净图
-                    if loc_img:
-                        ordered_raw_refs.append(loc_img)
-                    for cr in char_refs[:2]:
-                        if cr not in ordered_raw_refs:
-                            ordered_raw_refs.append(cr)
-                refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:3]]
+                bind_clauses = []
+                if loc_img:
+                    ordered_raw_refs.append(loc_img)
+                    bind_clauses.append(
+                        "图1为固定空镜场景环境母图，必须严格保持图1的水面宽度、河岸地形、树木/建筑与陈设道具的相对空间布局及日光色温完全一致，严禁改变水面宽窄、严禁镜像翻转场景"
+                    )
+                for cn, pu in char_pairs[:2]:
+                    ordered_raw_refs.append(pu)
+                    idx_ref = len(ordered_raw_refs)
+                    bind_clauses.append("图%d为角色「%s」的唯一外貌与服装参考" % (idx_ref, cn))
+                if not loc_img:
+                    # 仅在完全没有空镜场景锚点时，才降级参考同场上一镜背景
+                    sc_key = (r.episode_id, r.scene_no)
+                    prev_ref = scene_last_frame.get(sc_key)
+                    if not prev_ref:
+                        prev_row = s.scalars(select(jobs_db.Shot).where(
+                            jobs_db.Shot.project_id == project_id,
+                            jobs_db.Shot.episode_id == r.episode_id,
+                            jobs_db.Shot.scene_no == r.scene_no,
+                            jobs_db.Shot.shot_no < r.shot_no,
+                        ).order_by(jobs_db.Shot.shot_no.desc())).first()
+                        if prev_row:
+                            pcont = prev_row.continuity or {}
+                            cand_ref = pcont.get("extracted_tail_frame") or prev_row.image_key or ""
+                            if media_cache.is_media_url(cand_ref):
+                                prev_ref = cand_ref
+                    if prev_ref and prev_ref not in ordered_raw_refs:
+                        ordered_raw_refs.insert(0, prev_ref)
+                        bind_clauses.insert(0, "图1为同场上一镜环境背景参考，保持空间与光线连续")
+
+                if ordered_raw_refs:
+                    bind_clauses.append("画面中每个指定角色仅允许出现一次，严禁克隆分身或凭空新增多余人物")
+                refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:4]]
                 try:
-                    safe_prompt = _apply_safety_prompt(
+                    base_safe = _apply_safety_prompt(
                         r.prompt or ("镜头 %d" % r.shot_no),
                         characters=r.characters or [],
                         character_bibles=bibles,
                     )
+                    safe_prompt = ("【多图参考强锁定：%s。】%s" % ("；".join(bind_clauses), base_safe)) if bind_clauses else base_safe
                     sub = img_ad.submit({"prompt": safe_prompt,
                                          "reference_images": refs, "n": 1, "size": img_size})
                     raw_url = str(sub.get("url") or "").strip()
@@ -6417,7 +6428,7 @@ def generate_location_anchors(project_id: int, body: dict = None):
         raw_aspect_loc = str((p.delivery_spec or {}).get("master") or ("9:16" if is_short_loc else "16:9"))
         is_vert_loc = "9:16" in raw_aspect_loc
         loc_aspect_label = "9:16 竖构图" if is_vert_loc else ("%s 横构图" % raw_aspect_loc)
-        loc_size = "720*1280" if is_vert_loc else "1280*720"
+        loc_size = "1080*1920" if is_vert_loc else "1920*1080"
         generated = 0
         for loc in locs:
             if not isinstance(loc, dict):
