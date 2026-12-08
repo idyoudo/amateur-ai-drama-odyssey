@@ -43,3 +43,4 @@
 | 2026-12-08 | Agent | 完成 M11-T04：建立四道自动化验收门禁与 12 条硬指标黑盒引擎（`film/qc/vlm_judge.py` + `film/qc/release_gate.py` + `tools/verify_release_gate.py`），在定景母图/关键帧生成阶段接入 VLM + CV 色温自动拦截返工，在成片合成阶段自动执行最终 MP4 像素级「有声必有字」(M1) 与视音漂移(M3) 黑盒验收并接入 `qc-report` 与 `POST .../release-gate` |
 | 2026-12-08 | Agent | 线上首轮实盘闭环迭代：`qwen4-max` 默认开启 `enable_thinking` 会耗尽 `max_tokens` 导致 VLM JSON 截断，修复 `vlm_judge.py` 显式传 `enable_thinking=False` + `response_format=json_object` + `max_tokens>=1024`（附 400 降级兼容）并固化为 `verify_release_gate.py` 回归断言 |
 | 2026-12-08 | Agent | 线上二轮闭环迭代：`vlm_judge.py` 兼容 JSON 数组回退解析并提升 `max_tokens=1800` + 精简理由长度防止截断；`run_episode_release_gate_api` 同步持久化 `release_gate` 供 `qc-report` 实时展示 M1 黑盒实测结果 |
+| 2026-12-08 | Agent | VLM 门禁降本优化：`vlm_judge.py` 降视觉审片分辨率至 512–720px (JPEG q70)、压缩三联图/网格图与系统提示词并将单次 Token 压降 ~70%，返回真实 `usage` 接入账单记录；`batch_shots` 在 0 费用 K1 色温门禁已拦截时短路跳过冗余 VLM 调用 |

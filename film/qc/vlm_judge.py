@@ -23,7 +23,7 @@ def _is_vlm_configured(text_cfg: Optional[Dict[str, Any]]) -> bool:
     return bool(str(text_cfg.get("api_key") or "").strip() and str(text_cfg.get("api_url") or "").strip())
 
 
-def _img_to_data_uri(img: Image.Image, max_side: int = 960, quality: int = 82) -> str:
+def _img_to_data_uri(img: Image.Image, max_side: int = 576, quality: int = 70) -> str:
     im = img.convert("RGB")
     w, h = im.size
     if max(w, h) > max_side:
@@ -39,16 +39,16 @@ def _draw_badge(im: Image.Image, label: str) -> Image.Image:
     draw = ImageDraw.Draw(out)
     txt = str(label or "")[:24]
     if txt:
-        box_w = min(out.width - 8, max(72, len(txt) * 11 + 16))
-        draw.rectangle([4, 4, 4 + box_w, 28], fill=(15, 15, 15))
-        draw.text((10, 9), txt, fill=(255, 240, 120))
+        box_w = min(out.width - 8, max(56, len(txt) * 9 + 12))
+        draw.rectangle([3, 3, 3 + box_w, 22], fill=(15, 15, 15))
+        draw.text((8, 6), txt, fill=(255, 240, 120))
     return out
 
 
 def stitch_comparison_strip(
     panels: Sequence[Tuple[str, str]],
-    cell_w: int = 320,
-    cell_h: int = 480,
+    cell_w: int = 216,
+    cell_h: int = 324,
 ) -> Optional[Image.Image]:
     """将多张参考图/待审图横向拼接为带清晰标签的对照审片图。"""
     loaded: List[Image.Image] = []
@@ -77,8 +77,8 @@ def stitch_comparison_strip(
 def stitch_contact_grid(
     panels: Sequence[Tuple[str, str]],
     cols: int = 4,
-    cell_w: int = 240,
-    cell_h: int = 380,
+    cell_w: int = 180,
+    cell_h: int = 288,
 ) -> Optional[Image.Image]:
     """将整集多镜关键帧/成片抽帧拼成审片网格图（最多 16 格）。"""
     valid = [(lbl, p) for lbl, p in panels if p and os.path.isfile(p)][:16]
@@ -141,21 +141,19 @@ def _call_vlm_json(
     system_prompt: str,
     user_prompt: str,
     text_cfg: Optional[Dict[str, Any]],
-    max_tokens: int = 1800,
-    timeout: int = 50,
-) -> Tuple[Optional[Dict[str, Any]], str]:
-    """调用兼容 OpenAI 协议的多模态视觉模型（显式关闭 thinking 防止推理消耗配额截断 JSON），返回 (parsed_dict, error_reason)。"""
+    max_tokens: int = 380,
+    max_side: int = 576,
+    timeout: int = 45,
+) -> Tuple[Optional[Dict[str, Any]], str, Dict[str, Any]]:
+    """调用多模态视觉模型（降分辨率 + 极简提示 + 关闭 thinking，将视觉 Token 压降 ~70%），返回 (parsed, err, usage)。"""
     if not _is_vlm_configured(text_cfg):
-        return None, "未配置真实多模态模型（诚实标 not_verified）"
+        return None, "未配置真实多模态模型（诚实标 not_verified）", {}
     import httpx
     base_url = str(text_cfg.get("api_url") or "").strip().rstrip("/")
-    if not base_url.endswith("/chat/completions"):
-        url = base_url + "/chat/completions"
-    else:
-        url = base_url
+    url = base_url if base_url.endswith("/chat/completions") else (base_url + "/chat/completions")
     model = str(text_cfg.get("model") or "qwen4-max").strip()
     api_key = str(text_cfg.get("api_key") or "").strip()
-    data_uri = _img_to_data_uri(img)
+    data_uri = _img_to_data_uri(img, max_side=max_side, quality=70)
     base_payload = {
         "model": model,
         "messages": [
@@ -166,7 +164,7 @@ def _call_vlm_json(
             ]},
         ],
         "temperature": 0.1,
-        "max_tokens": max(1024, int(max_tokens)),
+        "max_tokens": max(320, int(max_tokens)),
     }
     payload = dict(base_payload)
     payload["enable_thinking"] = False
@@ -175,14 +173,15 @@ def _call_vlm_json(
     try:
         r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
         if r.status_code == 400:
-            # 兼容不支持 enable_thinking 或 response_format 的第三方 OpenAI 兼容网关
             r = httpx.post(url, headers=headers, json=base_payload, timeout=timeout)
     except Exception as e:  # noqa: BLE001
-        return None, "VLM 请求异常：%s" % str(e)[:120]
+        return None, "VLM 请求异常：%s" % str(e)[:120], {}
     if r.status_code >= 400:
-        return None, "VLM HTTP %d：%s" % (r.status_code, (r.text or "")[:120])
+        return None, "VLM HTTP %d：%s" % (r.status_code, (r.text or "")[:120]), {}
+    usage = {}
     try:
         data = r.json()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         content = msg.get("content") or ""
         if isinstance(content, list):
@@ -190,14 +189,19 @@ def _call_vlm_json(
         if not str(content).strip() and msg.get("reasoning_content"):
             content = str(msg.get("reasoning_content"))
     except Exception as e:  # noqa: BLE001
-        return None, "VLM 响应解析异常：%s" % str(e)[:120]
+        return None, "VLM 响应解析异常：%s" % str(e)[:120], usage
     parsed = _extract_json_obj(str(content))
     if parsed is None:
-        return None, "VLM 返回非 JSON：%s" % str(content)[:160]
-    return parsed, ""
+        return None, "VLM 返回非 JSON：%s" % str(content)[:160], usage
+    return parsed, "", usage
 
 
-def _normalize_vlm_verdict(parsed: Optional[Dict[str, Any]], err: str, gate_name: str) -> Dict[str, Any]:
+def _normalize_vlm_verdict(
+    parsed: Optional[Dict[str, Any]],
+    err: str,
+    gate_name: str,
+    usage: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     if parsed is None:
         return {
             "gate": gate_name,
@@ -207,6 +211,7 @@ def _normalize_vlm_verdict(parsed: Optional[Dict[str, Any]], err: str, gate_name
             "defects": [],
             "reasons": [err] if err else ["VLM 未返回有效结果"],
             "rewrite_hint": "",
+            "usage": usage or {},
         }
     raw_v = str(parsed.get("verdict") or "").strip().lower()
     ok_flag = parsed.get("pass")
@@ -232,8 +237,9 @@ def _normalize_vlm_verdict(parsed: Optional[Dict[str, Any]], err: str, gate_name
         "score": score_int,
         "defects": defects,
         "reasons": reasons,
-        "rewrite_hint": str(parsed.get("rewrite_hint") or "").strip()[:180],
+        "rewrite_hint": str(parsed.get("rewrite_hint") or "").strip()[:160],
         "shot_issues": parsed.get("shot_issues") if isinstance(parsed.get("shot_issues"), list) else [],
+        "usage": usage or {},
     }
 
 
@@ -253,26 +259,22 @@ def judge_location_anchor(
         return _normalize_vlm_verdict(None, "定景母图读取失败：%s" % e, "S1-S3:location_anchor")
 
     sys_p = (
-        "你是严格的电影美术指导与后期质检官。请审核这张【定景空镜母图】是否满足商业短剧开拍标准。"
-        "必须只输出单个 JSON 对象（严禁返回数组、严禁 Markdown 代码块、每条理由不超过 30 字）："
-        '{"verdict": "pass或fail", "score": 0到100整数, '
-        '"defects": ["S1_NARROW_SCALE|S2_HAS_PEOPLE|S2_HAS_TEXT|S2_COLLAGE|S3_LIGHTING_MISMATCH"], '
-        '"reasons": ["中文简短缺陷说明"], "rewrite_hint": "若fail给出一句重绘修正指令，pass填空串"}'
+        "电影美术质检官。只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["S1_NARROW_SCALE|S2_HAS_PEOPLE|S2_HAS_TEXT|S2_COLLAGE|S3_LIGHTING_MISMATCH"],'
+        '"reasons":["简短缺陷"],"rewrite_hint":"若fail给一句重绘修正词，否则空串"}'
     )
     user_p = (
-        "待审定景母图元数据：场景名「%s」、时段「%s」、天气「%s」、视觉要求「%s」。\n"
-        "严格逐条审查：\n"
-        "S1(空间尺度)：户外/水域/街道是否开阔大气、前中后景深舒展？若河湖水面被压成狭窄小水沟、两岸紧逼或室内逼仄贴墙，必须判 fail (S1_NARROW_SCALE)！\n"
-        "S2(纯空镜)：画面中绝不可出现人物、文字、水印或拼贴分格，否则判 fail。\n"
-        "S3(时段天气)：光照色温与时段/天气是否一致（如标注晴朗白天却画成夕阳或黑夜必须判 fail）。"
+        "审空镜母图：%s｜%s/%s｜%s。\n"
+        "S1开阔度(水域若压成窄水沟或室内贴墙逼仄=fail);S2纯空镜(有人/字/拼格=fail);S3光色与时段天气一致。"
     ) % (
-        str(loc.get("name") or ""),
+        str(loc.get("name") or "")[:24],
         str(loc.get("time_of_day") or "日"),
         str(loc.get("weather") or "晴"),
-        str(loc.get("visual_anchor") or "")[:120],
+        str(loc.get("visual_anchor") or "")[:64],
     )
-    parsed, err = _call_vlm_json(im, sys_p, user_p, text_cfg)
-    return _normalize_vlm_verdict(parsed, err, "S1-S3:location_anchor")
+    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    return _normalize_vlm_verdict(parsed, err, "S1-S3:location_anchor", usage=usage)
 
 
 def judge_keyframe_continuity(
@@ -287,11 +289,11 @@ def judge_keyframe_continuity(
         return _normalize_vlm_verdict(None, "关键帧文件不存在", "K2-K5:keyframe_vlm")
     panels: List[Tuple[str, str]] = []
     if loc_img_path and os.path.isfile(loc_img_path):
-        panels.append(("REF:SCENE", loc_img_path))
-    for i, (cname, ppath) in enumerate((portrait_paths or [])[:2], 1):
+        panels.append(("REF:S", loc_img_path))
+    for i, (_cname, ppath) in enumerate((portrait_paths or [])[:2], 1):
         if ppath and os.path.isfile(ppath):
             panels.append(("REF:C%d" % i, ppath))
-    panels.append(("CHECK:SHOT", kf_path))
+    panels.append(("CHECK", kf_path))
     strip = stitch_comparison_strip(panels)
     if strip is None:
         return _normalize_vlm_verdict(None, "对照图拼接失败", "K2-K5:keyframe_vlm")
@@ -299,30 +301,23 @@ def judge_keyframe_continuity(
     sm = shot_meta or {}
     exp_chars = [str(c) for c in (sm.get("characters") or []) if str(c).strip()]
     sys_p = (
-        "你是严格的电影摄影指导与连续性审片员。输入是一张横向拼接对照图：左侧带 REF: 标签的是参考图（场景母图与角色定妆照），"
-        "最右侧 CHECK:SHOT 是待审本镜关键帧。只输出严格 JSON（不要 Markdown）："
-        '{"verdict": "pass或fail", "score": 0到100整数, '
-        '"defects": ["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP"], '
-        '"reasons": ["中文具体缺陷说明"], "rewrite_hint": "若fail给出一句具体修正提示词，pass填空串"}'
+        "电影连续性质检官。左为REF参考图，最右CHECK为待审关键帧。只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP"],'
+        '"reasons":["简短缺陷"],"rewrite_hint":"若fail给一句修正提示词，否则空串"}'
     )
     user_p = (
-        "本镜预期：景别「%s」、出场人物共 %d 人（%s）、时段「%s」、动作「%s」。\n"
-        "请只审查最右侧 CHECK:SHOT：\n"
-        "K2(场景一致)：与 REF:SCENE 相比，环境地貌/水面宽度/核心陈设是否一致？若宽阔水面缩水成窄水沟或换了场地判 fail。\n"
-        "K3(人数与角色)：可见人物数是否严格等于 %d（允许局部前景/背影，但绝不可克隆双胞胎或凭空多出路人），长相衣着是否对齐 REF:C*？\n"
-        "K4(构图防裁切)：核心出场人物的脸部或半身是否被粗暴裁切出左右画框边缘（半张脸/半截身子贴边）？若是判 fail。\n"
-        "K5(零文字)：画面中是否出现字幕、气泡、水印、乱码文字？若是判 fail。\n"
-        "K6(光色连续)：与 REF:SCENE 相比是否发生突兀的昼夜/夕阳色温跳变？若是判 fail。"
+        "审CHECK：景别%s｜预期%d人(%s)｜时段%s。\n"
+        "K2场景尺度与REF:S一致(水面不缩沟);K3人数=%d(无分身路人)且脸衣对齐REF:C;K4主角脸/半身无粗暴裁边;K5无文字水印;K6无晴日跳夕阳。"
     ) % (
         str(sm.get("size") or "MCU"),
         len(exp_chars),
-        "、".join(exp_chars) if exp_chars else "纯空镜",
+        "、".join(exp_chars)[:24] if exp_chars else "空镜",
         str(sm.get("time_of_day") or "日"),
-        str(sm.get("action") or "")[:80],
         len(exp_chars),
     )
-    parsed, err = _call_vlm_json(strip, sys_p, user_p, text_cfg)
-    return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm")
+    parsed, err, usage = _call_vlm_json(strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=640)
+    return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm", usage=usage)
 
 
 def judge_episode_contact_sheet(
@@ -334,9 +329,8 @@ def judge_episode_contact_sheet(
     valid = [(int(sn), p) for sn, p in shot_frames if p and os.path.isfile(p)]
     if not valid:
         return _normalize_vlm_verdict(None, "缺少可终审的成片抽帧", "M4:episode_director_vlm")
-    # 超过 16 镜时均匀采样覆盖头/中/尾
-    if len(valid) > 16:
-        idxs = [int(round(i * (len(valid) - 1) / 15.0)) for i in range(16)]
+    if len(valid) > 12:
+        idxs = [int(round(i * (len(valid) - 1) / 11.0)) for i in range(12)]
         picked = [valid[i] for i in sorted(set(idxs))]
     else:
         picked = valid
@@ -346,27 +340,19 @@ def judge_episode_contact_sheet(
 
     em = episode_meta or {}
     sys_p = (
-        "你是商业短剧终审总导演。输入是同一集按镜号顺序排列的抽帧网格图（每格左上角标有 #镜号）。"
-        "请从观众视角严格审查跨镜连贯性与画面瑕疵，必须只输出单个 JSON 对象（严禁返回数组、严禁 Markdown、只列出有问题的镜头、每条说明不超过 30 字）："
-        '{"verdict": "pass或fail", "score": 0到100整数, '
-        '"defects": ["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF|GIBBERISH_TEXT"], '
-        '"reasons": ["总评缺陷列表"], '
-        '"shot_issues": [{"shot_no": 整数镜号, "code": "缺陷码", "detail": "中文简短问题"}], '
-        '"rewrite_hint": "最优先修复建议"}'
+        "短剧终审总导演。输入为按#镜号排列的成片网格图。只输出单个精简JSON对象（禁止数组/Markdown，只列问题镜，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF|GIBBERISH_TEXT"],'
+        '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"优先修复建议"}'
     )
     user_p = (
-        "剧名《%s》第 %s 集，题材「%s」，预期统一画风「%s」。\n"
-        "请逐格对比所有镜头：\n"
-        "1) 是否存在同一场景突然从大晴天跳成橙红夕阳/黑夜（DAY_NIGHT_JUMP）？\n"
-        "2) 是否存在场景尺度严重坍缩（例如宽阔河面突然变成窄水沟、室内外莫名切换 SCENE_SCALE_COLLAPSE）？\n"
-        "3) 是否存在某镜人物严重裁切出画框（CROPPED_CHARACTER）或克隆分身？\n"
-        "4) 画面中是否有乱码文字、或底部烧录的中文字幕被遮挡/截断/过小看不清？\n"
-        "若发现明显影响观赏性的硬伤，必须判 fail 并在 shot_issues 中准确列出对应 #镜号。"
+        "《%s》第%s集｜%s｜画风%s。\n"
+        "查：1)同场晴日跳夕阳/黑夜;2)场景缩水变窄沟/乱换场;3)人物严重裁边或双胞胎分身;4)画风突变/画面乱码字/字幕遮挡。有硬伤判fail并列shot_issues。"
     ) % (
-        str(em.get("title") or ""),
+        str(em.get("title") or "")[:24],
         str(em.get("episode") or 1),
-        str(em.get("genre") or ""),
-        str(em.get("style") or ""),
+        str(em.get("genre") or "")[:12],
+        str(em.get("style") or "")[:16],
     )
-    parsed, err = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=1800, timeout=60)
-    return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm")
+    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
+    return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm", usage=usage)

@@ -2851,14 +2851,14 @@ def batch_shots(project_id: int, body: dict):
                             r.continuity = dict(cont)
                             flag_modified(r, "continuity")
                             raise RuntimeError("关键帧 Tier-1 QC 拦截：%s" % "；".join(kf_qc.get("reasons") or []))
-                        # 门禁 2-K1（0费用 CV 色温漂移）+ 门禁 2-K2..K5（VLM 三联对照审片）
+                        # 门禁 2-K1（0费用 CV 色温漂移）+ 门禁 2-K2..K5（VLM 三联对照审片；若 0 费用 K1 已拦截则短路省去一次 VLM 调用）
                         retry_hints = []
                         if local_loc_anchor and not bool(cont.get("is_flashback")):
                             cd_qc = _rg.check_frame_color_against_anchor(local_kf, local_loc_anchor)
                             cont["color_drift_qc"] = cd_qc
                             if cd_qc.get("verdict") == "fail":
                                 retry_hints.append("严格锁定图1同一时段与光色色温，严禁跳成夕阳或改变明暗")
-                        if enable_vlm_gate and text_cfg_kf:
+                        if enable_vlm_gate and text_cfg_kf and not (retry_hints and _kf_att == 0):
                             vlm_qc = _vlm_j.judge_keyframe_continuity(
                                 local_kf,
                                 loc_img_path=local_loc_anchor or "",
@@ -2872,6 +2872,10 @@ def batch_shots(project_id: int, body: dict):
                                 text_cfg=text_cfg_kf,
                             )
                             cont["keyframe_vlm_qc"] = vlm_qc
+                            if vlm_qc.get("usage"):
+                                _record_usage(s, "text", "vlm_gate_keyframe", text_cfg_kf.get("model", ""),
+                                              project_id=project_id, episode_id=r.episode_id,
+                                              usage=vlm_qc.get("usage"))
                             if vlm_qc.get("verdict") == "fail":
                                 hint = vlm_qc.get("rewrite_hint") or ("；".join(vlm_qc.get("reasons") or []))
                                 if hint:
@@ -6989,6 +6993,9 @@ def generate_location_anchors(project_id: int, body: dict = None):
                         break
                     t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=raw_aspect_loc)
                     vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
+                    if isinstance(vlm_loc_res, dict) and vlm_loc_res.get("usage") and text_cfg_loc:
+                        _record_usage(s, "text", "vlm_gate_location", text_cfg_loc.get("model", ""),
+                                      project_id=project_id, usage=vlm_loc_res.get("usage"))
                     loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
                     if _loc_att == 0 and (t1_loc.get("verdict") == "fail" or vlm_loc_res.get("verdict") == "fail"):
                         hint = vlm_loc_res.get("rewrite_hint") or ("；".join((vlm_loc_res.get("reasons") or []) + (t1_loc.get("reasons") or [])))
