@@ -65,6 +65,15 @@ check("音频驱动视频提示词含口型/肢体互动/对手反应", all(k in
 check("书稿旁白腔精准命中阻断", acting.detect_book_reading_dialogue("此时此刻，他心里暗想在这个神秘的世界里命运的齿轮开始转动") is not None)
 check("短剧口语交锋放行", acting.detect_book_reading_dialogue("你碎得掉纸，碎不掉我额头这道疤。") is None)
 
+# 4b. 成年大叔的 flaw_contrast 提到「小孩」绝不被误判为男童音（真实线上 6 号项目实测防回归）
+uncle_v = acting.pick_distinct_voice({
+    "name": "张叔",
+    "archetype": "嘴上嫌弃心里疼娃的镇上钓鱼老炮",
+    "appearance": "四十五岁中年男人，国字脸络腮胡茬，皮肤黝黑",
+    "flaw_contrast": "全套碳素装备空军一上午，被竹竿小孩碾压；嘴硬心软",
+}, used_voices=["longjielidou"])
+check("45岁大叔即使flaw_contrast含小孩也必选大叔音而非男童音", uncle_v == "longlaotie", "got=" + str(uncle_v))
+
 qc_bad = preflight_qc.run_preflight_qc(
     project_meta={"visual_constitution": {"style_key": "guoman_3d", "anti_celebrity": True}},
     characters=[{"name": "林沉", "voice_key": "longjielidou", "source_meta": {"portrait_url": "/media/image/a.png"}}],

@@ -155,23 +155,30 @@ def pick_distinct_voice(char_info: Dict[str, Any], used_voices: Optional[List[st
     valid_keys = {v["voice_key"] for v in VOICE_ARCHETYPE_POOL}
 
     explicit_gender = str(char_info.get("gender") or "").strip().lower()
+    # 人口学身份（性别/年龄/童声）仅从「自身属性字段」判定，绝不把描述与对手关系的 flaw_contrast/obsession 混入（防「被小孩碾压」把 45 岁大叔错判为男童！）
+    self_probe = " ".join(str(char_info.get(k) or "") for k in ("name", "appearance", "age", "archetype"))
+    self_probe = _RELATIONAL_FEMALE_NOISE_RE.sub("", _RELATIONAL_MALE_NOISE_RE.sub("", self_probe))
     probe_raw = " ".join(str(char_info.get(k) or "") for k in (
-        "name", "archetype", "appearance", "speech_style", "flaw_contrast", "obsession"
+        "name", "archetype", "appearance", "speech_style"
     ))
     probe = _RELATIONAL_FEMALE_NOISE_RE.sub("", _RELATIONAL_MALE_NOISE_RE.sub("", probe_raw))
 
     is_female = (
         explicit_gender in ("female", "f", "女", "女性")
-        or any(w in probe for w in ("女性", "女童", "小女孩", "女孩", "少女", "女主", "女强人", "阿姨", "母亲", "妈妈", "小姐", "女士", "姑姑", "奶奶", "姐妹", "双马尾", "长发女"))
+        or any(w in self_probe for w in ("女性", "女童", "小女孩", "女孩", "少女", "女主", "女强人", "阿姨", "母亲", "妈妈", "小姐", "女士", "姑姑", "奶奶", "姐妹", "双马尾", "长发女"))
     )
     is_male_explicit = (
         explicit_gender in ("male", "m", "男", "男性")
-        or any(w in probe for w in ("男性", "男童", "小男孩", "男孩", "少年", "男主", "大叔", "叔叔", "大汉", "糙汉", "父亲", "爸爸", "爷爷", "老板"))
+        or any(w in self_probe for w in ("男性", "男童", "小男孩", "男孩", "少年", "男主", "大叔", "叔叔", "大汉", "糙汉", "父亲", "爸爸", "爷爷", "老板", "中年男人", "胡茬"))
     )
-    is_child_age = any(w in probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "儿童", "小孩", "孩子", "小学生", "顽童"))
-    # 关键修复（E4）：先判性别再判童龄，11 岁女孩走清澈女声/少女，绝不再错配男童！
-    is_boy = (not is_female) and (
-        any(w in probe for w in ("男童", "小男孩", "男孩", "少年", "顽童"))
+    is_adult = (
+        any(w in self_probe for w in ("中年", "大叔", "叔叔", "老炮", "胡茬", "长者", "父亲", "爸爸", "爷爷", "母亲", "妈妈", "阿姨", "老板", "总裁", "教授", "导师", "青年", "成年"))
+        or bool(re.search(r"(?:[2-8]\d|二十|三十|四十|五十|六十|七十)\s*(?:多)?岁", self_probe))
+    )
+    is_child_age = (not is_adult) and any(w in self_probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "七岁", "八岁", "九岁", "十岁", "儿童", "小孩", "孩子", "小学生", "顽童"))
+    # 关键修复（E4+声线防污染）：先判成年与性别再判童龄，45 岁大叔绝不因 flaw_contrast 提了一句「小孩」被误配男童音！
+    is_boy = (not is_female) and (not is_adult) and (
+        any(w in self_probe for w in ("男童", "小男孩", "男孩", "少年", "顽童"))
         or (is_child_age and (is_male_explicit or not is_female))
     )
 
