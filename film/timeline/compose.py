@@ -865,11 +865,11 @@ def compose_episode_mp4(
                 mix_labels.append("[%d:a]" % idx_map["sfx"])
             fc_parts.append(
                 "%samix=inputs=%d:duration=first:dropout_transition=0:normalize=0,"
-                "loudnorm=I=-16:TP=-1.5:LRA=11[aout]" % ("".join(mix_labels), len(mix_labels))
+                "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.82:attack=5:release=50:level=disabled[aout]" % ("".join(mix_labels), len(mix_labels))
             )
             mcmd += ["-filter_complex", ";".join(fc_parts), "-map", "0:v:0", "-map", "[aout]"]
         else:
-            mcmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+            mcmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.82:attack=5:release=50:level=disabled"]
 
         mcmd += [
             "-c:v", "copy",
