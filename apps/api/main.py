@@ -2100,16 +2100,22 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
     by_name = {c.name: c for c in existing}
     used_voices = [c.voice_key for c in existing if c.voice_key and c.voice_key != "v1"]
     _BAD_NAMES = {"主角", "配角", "旁白", "画外音", "路人", "群众"}
-    for ec in extracted_chars:
+    # 读取项目梗概与原著正文前 2500 字作为角色年龄/性别/衣着自动推断上下文，防止 LLM 漏写 characters 时全员撞双胞胎模板
+    p_ctx_row = s.get(jobs_db.Project, project_id)
+    ctx_parts = [str(p_ctx_row.logline or "")] if p_ctx_row else []
+    nid_ctx = ((p_ctx_row.source_meta or {}).get("novel_id")) if p_ctx_row else None
+    if nid_ctx:
+        nov_ctx = s.get(jobs_db.Novel, nid_ctx)
+        if nov_ctx and nov_ctx.text:
+            ctx_parts.append(str(nov_ctx.text)[:2500])
+    proj_context_text = "\n".join(x for x in ctx_parts if x)
+
+    for slot_i, ec in enumerate(extracted_chars):
         name = str(ec.get("name") or "").strip()[:64]
         if not name or name in _BAD_NAMES:
             continue
         cur = by_name.get(name)
-        if cur and cur.voice_key and cur.voice_key not in ("", "v1"):
-            voice = cur.voice_key
-        else:
-            voice = acting_mod.pick_distinct_voice(ec, used_voices=used_voices)
-            used_voices.append(voice)
+        inferred = m3ch.infer_character_traits(name, context_text=proj_context_text, slot_index=slot_i)
         cur_meta = dict(cur.source_meta or {}) if cur else {}
         old_bib = cur_meta.get("bible") or {}
         old_vis = old_bib.get("visual") or {}
@@ -2129,16 +2135,29 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
             cos_raw = str(old_vis.get("costume") or "").strip()
         if not prop_raw or "标志性随身物件" in prop_raw:
             prop_raw = str(old_vis.get("signature_prop") or "").strip()
+        arch_raw = str(ec.get("archetype") or old_per.get("archetype") or "").strip()
+        if arch_raw in ("", "核心角色"):
+            arch_raw = inferred["archetype"]
         bib = m3ch.build_character_bible(
             name,
-            archetype=str(ec.get("archetype") or old_per.get("archetype") or "核心角色"),
-            flaw_contrast=str(ec.get("flaw_contrast") or old_per.get("flaw_contrast") or "外冷内热"),
-            obsession=str(ec.get("obsession") or old_per.get("obsession") or "突破困境"),
-            speech_style=str(ec.get("speech_style") or old_per.get("speech_style") or "短句有锋芒"),
-            appearance=app_raw,
-            costume=cos_raw,
-            signature_prop=prop_raw,
+            archetype=arch_raw,
+            flaw_contrast=str(ec.get("flaw_contrast") or old_per.get("flaw_contrast") or "表面温和克制，实则执念清晰"),
+            obsession=str(ec.get("obsession") or old_per.get("obsession") or "完成本集核心目标"),
+            speech_style=str(ec.get("speech_style") or old_per.get("speech_style") or "自然口语短句、情绪鲜明"),
+            appearance=app_raw or None,
+            costume=cos_raw or None,
+            signature_prop=prop_raw or None,
+            context_text=proj_context_text,
+            slot_index=slot_i,
         )
+        if cur and cur.voice_key and cur.voice_key not in ("", "v1"):
+            voice = cur.voice_key
+        else:
+            ec_enriched = dict(ec)
+            ec_enriched.setdefault("archetype", bib["persona"]["archetype"])
+            ec_enriched.setdefault("appearance", bib["visual"]["appearance"])
+            voice = acting_mod.pick_distinct_voice(ec_enriched, used_voices=used_voices)
+            used_voices.append(voice)
         if cur is None:
             s.add(jobs_db.Character(
                 project_id=project_id, name=name, voice_key=voice,

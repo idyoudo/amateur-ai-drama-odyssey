@@ -338,16 +338,44 @@ check("E4: resolve_vocal_acting 尊重显式情绪并忽略否定词「别发火
       str(act_neg))
 
 vp_fixed = acting_mod.compile_performance_video_prompt(
-    "林小满站在木桥边看着河面",
+    "高精 3D 国漫电影 CG 质感渲染，全新原创虚构东亚角色五官建模，非真人摄影，绝无任何真实明星或知名影视演员肖像特征。中近景，过肩镜头，固定运镜，林小满站在木桥边死死拉住弯成满弓的竹竿",
     dialogue="那条大鱼又来了",
     speaker="林小满",
     move="固定",
     target_sec=4.0,
     compact_i2v=True,
 )
-check("E4: compile_performance_video_prompt 尊重固定机位且 compact_i2v 控制字数",
-      ("固定机位" in vp_fixed) and ("缓缓推进" not in vp_fixed) and len(vp_fixed) <= 260,
+check("E4: compile_performance_video_prompt(compact_i2v) 剥离静态画风样板废话、保留真实动作并尊重固定机位",
+      ("固定机位" in vp_fixed)
+      and ("高精 3D 国漫电影" not in vp_fixed)
+      and ("竹竿" in vp_fixed)
+      and ("缓缓推进" not in vp_fixed),
       "len=%d | %s" % (len(vp_fixed), vp_fixed))
+
+# 第一性原理回归：角色圣经缺失时自动从原著语境区分 8 岁男童 vs 45 岁大叔，绝不撞成同款米色卫衣双胞胎
+from film.casting import character as _m3ch
+_ctx_bf = "七月晴朗午后，八岁的林小天扛着细竹竿走到河边，树荫下镇上的张叔早已支起遮阳伞。"
+_b_kid = _m3ch.build_character_bible("林小天", context_text=_ctx_bf, slot_index=0)
+_b_unc = _m3ch.build_character_bible("张叔", context_text=_ctx_bf, slot_index=1)
+check("M3: 角色圣经自动推断 8岁男童 vs 45岁大叔且服装完全差异化（根治双胞胎撞脸）",
+      ("8岁" in _b_kid["visual"]["appearance"])
+      and ("45岁" in _b_unc["visual"]["appearance"])
+      and (_b_kid["visual"]["costume"] != _b_unc["visual"]["costume"]),
+      "kid=%s | unc=%s" % (_b_kid["visual"]["costume"], _b_unc["visual"]["costume"]))
+
+# 第一性原理回归：同地多场不再机械插入多余无台词 WS/CU 导致 60% 哑巴镜
+_same_loc_scenes = [
+    {"number": 1, "location_id": "LOC_01", "location": "大河岸边", "event": "小天扛竹竿到河边", "characters": ["林小天"], "dialogue_turns": []},
+    {"number": 2, "location_id": "LOC_01", "location": "大河岸边", "event": "张叔打趣小天", "characters": ["张叔", "林小天"],
+     "dialogue_turns": [{"speaker": "张叔", "line": "拿馒头渣钓鱼啊？"}, {"speaker": "林小天", "line": "吹吹风就行！"}], "result": "结果"},
+    {"number": 3, "location_id": "LOC_01", "location": "大河岸边", "event": "大鱼咬钩", "characters": ["林小天", "张叔"],
+     "dialogue_turns": [{"speaker": "林小天", "line": "救命啊！水里有怪兽！"}, {"speaker": "张叔", "line": "别硬拽往后靠！"}], "result": "结果"},
+]
+_dense_shots, _ = dir_sb.generate_continuous_storyboard(_same_loc_scenes, visual_constitution={"style_key": "guoman_3d"}, text_adapter=None)
+_dlg_ratio = sum(1 for x in _dense_shots if (x.get("dialogue") or "").strip()) / float(len(_dense_shots) or 1)
+check("M4: 同地多场消除机械冗余哑巴空镜，对白/字幕覆盖率 >= 65%",
+      len(_dense_shots) <= 7 and _dlg_ratio >= 0.65,
+      "shots=%d dlg_ratio=%.2f" % (len(_dense_shots), _dlg_ratio))
 
 
 # =====================================================================

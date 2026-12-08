@@ -265,6 +265,27 @@ def resolve_vocal_acting(
     }
 
 
+_STATIC_I2V_BOILERPLATE_RE = re.compile(
+    r"(?:高精\s*3D\s*国漫电影\s*CG\s*质感渲染[^。！？]*[。，]?|"
+    r"全新原创虚构[^。！？]*[。，]?|"
+    r"非真人摄影[^。！？]*[。，]?|"
+    r"绝无任何真实明星[^。！？]*[。，]?|"
+    r"原创虚构面孔[^。！？]*[。，]?|"
+    r"电影质感写实光影[^。！？]*[。，]?|"
+    r"9:16\s*竖构图[^。！？]*[。，]?|"
+    r"16:9\s*横构图[^。！？]*[。，]?)"
+)
+
+
+def _extract_i2v_motion_core(raw_prompt: str) -> str:
+    """I2V 首帧已锁死静态画风与服装，剥离前置静态画风/防撞脸样板词，保留真正可演的场景动作核心。"""
+    s = _STATIC_I2V_BOILERPLATE_RE.sub("", str(raw_prompt or "")).strip(" ，。、；")
+    # 去掉前缀景别/角度机械罗列（如「中近景，过肩镜头，推运镜，」）把真实人物动作提到第 0 字
+    s = re.sub(r"^(?:(?:大远景|远景|全景|中远景|中景|中近景|近景|特写|大特写|平视|仰拍|俯拍|低机位仰拍|过肩镜头|推运镜|拉运镜|摇运镜|移运镜|跟运镜|固定运镜)[，、\s]*)+", "", s)
+    s = re.sub(r"[，、]{2,}", "，", s).strip(" ，。、；")
+    return s[:140].rstrip("，、 ")
+
+
 def compile_performance_video_prompt(
     base_prompt: str,
     dialogue: str = "",
@@ -283,12 +304,14 @@ def compile_performance_video_prompt(
     target_sec: float = 0.0,
     compact_i2v: bool = False,
 ) -> str:
-    """将分镜编译为「动作无缝衔接 + 声线精准 + 严禁画面字幕 + 尊重固定机位」演戏级动态视频导演指令。"""
+    """将分镜编译为「动作置顶 + 动作无缝衔接 + 声线精准 + 严禁画面字幕 + 尊重固定机位」演戏级动态视频导演指令。"""
     from film import safety as safety_mod
-    base = str(base_prompt or "").strip().rstrip("。")
-    # 精简 I2V 模式：首帧已像素锁死背景与服装，只保留关键动作与景别，避免 800 字冗余淹没运动词
-    if compact_i2v and len(base) > 160:
-        base = base[:160].rstrip("，、 ")
+    raw_base = str(base_prompt or "").strip().rstrip("。")
+    # 精简 I2V 模式：先剥离首帧已锁死的静态画风与防撞脸废话，再截断，绝不把真正动作切丢！
+    if compact_i2v:
+        base = _extract_i2v_motion_core(raw_base)
+    else:
+        base = raw_base
     _, dl, _ = normalize_tts_text(str(dialogue or ""))
     ps = safety_mod.scrub_ip_names(str(prev_state or "").strip().rstrip("。"))
     es = safety_mod.scrub_ip_names(str(end_state or "").strip().rstrip("。"))
@@ -301,7 +324,7 @@ def compile_performance_video_prompt(
         bridge_parts.append("前%.1f秒内完成核心动作与台词节拍" % min(4.5, float(target_sec)))
     bridge_clause = "，".join(bridge_parts)
     no_text_guard = "纯净无文字电影画面，严禁在画面中生成任何中英文字幕、文字气泡、花字或水印"
-    is_locked_cam = (str(move or "").strip() == "固定") or ("固定运镜" in base)
+    is_locked_cam = (str(move or "").strip() == "固定") or ("固定运镜" in raw_base)
 
     if not dl:
         parts = []

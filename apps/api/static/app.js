@@ -3496,12 +3496,27 @@ async function renderScript() {
       ${viol.length ? `<div style="color:var(--bad);margin-top:8px;font-size:var(--fs-sm)">${viol.map(esc).join("；")}</div>` : ""}
     </details>
     <div id="screenplay" class="hide" style="margin-bottom:12px"></div>
-    <div class="muted" style="font-size:var(--fs-meta);margin-bottom:8px">场次清单 · 点击任意场次编辑目标 / 冲突 / 结果（M2.5）</div>
-    <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">
-      ${d.scenes.map(sc => `<div class="card" style="cursor:pointer;padding:14px 16px" onclick="editScene(${sc.number})">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b style="font-size:var(--fs-table)">场 ${sc.number}</b>
-          <span class="pill" style="font-size:var(--fs-micro)">${esc((sc.beats || [])[0] || "")}</span></div>
-        <div class="muted" style="font-size:var(--fs-meta);margin-top:6px;line-height:1.65">目标：${esc(sc.goal)}<br>冲突：${esc(sc.conflict)}<br>结果：${esc(sc.result)}</div></div>`).join("")}
+    <div class="muted" style="font-size:var(--fs-meta);margin-bottom:8px">场次清单 · 点击任意场次阅读完整剧情与多行编辑（M2.5）</div>
+    <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">
+      ${d.scenes.map(sc => {
+        const cleanVal = (v, ph) => { const s = String(v || "").trim(); return (!s || s === ph) ? "" : s; };
+        const evTxt = cleanVal(sc.event, "");
+        const gTxt = cleanVal(sc.goal, "目标");
+        const cTxt = cleanVal(sc.conflict, "冲突");
+        const rTxt = cleanVal(sc.result, "结果");
+        const turns = Array.isArray(sc.dialogue_turns) ? sc.dialogue_turns : [];
+        const locLabel = [sc.location || "", sc.time_of_day || ""].filter(Boolean).join(" · ");
+        return `<div class="card" style="cursor:pointer;padding:14px 16px;display:flex;flex-direction:column;gap:8px" onclick="editScene(${sc.number})">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <b style="font-size:var(--fs-table)">场 ${sc.number}</b>
+            <span class="pill" style="font-size:var(--fs-micro)">${esc((sc.beats || [])[0] || "")}</span>
+          </div>
+          ${locLabel ? `<div class="muted" style="font-size:var(--fs-micro)">📍 ${esc(locLabel)}</div>` : ""}
+          ${evTxt ? `<div style="font-size:var(--fs-sm);line-height:1.65;color:var(--ink);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(evTxt)}</div>` : ""}
+          ${turns.length ? `<div style="font-size:var(--fs-meta);line-height:1.55;color:var(--ink-2);background:var(--surface-2);border-radius:var(--radius-sm);padding:8px 10px">${turns.slice(0, 2).map(t => `<div><b>${esc(t.speaker || "角色")}：</b>${esc(t.line || "")}</div>`).join("")}${turns.length > 2 ? `<div class="muted" style="font-size:var(--fs-micro);margin-top:2px">…共 ${turns.length} 轮对白，点开查看全部</div>` : ""}</div>` : ""}
+          ${(gTxt || cTxt || rTxt) ? `<div class="muted" style="font-size:var(--fs-meta);line-height:1.6;border-top:1px solid var(--line);padding-top:6px">${gTxt ? `<div><b>目标：</b>${esc(gTxt)}</div>` : ""}${cTxt ? `<div><b>冲突：</b>${esc(cTxt)}</div>` : ""}${rTxt ? `<div><b>结果：</b>${esc(rTxt)}</div>` : ""}</div>` : ""}
+        </div>`;
+      }).join("")}
     </div>
     <div id="memview" style="margin-top:14px"></div>`;
   renderMemory();
@@ -3555,17 +3570,31 @@ async function renderMemory() {
 async function editScene(no) {
   const d = await api("/api/dramas/" + CUR.id + "/script?episode=" + CUR_EP);
   const sc = d.scenes.find(x => x.number === no); if (!sc) return;
+  const cleanPh = (v, ph) => { const s = String(v || "").trim(); return s === ph ? "" : s; };
+  const turns = Array.isArray(sc.dialogue_turns) ? sc.dialogue_turns : [];
+  const locInfo = [sc.location || "", sc.time_of_day || "", sc.weather || ""].filter(Boolean).join(" · ");
   const modal = document.createElement("div"); modal.className = "modal"; modal.id = "scmodal";
-  modal.innerHTML = `<div class="box" style="max-width:560px">
-    <div class="mhead"><h2>编辑 场 ${no}</h2><button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
+  modal.innerHTML = `<div class="box" style="max-width:680px">
+    <div class="mhead"><h2>场 ${no} · 剧情详情与编辑</h2><button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
     <div class="mbody">
-      <div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">单改纪律：一次只改需要改的字段，改后自动复校验结构。</div>
-      <div class="stack">
-        <label class="muted" style="font-size:var(--fs-meta)">事件</label><input id="s_event" value="${esc(sc.event || "")}">
-        <label class="muted" style="font-size:var(--fs-meta)">目标</label><input id="s_goal" value="${esc(sc.goal || "")}">
-        <label class="muted" style="font-size:var(--fs-meta)">冲突</label><input id="s_conflict" value="${esc(sc.conflict || "")}">
-        <label class="muted" style="font-size:var(--fs-meta)">结果</label><input id="s_result" value="${esc(sc.result || "")}">
-        <button class="btn" onclick="saveScene(${no})">保存并复校验</button>
+      <div class="muted" style="font-size:var(--fs-sm);margin-bottom:12px">${locInfo ? `场景：<b>${esc(locInfo)}</b> · ` : ""}单改纪律：多行文本框支持完整阅读与自由拉伸，改后自动复校验结构。</div>
+      <div class="stack" style="gap:10px">
+        <label class="muted" style="font-size:var(--fs-meta)">事件 / 剧情动作（本场正文）</label>
+        <textarea id="s_event" rows="5" style="width:100%;line-height:1.7;resize:vertical;padding:10px 12px" placeholder="描述本场发生的完整可视化动作与剧情推进…">${esc(sc.event || "")}</textarea>
+        ${turns.length ? `<div style="background:var(--surface-2);border:1px solid var(--line);border-radius:var(--radius-md);padding:10px 12px;font-size:var(--fs-sm);line-height:1.7">
+          <div class="muted" style="font-size:var(--fs-meta);margin-bottom:4px">本场对白（共 ${turns.length} 轮）</div>
+          ${turns.map(t => `<div><b>${esc(t.speaker || "角色")}：</b>${esc(t.line || "")}${t.vocal_delivery ? ` <span class="muted" style="font-size:var(--fs-micro)">（${esc(t.vocal_delivery)}）</span>` : ""}</div>`).join("")}
+        </div>` : ""}
+        <label class="muted" style="font-size:var(--fs-meta)">目标（人物本场想达成什么）</label>
+        <textarea id="s_goal" rows="2" style="width:100%;line-height:1.65;resize:vertical;padding:8px 12px" placeholder="例如：林小天想在老柳树下悠闲吹风钓鱼">${esc(cleanPh(sc.goal, "目标"))}</textarea>
+        <label class="muted" style="font-size:var(--fs-meta)">冲突（遇到什么阻碍或戏剧反差）</label>
+        <textarea id="s_conflict" rows="2" style="width:100%;line-height:1.65;resize:vertical;padding:8px 12px" placeholder="例如：张叔嘲笑竹竿馒头渣钓不到大鱼">${esc(cleanPh(sc.conflict, "冲突"))}</textarea>
+        <label class="muted" style="font-size:var(--fs-meta)">结果（本场结局或悬念转折）</label>
+        <textarea id="s_result" rows="2" style="width:100%;line-height:1.65;resize:vertical;padding:8px 12px" placeholder="例如：大鱼咬钩把竹竿拉成满弓">${esc(cleanPh(sc.result, "结果"))}</textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
+          <button class="btn ghost" onclick="closeModal()">取消</button>
+          <button class="btn" onclick="saveScene(${no})">保存并复校验</button>
+        </div>
       </div></div></div>`;
   document.body.appendChild(modal);
 }

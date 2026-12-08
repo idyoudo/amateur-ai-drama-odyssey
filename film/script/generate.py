@@ -212,6 +212,13 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         goal_txt = str(sc.get("goal") or sc.get("objective") or sc.get("目标") or "").strip()
         conf_txt = str(sc.get("conflict") or sc.get("obstacle") or sc.get("冲突") or "").strip()
         res_txt = str(sc.get("result") or sc.get("outcome") or sc.get("转折") or sc.get("结果") or "").strip()
+        # 绝不塞入无意义的字面占位词「目标/冲突/结果」污染 M2 卡片与分镜；缺失时从事件/对白提炼简明语义
+        if goal_txt in ("", "目标"):
+            goal_txt = ""
+        if conf_txt in ("", "冲突"):
+            conf_txt = ""
+        if res_txt in ("", "结果"):
+            res_txt = ""
         num_val = sc.get("number") or sc.get("scene_no") or sc.get("场次") or i
         try:
             num_val = int(num_val)
@@ -234,8 +241,10 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         slug = ("%s · %s" % (loc_name, tod)) if loc_name else ("场景 %d · %s" % (i, tod))
         item = outline.make_scene(
             num_val, slug, ev_txt or ("事件 %d" % i),
-            goal_txt or "目标", conf_txt or "冲突",
-            res_txt or "结果", sc.get("beats") or sc.get("节拍") or ["Opening Image"])
+            goal_txt or (ev_txt[:24] if ev_txt else ""),
+            conf_txt or (ev_txt[24:56] if len(ev_txt) > 28 else ""),
+            res_txt,
+            sc.get("beats") or sc.get("节拍") or ["Opening Image"])
         item["location_id"] = lid
         item["location"] = loc_name or ("场景 %d" % i)
         item["time_of_day"] = tod

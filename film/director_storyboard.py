@@ -273,20 +273,23 @@ def _deterministic_scene_shots(
     result = str(sc.get("result") or "").strip()
 
     raw_beats: List[Dict[str, Any]] = []
-    # 1. 开场建立空间与起手动作镜（统一 WS 全景大景深建立环境尺度，避免第 1 镜人物裁边或空间局促）
-    raw_beats.append({
-        "size": "WS",
-        "angle": "eye_level",
-        "move": "推" if scene_idx == 0 else "移",
-        "characters": sc_chars[:3],
-        "speaker": "",
-        "dialogue": "",
-        "prev_state": "本场开场建立空间",
-        "visual_action": event or ("在%s展开紧张对峙" % loc_name),
-        "end_state": "空间与人物关系建立完成，冲突即将爆发",
-        "is_establishing": True,
-        "is_climax": False,
-    })
+    # 1. 开场建立空间镜：仅在全集第 1 场、或无对白纯视觉场、或跨地点换场时才插入独立无台词 WS，
+    #    避免同一地点连续 5 场重复塞入 5 个无台词空镜导致 60%+ 时长无对白无字幕！
+    need_est_ws = (scene_idx == 0) or (not turns) or bool(sc.get("_location_changed"))
+    if need_est_ws:
+        raw_beats.append({
+            "size": "WS",
+            "angle": "eye_level",
+            "move": "推" if scene_idx == 0 else "移",
+            "characters": sc_chars[:3],
+            "speaker": "",
+            "dialogue": "",
+            "prev_state": "本场开场建立空间",
+            "visual_action": event or ("在%s展开紧张对峙" % loc_name),
+            "end_state": "空间与人物关系建立完成，冲突即将爆发",
+            "is_establishing": True,
+            "is_climax": False,
+        })
 
     # 2. 每轮有来有回的对白正反打镜头（最多支持 6 轮对白，强制 speaker 在首位，确保音画与参考图锁定说话人）
     used_turns = turns[:6]
@@ -303,7 +306,8 @@ def _deterministic_scene_shots(
         is_last_turn = (ti == len(used_turns) - 1)
         angle = "over_shoulder" if (other and ti % 2 == 0) else ("low" if is_last_turn else "eye_level")
         move = "推" if ti % 2 == 0 else "固定"
-        act_base = pbeat or (conflict if ti == 0 and conflict else ("%s正面直视对手，神情%s，情绪压迫感步步紧逼" % (sp, emo or "紧张")))
+        act_base = pbeat or (conflict if ti == 0 and conflict and conflict != "冲突" else ("%s正面直视对手，神情%s，情绪饱满递进" % (sp, emo or "专注")))
+        prev_st_cur = raw_beats[-1]["end_state"] if raw_beats else "承接上一场同一地点无缝切换"
         raw_beats.append({
             "size": size,
             "angle": angle,
@@ -314,15 +318,16 @@ def _deterministic_scene_shots(
             "emotion": emo,
             "vocal_delivery": vdel,
             "physical_beat": pbeat,
-            "prev_state": raw_beats[-1]["end_state"],
+            "prev_state": prev_st_cur,
             "visual_action": act_base,
-            "end_state": "%s说完台词并完成动作，对手神情震动" % sp,
+            "end_state": "%s说完台词并完成动作，对手实时回应" % sp,
             "is_establishing": False,
             "is_climax": is_last_turn,
         })
 
-    # 3. 场尾动作结果/悬念反应镜
-    if result:
+    # 3. 场尾动作结果/悬念反应镜：仅在存在实质视觉结果（绝非字面占位词「结果」）且为集尾或纯动作收尾时保留，杜绝机械填塞哑巴空镜
+    has_real_result = bool(result) and (result not in ("结果", "余波"))
+    if has_real_result and (is_last_scene or not used_turns):
         raw_beats.append({
             "size": "CU",
             "angle": "low",
@@ -330,7 +335,7 @@ def _deterministic_scene_shots(
             "characters": sc_chars[:3],
             "speaker": "",
             "dialogue": "",
-            "prev_state": raw_beats[-1]["end_state"],
+            "prev_state": raw_beats[-1]["end_state"] if raw_beats else "本场尾声",
             "visual_action": result,
             "end_state": result[:48],
             "is_establishing": False,
@@ -719,15 +724,21 @@ def generate_continuous_storyboard(
     llm_scenes = 0
 
     scene_list = list(scenes or [])
+    prev_loc_key = ""
     for si, sc in enumerate(scene_list):
-        lid = str(sc.get("location_id") or "")
-        lname = str(sc.get("location") or "")
+        sc_copy = dict(sc) if isinstance(sc, dict) else {}
+        lid = str(sc_copy.get("location_id") or "")
+        lname = str(sc_copy.get("location") or "")
+        cur_loc_key = lid or lname
+        sc_copy["_location_changed"] = bool(si > 0 and cur_loc_key and prev_loc_key and cur_loc_key != prev_loc_key)
+        if cur_loc_key:
+            prev_loc_key = cur_loc_key
         loc_meta = loc_by_id.get(lid) or loc_by_name.get(lname) or {}
         is_last = (si == len(scene_list) - 1)
         sc_shots = None
         if use_llm:
             sc_shots, u, ms = _llm_scene_shots(
-                sc, si, len(all_shots), prev_scene_end, loc_meta,
+                sc_copy, si, len(all_shots), prev_scene_end, loc_meta,
                 all_chars, bibles, preset, text_adapter,
                 aspect=aspect, anti_celebrity=anti_celeb,
                 is_last_scene=is_last,
@@ -741,7 +752,7 @@ def generate_continuous_storyboard(
                 total_usage["cached_tokens"] += int(ptd.get("cached_tokens") or 0)
         if not sc_shots:
             sc_shots = _deterministic_scene_shots(
-                sc, si, len(all_shots), loc_meta,
+                sc_copy, si, len(all_shots), loc_meta,
                 all_chars, bibles, preset,
                 aspect=aspect, anti_celebrity=anti_celeb,
                 is_last_scene=is_last,
