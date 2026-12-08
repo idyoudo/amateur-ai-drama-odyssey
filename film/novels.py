@@ -35,25 +35,47 @@ def extract_chapter_slice(text, episode=1, total_episodes=1, max_chars=2200):
 
 
 def decode_bytes(data):
-    """按常见中文编码依次尝试；返回 (text, encoding)。"""
+    """按常见中文编码依次尝试，并统一归一化换行为 \n；返回 (text, encoding)。"""
     if data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
         try:
-            return data.decode("utf-16"), "utf-16"
+            return data.decode("utf-16").replace("\r\n", "\n").replace("\r", "\n"), "utf-16"
         except UnicodeDecodeError:
             pass
     for enc in ("utf-8-sig", "gb18030"):
         try:
             text = data.decode(enc)
-            if "�" not in text:
-                return text, enc.replace("-sig", "")
+            return text.replace("\r\n", "\n").replace("\r", "\n"), enc.replace("-sig", "")
         except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace"), "utf-8(replace)"
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"), "utf-8(replace)"
 
 
 def _filename_title(filename):
     name = (filename or "未命名小说").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     return re.sub(r"\.txt$", "", name, flags=re.I)[:80] or "未命名小说"
+
+
+_GENRE_KEYWORDS = [
+    ("治愈/成长", ("钓鱼", "童年", "小男孩", "乡下", "村庄", "爷爷", "奶奶", "外婆", "校园", "放学", "成长", "温暖", "阳光", "微笑", "春天")),
+    ("奇幻/逆袭", ("魔法", "巫师", "霍格沃茨", "修炼", "灵气", "修仙", "仙界", "飞剑", "异能", "觉醒", "系统", "重生", "副本", "魔法学院", "魔杖")),
+    ("古装/权谋", ("皇上", "太后", "王爷", "宰相", "朝堂", "宫廷", "嫡女", "庶女", "圣旨", "江湖", "镖局", "将军", "侯府")),
+    ("都市/言情", ("总裁", "豪门", "离婚", "闪婚", "白月光", "替身", "霸总", "未婚夫", "婚约", "甜宠", "暗恋", "前夫")),
+    ("科幻/末世", ("星际", "飞船", "机甲", "末世", "丧尸", "赛博", "人工智能", "量子", "时空", "废土", "基地")),
+    ("悬疑/推理", ("命案", "尸体", "侦探", "凶手", "失忆", "密室", "法医", "刑警", "真相", "血迹", "嫌疑人", "失踪")),
+]
+
+
+def infer_genre(text, title=""):
+    """基于原著前 3000 字做确定性题材分类（避免治愈/奇幻/言情小说全被硬编码为‘悬疑’）。"""
+    probe = ("%s %s" % (title or "", (text or "")[:3000])).strip()
+    if not probe:
+        return "都市/剧情"
+    best_g, best_score = "", 0
+    for genre, kws in _GENRE_KEYWORDS:
+        sc = sum(probe.count(k) for k in kws)
+        if sc > best_score:
+            best_g, best_score = genre, sc
+    return best_g if best_score >= 2 else "都市/剧情"
 
 
 def parse_novel(text, filename=""):
@@ -106,14 +128,18 @@ def parse_novel(text, filename=""):
     if first_chapter:
         start = first_chapter.end()
     excerpt = " ".join(text[start:start + 400].split())[:300]
+    if not logline:
+        logline = excerpt[:120]
 
     return {
         "title": title,
         "author": author,
         "chapters": max(1, len(chapter_titles)),
+        "chapter_count_raw": len(chapter_titles),
         "chapter_titles": chapter_titles[:200],
         "char_count": char_count,
         "words_wan": words_wan,
         "logline": logline,
         "excerpt": excerpt,
+        "inferred_genre": infer_genre(text, title=title),
     }

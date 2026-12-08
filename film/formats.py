@@ -78,12 +78,16 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
     is_short_novel = False
     if source_type == "novel":
         has_chars = bool((char_count and int(char_count) > 0) or (words_wan and float(words_wan) > 0))
-        has_chapters = bool(chapters and int(chapters) > 0)
-        # 短篇/中短篇判定：原著明确不足 3 万字，或无字数但仅 1–10 章
-        if (has_chars and total_chars < 30000) or (not has_chars and has_chapters and int(chapters) <= 10):
+        # 无章节标记的长篇（chapters<=1 且字数>=3000）不得把 chapters=1 当作 1 章短篇误判！
+        has_real_chapters = bool(chapters and int(chapters) >= 2) or (bool(chapters and int(chapters) == 1) and not (has_chars and total_chars >= 3000))
+        # 按单集目标时长推算合理每集原著字数（短剧 ~700 字/分钟，长剧 ~150 字/分钟）
+        ep_min = max(1.0, float(per) / 60.0)
+        chars_per_ep_target = max(450.0, 500.0 * ep_min) if per <= 300 else max(3000.0, 180.0 * ep_min)
+
+        if (has_chars and total_chars < 30000) or (not has_chars and has_real_chapters and int(chapters) <= 10):
             is_short_novel = True
-            by_chars = max(1, int(round(total_chars / 1000.0))) if has_chars else 0
-            by_ch = max(1, int(round(int(chapters) / p["chapters_per_ep"]))) if has_chapters else 0
+            by_chars = max(1, int(round(total_chars / chars_per_ep_target))) if has_chars else 0
+            by_ch = max(1, int(round(int(chapters) / p["chapters_per_ep"]))) if has_real_chapters else 0
             if by_chars and by_ch:
                 raw = min(lo, max(1, min(by_chars, max(by_ch, 1)) if total_chars < 3000 else max(by_chars, by_ch)))
             else:
@@ -94,12 +98,12 @@ def recommend(platform="hongguo", source_type="original", words_wan=0, chapters=
             else:
                 reasons.append("原著仅 %d 章，属短篇体量，推荐先做 %d 集短片（避免硬凑 %d 集长季）" % (
                     int(chapters), raw, lo))
-        elif has_chapters:
+        elif has_real_chapters:
             raw = int(round(chapters / p["chapters_per_ep"]))
             reasons.append("按 %d 章、每集约 %.1f 章估算" % (chapters, p["chapters_per_ep"]))
         elif has_chars:
-            raw = int(round(words_wan / p["words_per_ep"]))
-            reasons.append("按 %.1f 万字、每集约 %.1f 万字估算" % (words_wan, p["words_per_ep"]))
+            raw = max(1, int(round(total_chars / chars_per_ep_target)))
+            reasons.append("按约 %.1f 万字、每集约 %d 字估算" % (total_chars / 10000.0, int(chars_per_ep_target)))
         else:
             reasons.append("未填原著规模，按平台默认季长")
     else:

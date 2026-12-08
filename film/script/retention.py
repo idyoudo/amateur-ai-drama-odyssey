@@ -340,7 +340,7 @@ def build_repair_instruction(report: Dict[str, Any]) -> str:
     if dims.get("dialogue_sharpness", 20) < 11:
         parts.append("【对白交锋强化】每场至少2-4轮 A/B 交替短打对话（每句6-22字），删去说教播音腔。")
     if dims.get("emotional_arc", 20) < 10:
-        parts.append("【情绪起伏强化】全集至少使用2种不同 bgm_mood（如 mystery_tension 切 conflict_hype/emotional_tear），拉开情绪落差。")
+        parts.append("【情绪起伏强化】全集至少使用2种不同 bgm_mood（如 humiliation_cold / mystery_tension 切 confrontation_high / payoff_rise / warm_memory），拉开情绪落差。")
     if dims.get("cliffhanger_pull", 20) < 12:
         parts.append("【结尾强卡点强化】删除一切平和离场结尾，把最后2秒卡在突发闯入/真相半露/绝境反杀特写定格，填写完整 ending_cliffhanger。")
     for it in (report.get("issues") or [])[:4]:

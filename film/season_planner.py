@@ -11,23 +11,23 @@ import re
 from typing import Any, Dict, List, Optional
 
 _CHAPTER_STRICT_RE = re.compile(
-    r"(?:^|\n)[ \t]*(第[零一二三四五六七八九十百千万0-9]{1,7}[章节回卷集部][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40})",
+    r"(?:^|\n)[ \t]*(第[零一二三四五六七八九十百千万0-9]{1,7}[章节回卷集部][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40})(?=[ \t]*(?:\n|$))",
     re.IGNORECASE,
 )
 _SENT_END_CHARS = set("。！？!?…\n")
 
-# 商业短剧 10 集单元（Arc）标准爽点节拍表（1..10）
+# 商业短剧 10 集单元（Arc）标准爽点节拍表（1..10；情绪键与 director_storyboard / compose 统一）
 ARC_BEAT_TABLE = {
     1: ("开篇立钩 · 新危机压境", 2, "mystery_tension"),
-    2: ("受压蓄势 · 发现暗线筹码", 1, "mystery_tension"),
-    3: ("★ 首次小爽点 · 当众反击打脸", 2, "conflict_hype"),
+    2: ("受压蓄势 · 发现暗线筹码", 1, "humiliation_cold"),
+    3: ("★ 首次小爽点 · 当众反击打脸", 2, "confrontation_high"),
     4: ("反派反扑 · 局势升级逼宫", 2, "mystery_tension"),
-    5: ("情感撕裂 · 身份/秘密险些暴露", 2, "emotional_tear"),
-    6: ("★ 中点大反转 · 局势逆转或新势力入场", 2, "conflict_hype"),
-    7: ("至暗时刻 · 退路封死倒计时", 2, "mystery_tension"),
-    8: ("绝境布局 · 暗藏底牌蓄力", 2, "fantasy_epic"),
-    9: ("★★ 付费黄金卡点 · 终极对决临门一脚", 3, "conflict_hype"),
-    10: ("★★★ 单元大高潮 · 清算反派并抛下单元巨坑", 3, "fantasy_epic"),
+    5: ("情感撕裂 · 身份/秘密险些暴露", 2, "warm_memory"),
+    6: ("★ 中点大反转 · 局势逆转或新势力入场", 2, "confrontation_high"),
+    7: ("至暗时刻 · 退路封死倒计时", 2, "humiliation_cold"),
+    8: ("绝境布局 · 暗藏底牌蓄力", 2, "payoff_rise"),
+    9: ("★★ 付费黄金卡点 · 终极对决临门一脚", 3, "confrontation_high"),
+    10: ("★★★ 单元大高潮 · 清算反派并抛下单元巨坑", 3, "payoff_rise"),
 }
 
 
@@ -43,8 +43,8 @@ def index_novel_structure(text: str) -> Dict[str, Any]:
             st += 1
         title = m.group(1).strip()
         ed = matches[i + 1].start() if (i + 1) < len(matches) else n
-        if ed - st < 120 and chapters:
-            # 极短目录行归并跳过
+        if ed - st < 120:
+            # 极短目录行（含正文前的目录块首行）跳过，不锚定到目录上
             continue
         chapters.append({
             "chapter_no": len(chapters) + 1,
@@ -133,18 +133,20 @@ def plan_season(
     chapters = idx["chapters"]
     ch_starts = [c["char_start"] for c in chapters]
 
-    # 计算 eps + 1 个严格单调边界点
+    # 计算 eps + 1 个严格单调非降边界点（当正文极短 body_len < eps 时绝不产生 char_start > char_end 倒置）
     bounds = [b_start]
     step = float(body_len) / float(eps)
     for k in range(1, eps):
         ideal = int(round(b_start + k * step))
         prev = bounds[-1]
-        # 保证后续剩余每集至少有 1 字符
-        rem = eps - k
-        min_p = min(b_end - rem, prev + max(1, int(step * 0.45)))
-        max_p = max(min_p, min(b_end - rem, prev + max(2, int(step * 1.55))))
-        snapped = _snap_boundary(raw, ideal, min_p, max_p)
-        bounds.append(max(prev + 1, min(b_end - rem, snapped)))
+        if body_len >= eps:
+            rem = eps - k
+            min_p = min(b_end - rem, prev + max(1, int(step * 0.45)))
+            max_p = max(min_p, min(b_end - rem, prev + max(2, int(step * 1.55))))
+            snapped = _snap_boundary(raw, ideal, min_p, max_p)
+            bounds.append(max(prev + 1, min(b_end - rem, snapped)))
+        else:
+            bounds.append(max(prev, min(b_end, ideal)))
     bounds.append(b_end)
 
     density = float(body_len) / float(eps)

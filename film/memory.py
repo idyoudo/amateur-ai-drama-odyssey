@@ -201,16 +201,28 @@ def advance_rolling_memory(
         # 自动从最后一场提取未显式传入的钩子
         if not new_hooks and cliff:
             new_hooks = [cliff[:48]]
-        # 自动提取本集出场实体
+        # 自动提取本集出场实体（兼容 short_drama 的 dialogue_turns/characters/speaker 与旧版 dialogue 列表）
         if entities_seen is None and scenes:
             auto_ents = {}
             for sc in scenes:
                 if not isinstance(sc, dict):
                     continue
+                ev_brief = (sc.get("event") or "活跃")[:28]
+                for turn in (sc.get("dialogue_turns") or []):
+                    sp = (turn.get("speaker") if isinstance(turn, dict) else "") or ""
+                    if sp and sp not in ("旁白", "画外音", "主角", "配角"):
+                        auto_ents[sp] = ev_brief
                 for line in (sc.get("dialogue") or []):
                     sp = (line.get("speaker") if isinstance(line, dict) else "") or ""
-                    if sp and sp != "旁白":
-                        auto_ents[sp] = (sc.get("event") or "活跃")[:28]
+                    if sp and sp not in ("旁白", "画外音", "主角", "配角"):
+                        auto_ents[sp] = ev_brief
+                for cn in (sc.get("characters") or []):
+                    nm = str(cn or "").strip()
+                    if nm and nm not in ("旁白", "画外音", "主角", "配角") and nm not in auto_ents:
+                        auto_ents[nm] = ev_brief
+                sp_single = str(sc.get("speaker") or "").strip()
+                if sp_single and sp_single not in ("旁白", "画外音", "主角", "配角") and sp_single not in auto_ents:
+                    auto_ents[sp_single] = ev_brief
             entities_seen = auto_ents
 
     # 槽4：实体状态账本（核心主角 pin + 其余按 last_ep LRU 淘汰至上限）

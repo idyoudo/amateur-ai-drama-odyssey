@@ -73,9 +73,18 @@ LIGHTING_COLOR_SCRIPTS = {
 _VOLUMETRIC_MEDIA_KEYWORDS = ("暴雨", "大雨", "雨", "雾", "浓雾", "烟", "尘", "沙尘", "雪", "蒸汽")
 
 
+_MOOD_ALIASES = {
+    "conflict_hype": "confrontation_high",
+    "emotional_tear": "warm_memory",
+    "fantasy_epic": "payoff_rise",
+    "mystery_cinematic": "mystery_tension",
+}
+
+
 def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_lighting="", is_flashback=False):
     """按场景情绪/昼夜/天气解析结构化光影脚本，严格遵守 M5.3-F06（无介质不写体积光）与 Q2 零画风词冲突。"""
-    mood_key = str(bgm_mood or "mystery_tension").strip()
+    raw_mood = str(bgm_mood or "mystery_tension").strip()
+    mood_key = _MOOD_ALIASES.get(raw_mood, raw_mood)
     if is_flashback:
         base = dict(LIGHTING_COLOR_SCRIPTS["warm_memory"])
         base["grade_preset"] = "flashback_desat"
@@ -115,13 +124,18 @@ def _match_in_pool(name: str, pool: List[str]) -> str:
     n = str(name or "").strip()
     if not n:
         return ""
+    # 两阶段匹配：1) 精确匹配优先；2) 子串/姓氏前缀匹配（长度 >= 2，避免单字或短名误伤长名）
     for p in pool:
-        if n == p or n in p or p in n:
+        if n == p:
             return p
-        if "·" in p and n == p.split("·", 1)[0].strip():
-            return p
-        if "·" in n and p == n.split("·", 1)[0].strip():
-            return p
+    if len(n) >= 2:
+        for p in pool:
+            if n in p or (len(p) >= 2 and p in n):
+                return p
+            if "·" in p and n == p.split("·", 1)[0].strip():
+                return p
+            if "·" in n and p == n.split("·", 1)[0].strip():
+                return p
     return n
 
 
@@ -165,7 +179,7 @@ def _compile_clean_prompt(
     cam_txt = "%s，%s，%s运镜，%s竖构图" % (
         _SIZE_ZH.get(size, "中景"), _ANGLE_ZH.get(angle, "平视"), move, aspect) if aspect == "9:16" else (
         "%s，%s，%s运镜，%s画幅" % (_SIZE_ZH.get(size, "中景"), _ANGLE_ZH.get(angle, "平视"), move, aspect))
-    env_parts = [p for p in [loc_name, loc_anchor[:55] if loc_anchor else "", lighting[:40] if lighting else "",
+    env_parts = [p for p in [loc_name, loc_anchor[:55] if loc_anchor else "", lighting[:96] if lighting else "",
                              ("%s/%s" % (time_of_day, weather)) if (time_of_day or weather) else ""] if p]
     env_txt = "场景：" + "，".join(env_parts) if env_parts else ""
     char_txt = _char_visual_clause(characters, bibles)
@@ -228,12 +242,12 @@ def _deterministic_scene_shots(
     result = str(sc.get("result") or "").strip()
 
     raw_beats: List[Dict[str, Any]] = []
-    # 1. 开场建立空间与起手动作镜
+    # 1. 开场建立空间与起手动作镜（最多带 3 位核心角色，避免第 3 位在场角色丢失）
     raw_beats.append({
         "size": "WS" if scene_idx > 0 else "MS",
         "angle": "eye_level",
         "move": "推" if scene_idx == 0 else "移",
-        "characters": sc_chars[:2],
+        "characters": sc_chars[:3],
         "speaker": "",
         "dialogue": "",
         "prev_state": "本场开场建立空间",
@@ -243,9 +257,11 @@ def _deterministic_scene_shots(
         "is_climax": False,
     })
 
-    # 2. 每轮有来有回的对白正反打镜头（严格保证 speaker ∈ characters + 绑定说话表演与肢体互动）
-    for ti, turn in enumerate(turns[:4]):
-        sp = _match_in_pool(turn.get("speaker") or sc_chars[ti % len(sc_chars)], sc_chars or all_chars)
+    # 2. 每轮有来有回的对白正反打镜头（最多支持 6 轮对白，强制 speaker 在首位，确保音画与参考图锁定说话人）
+    used_turns = turns[:6]
+    char_pool = sc_chars + [c for c in all_chars if c not in sc_chars]
+    for ti, turn in enumerate(used_turns):
+        sp = _match_in_pool(turn.get("speaker") or sc_chars[ti % len(sc_chars)], char_pool)
         line = str(turn.get("line") or "").strip()
         emo = str(turn.get("emotion") or "").strip()
         vdel = str(turn.get("vocal_delivery") or "").strip()
@@ -253,7 +269,8 @@ def _deterministic_scene_shots(
         other = next((c for c in sc_chars if c != sp), "")
         frame_chars = [sp] + ([other] if (other and ti % 2 == 0) else [])
         size = "MCU" if ti % 2 == 0 else "CU"
-        angle = "over_shoulder" if (other and ti % 2 == 0) else ("low" if ti == len(turns) - 1 else "eye_level")
+        is_last_turn = (ti == len(used_turns) - 1)
+        angle = "over_shoulder" if (other and ti % 2 == 0) else ("low" if is_last_turn else "eye_level")
         move = "推" if ti % 2 == 0 else "固定"
         act_base = pbeat or (conflict if ti == 0 and conflict else ("%s正面直视对手，神情%s，情绪压迫感步步紧逼" % (sp, emo or "紧张")))
         raw_beats.append({
@@ -270,7 +287,7 @@ def _deterministic_scene_shots(
             "visual_action": act_base,
             "end_state": "%s说完台词并完成动作，对手神情震动" % sp,
             "is_establishing": False,
-            "is_climax": ti == len(turns) - 1,
+            "is_climax": is_last_turn,
         })
 
     # 3. 场尾动作结果/悬念反应镜
@@ -279,7 +296,7 @@ def _deterministic_scene_shots(
             "size": "CU",
             "angle": "low",
             "move": "固定",
-            "characters": sc_chars[:2],
+            "characters": sc_chars[:3],
             "speaker": "",
             "dialogue": "",
             "prev_state": raw_beats[-1]["end_state"],
@@ -468,13 +485,16 @@ def _llm_scene_shots(
         fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", txt)
         cand = fence.group(1).strip() if fence else txt
         data = json.loads(cand)
+        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict) and "shots" in data[0]:
+            data = data[0]
         raw_shots = data.get("shots") if isinstance(data, dict) else (data if isinstance(data, list) else None)
         if not isinstance(raw_shots, list) or len(raw_shots) < 2:
             return None, {}, 0
 
         shots_out = []
+        capped_shots = raw_shots[:7]
         no = start_shot_no
-        for bi, rs in enumerate(raw_shots[:7]):
+        for bi, rs in enumerate(capped_shots):
             if not isinstance(rs, dict):
                 continue
             no += 1
@@ -497,8 +517,9 @@ def _llm_scene_shots(
                         sh_chars.append(matched)
             dialogue = str(rs.get("dialogue") or "").strip()
             speaker = _match_in_pool(str(rs.get("speaker") or "").strip(), sc_chars + all_chars) if dialogue else ""
-            if dialogue and speaker and not any(_match_in_pool(speaker, [x]) == x for x in sh_chars):
-                sh_chars = [speaker] + sh_chars[:2]
+            if dialogue and speaker:
+                # 强制 speaker 位于 sh_chars[0]，保证生图参考槽位永远优先锁定说话人
+                sh_chars = [speaker] + [x for x in sh_chars if x != speaker][:2]
             if not sh_chars and sc_chars:
                 sh_chars = [sc_chars[0]]
 
@@ -519,7 +540,7 @@ def _llm_scene_shots(
             if is_ep_cliff and size in ("WS", "LS", "MLS", "MS"):
                 size = "CU"
 
-            dur_ms = _estimate_shot_ms(dialogue, is_establishing=(bi == 0), is_climax=(bi == len(raw_shots) - 1))
+            dur_ms = _estimate_shot_ms(dialogue, is_establishing=(bi == 0), is_climax=(bi == len(capped_shots) - 1))
             if is_ep_hook:
                 dur_ms = max(2200, min(3000, dur_ms))
 

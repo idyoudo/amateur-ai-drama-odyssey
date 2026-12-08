@@ -107,6 +107,8 @@ def _wrap_dialogue(text, max_chars=14):
             cur = ""
     if cur.strip():
         lines.append(cur.strip())
+    if len(lines) > 2:
+        lines = [lines[0], "".join(lines[1:])]
     return "\\N".join(lines[:2])
 
 
@@ -129,7 +131,9 @@ def _split_dialogue_clauses(text, max_chars=13):
             merged[-1] += p
         else:
             merged.append(p)
-    return merged[:4] if merged else [t]
+    if len(merged) > 4:
+        merged = merged[:3] + ["".join(merged[3:])]
+    return merged if merged else [t]
 
 
 def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
@@ -273,6 +277,13 @@ def _synthesize_ambient_track(segments_meta, out_wav, sr=48000):
             swell = 0.72 + 0.28 * np.sin(2.0 * math.pi * 0.18 * t)
             sig = (0.024 * traffic + rumble) * swell
             sig_r = np.roll(sig, 144)
+        elif amb in ("river_cicada", "nature", "outdoor", "forest", "river"):
+            # 户外河畔/自然风声 + 柔和溪流白噪（绝不退化为 60Hz 室内电流嗡嗡声）
+            stream = np.convolve(white, np.ones(14, dtype=np.float32) / 14.0, mode="same")
+            breeze = np.convolve(white, np.ones(36, dtype=np.float32) / 36.0, mode="same")
+            mod = 0.70 + 0.30 * np.sin(2.0 * math.pi * 0.16 * t)
+            sig = (0.018 * stream + 0.014 * breeze) * mod
+            sig_r = np.roll(sig, 180)
         else:
             # indoor_hum: 极柔和电影室内 Room Tone（防止剪辑切点死寂）
             soft = np.convolve(white, np.ones(36, dtype=np.float32) / 36.0, mode="same")
@@ -365,8 +376,15 @@ def _synthesize_mood_bgm(segments_meta, out_wav, sr=48000):
 
     blocks = []
     cur_t = 0.0
+    _MOOD_ALIASES = {
+        "conflict_hype": "confrontation_high",
+        "emotional_tear": "warm_memory",
+        "fantasy_epic": "payoff_rise",
+        "mystery_cinematic": "mystery_tension",
+    }
     for m in segments_meta:
-        mood = str(m.get("bgm_mood") or "mystery_tension").strip()
+        raw_mood = str(m.get("bgm_mood") or "mystery_tension").strip()
+        mood = _MOOD_ALIASES.get(raw_mood, raw_mood)
         if mood not in _MOOD_CHORD_BANKS:
             mood = "mystery_tension"
         d = float(m["out_dur"])
@@ -620,8 +638,11 @@ def compose_episode_mp4(
 
             voice_offset = 0.0 if (is_audio_driven or use_native_audio) else 0.06
             if use_native_audio and v_info["has_audio"]:
-                # 原生音画联合生成（Wan 3.0）：有台词镜保留完整发声时长（最多 4.85s）防截断半句；无台词镜按目标节奏切
-                out_dur = min(avail_dur, max(target_sec, 4.6) if dialogue else target_sec)
+                # 原生音画联合生成（Wan 3.0）：有参考配音时长时按语音实际时长+0.6s收尾防拖沓3秒杂音；无配音时保留最多4.6s
+                if dialogue and voice_dur > 0:
+                    out_dur = min(avail_dur, max(target_sec, voice_dur + 0.60))
+                else:
+                    out_dur = min(avail_dur, max(target_sec, 4.4) if dialogue else target_sec)
             elif apath and voice_dur > 0:
                 needed = voice_offset + voice_dur + 0.12
                 out_dur = min(avail_dur, max(target_sec, needed))
@@ -630,7 +651,8 @@ def compose_episode_mp4(
                     out_dur = min(raw_dur - trim_head, needed)
             else:
                 out_dur = min(avail_dur, target_sec)
-            out_dur = max(1.4, round(out_dur, 3))
+            # 严格对齐 24fps 整帧时长，彻底消除 30–60 镜累积音画漂移
+            out_dur = max(1.4, round(round(out_dur * float(fps)) / float(fps), 4))
 
             # 先构建 Track 1 对白 WAV，再用 RMS 能量包络实测人声起止时间给字幕精准对齐！
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
@@ -750,7 +772,7 @@ def compose_episode_mp4(
                 "ambient_sound": clip.get("ambient_sound") or "indoor_hum",
                 "bgm_mood": clip.get("bgm_mood") or "mystery_tension",
                 "sfx_cue": clip.get("sfx_cue") or "none",
-                "has_voice": bool(apath),
+                "has_voice": bool(apath or (use_native_audio and bool(dialogue))),
             })
 
         # 拼接纯视频流（无损 stream copy）

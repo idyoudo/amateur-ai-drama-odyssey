@@ -67,15 +67,15 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
     "1) **4–5 个核心大场**（严禁拆成 12–15 个碎片流水账！每场演透 25–50 秒高密度冲突，每 45 秒必有一次反转或爽点）；\n"
     "2) 第 1 场 `beat_role=\"hook_0_3s\"` 黄金3秒直接抛最强冲突/异象（`sfx_cue=\"impact_boom\"`），最后 1 场 `beat_role=\"cliffhanger_freeze\"` 必留强悬念断章（`sfx_cue=\"cliff_sting\"`）；\n"
     "3) **每场必须含 2–4 轮有来有回的 A/B 角色短打对白 `dialogue_turns`**（每句 6–20 字、极度口语化、每轮必填 `vocal_delivery` 与 `physical_beat` 让台词和画面动作融为一体，严禁照着小说书稿念说明文！），每轮 `speaker` 严格属于本场 `characters`；\n"
-    "4) 音色差异化分配（禁止全剧男女各挤 1 个音色！）：少年 `longjielidou`、少女 `longanlingxin`、都市/严厉女 `longxiaochun`、暴躁中年男 `longanlufeng`、豪爽大汉 `longlaotie`、低沉神秘男 `longshu`、干练青年男 `longshuo`；\n"
+    "4) 音色差异化分配（禁止全剧男女各挤 1 个音色！）：少年 `longjielidou`、少女 `longanlingxin`、都市/严厉女 `longxiaochun`、暴躁中年男 `longanlufeng`、豪爽大汉 `longlaotie`、低沉神秘男 `longanzhi`、干练青年男 `longshuo`；\n"
     "5) 角色外貌/服装与场景陈设必须写具体可画细节，严禁出现任何模板空词。\n"
     "只输出合法 JSON。"
 )
 
 
 def build_script_messages(logline, mode="half_hour", genre="", formula="",
-                          characters=None, memory_context="", episode=1):
-    """拆分为字节恒定 System（全季 1–500 集零变化，最大化 Qwen 前缀缓存命中）与动态 User（集号、出场角色与原著片段）。"""
+                          characters=None, memory_context="", episode=1, existing_locations=None):
+    """拆分为字节恒定 System（全季 1–500 集零变化，最大化 Qwen 前缀缓存命中）与动态 User（集号、出场角色、已有场景与原著片段）。"""
     if mode == "short_drama":
         sys_parts = [SHORT_DRAMA_PROMPT_TEMPLATE % logline]
     else:
@@ -88,11 +88,18 @@ def build_script_messages(logline, mode="half_hour", genre="", formula="",
 
     user_parts = ["当前为第 %d 集（形态：%s）。" % (episode, mode)]
     if characters:
-        real_chars = [str(c) for c in characters[:8] if str(c) not in ("主角", "配角")]
+        real_chars = [str(c) for c in characters if str(c) not in ("主角", "配角", "旁白", "画外音")][:12]
         if real_chars:
             user_parts.append("既有角色设定（请沿用这些真名）：%s。" % "；".join(real_chars))
+    if existing_locations:
+        loc_tags = []
+        for l in existing_locations[:10]:
+            if isinstance(l, dict) and l.get("name"):
+                loc_tags.append("%s=%s" % (l.get("location_id") or "", l.get("name")))
+        if loc_tags:
+            user_parts.append("全剧既有核心场景（复现旧场景必须沿用原 location_id，新增场景请递增编号避免撞号）：%s。" % "；".join(loc_tags))
     if memory_context:
-        user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:3400])
+        user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:6400])
     user_prompt = "\n".join(user_parts)
     return sys_prompt, user_prompt
 
@@ -309,10 +316,15 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         ol = outline.make_outline("half_hour", scenes, 0.24, 0.50, 0.80, list(enums.TRUBY_NODES))
 
     chars_raw = (data or {}).get("characters") or (data or {}).get("角色")
+    _BAD_CHAR_NAMES = {"主角", "配角", "旁白", "画外音", "路人", "群众"}
     if isinstance(chars_raw, list) and chars_raw:
-        ol["extracted_characters"] = [c for c in chars_raw if isinstance(c, dict) and c.get("name")][:8]
+        ol["extracted_characters"] = [
+            c for c in chars_raw
+            if isinstance(c, dict) and str(c.get("name") or "").strip()
+            and str(c.get("name") or "").strip() not in _BAD_CHAR_NAMES
+        ][:10]
     elif seen_char_names:
-        ol["extracted_characters"] = [{"name": cn} for cn in seen_char_names[:6]]
+        ol["extracted_characters"] = [{"name": cn} for cn in seen_char_names if cn not in _BAD_CHAR_NAMES][:8]
     if extracted_locations:
         ol["extracted_locations"] = extracted_locations
     elif mode == "short_drama":
@@ -351,28 +363,42 @@ def _extract_llm_text(sub, result):
     return text
 
 
+def _merge_usage(acc, extra):
+    if not isinstance(extra, dict):
+        return acc
+    out = dict(acc or {})
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "input_tokens", "output_tokens"):
+        if extra.get(k) is not None:
+            out[k] = int(out.get(k) or 0) + int(extra.get(k) or 0)
+    return out
+
+
 def generate_outline(logline, adapter, episode=1, mode="half_hour",
-                     genre="", formula="", characters=None, memory_context=""):
+                     genre="", formula="", characters=None, memory_context="", existing_locations=None):
     """调 LLM（或 Mock）生成 Step Outline，结构校验后返回 (outline, checkpoint)。
 
-    真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与 token 用量）；
-    若首次输出被提前截断或键名异常（<6 场实质内容），自动带格式提醒重试 1 次；仍失败或 Mock 则回退确定性 outline。
+    真实 LLM：解析其 JSON 输出为 outline（同步带出角色圣经与累计 token 用量）；
+    若首次输出被提前截断、空响应或键名异常，自动带格式提醒重试 1 次；仍失败或 Mock 则回退确定性 outline。
     结构不合规抛 ValueError（上游 worker 转 content_reject 失败，不自动重试）。
     """
     sys_prompt, user_prompt = build_script_messages(
         logline, mode=mode, genre=genre, formula=formula,
-        characters=characters, memory_context=memory_context, episode=episode)
+        characters=characters, memory_context=memory_context, episode=episode,
+        existing_locations=existing_locations)
     sub = adapter.submit({
         "system_prompt": sys_prompt,
         "prompt": user_prompt,
         "enable_thinking": False,
         "json_mode": True,
+        "max_tokens": 4096,
     })
     result = adapter.query(sub["task_id"])
     text = _extract_llm_text(sub, result)
     parsed = _parse_llm_outline(text, episode, mode=mode)
-    # 真实大模型偶发提前截断或改写 JSON 键名导致解析为 None 时，自动显式提醒重试 1 次
-    if parsed is None and text and not str(sub.get("task_id", "")).startswith("mock:"):
+    total_usage = _merge_usage({}, sub.get("usage") if isinstance(sub, dict) else {})
+    total_elapsed = int((sub.get("elapsed_ms") if isinstance(sub, dict) else 0) or 0)
+    # 真实大模型偶发空响应、提前截断或改写 JSON 键名导致解析为 None 时，自动显式提醒重试 1 次
+    if parsed is None and not str(sub.get("task_id", "")).startswith("mock:"):
         if mode == "short_drama":
             retry_prompt = (
                 user_prompt
@@ -390,8 +416,11 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
             "prompt": retry_prompt,
             "enable_thinking": False,
             "json_mode": True,
+            "max_tokens": 4096,
         })
         result2 = adapter.query(sub2["task_id"])
+        total_usage = _merge_usage(total_usage, sub2.get("usage") if isinstance(sub2, dict) else {})
+        total_elapsed += int((sub2.get("elapsed_ms") if isinstance(sub2, dict) else 0) or 0)
         text2 = _extract_llm_text(sub2, result2)
         parsed2 = _parse_llm_outline(text2, episode, mode=mode)
         if parsed2 is not None:
@@ -410,8 +439,11 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
                     "prompt": user_prompt + "\n\n" + repair_hint,
                     "enable_thinking": False,
                     "json_mode": True,
+                    "max_tokens": 4096,
                 })
                 res_fix = adapter.query(sub_fix["task_id"])
+                total_usage = _merge_usage(total_usage, sub_fix.get("usage") if isinstance(sub_fix, dict) else {})
+                total_elapsed += int((sub_fix.get("elapsed_ms") if isinstance(sub_fix, dict) else 0) or 0)
                 txt_fix = _extract_llm_text(sub_fix, res_fix)
                 parsed_fix = _parse_llm_outline(txt_fix, episode, mode=mode)
                 if parsed_fix is not None:
@@ -425,13 +457,11 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
         violations = outline.validate_outline(ol)
         if violations:
             raise ValueError("生成的 outline 结构不合规：%s" % ";".join(violations))
-    usage = (sub.get("usage") if isinstance(sub, dict) else None) or {}
-    elapsed_ms = (sub.get("elapsed_ms") if isinstance(sub, dict) else 0) or 0
     checkpoint = {
         "produced_keys": [result.get("result", {}).get("object_key", "llm/outline" if real_llm else "mock/outline")],
         "real_llm": real_llm,
-        "usage": usage,
-        "elapsed_ms": elapsed_ms,
+        "usage": total_usage,
+        "elapsed_ms": total_elapsed,
         "retention_score": retention_report,
     }
     return ol, checkpoint

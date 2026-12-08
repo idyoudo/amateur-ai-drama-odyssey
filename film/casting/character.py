@@ -45,12 +45,12 @@ def compile_anchor_prompt(bible, view="front"):
     view_desc = _VIEW_DIRECTIVES.get(view, _VIEW_DIRECTIVES["front"])
     parts = [
         "[角色身份锁定：%s]" % name,
-        vis.get("appearance") or "轮廓清晰、极具辨识度的主角面孔",
-        "气质与神态：%s（%s）" % (per.get("archetype") or "立体主角", per.get("flaw_contrast") or "外冷内热"),
-        "服装锁定：%s" % (vis.get("costume") or "固定主色调服装"),
-        "记忆道具：%s" % (vis.get("signature_prop") or "固定随身配饰"),
+        vis.get("appearance") or "原创东亚面孔，五官端正清晰",
+        "气质与神态：%s（%s）" % (per.get("archetype") or "核心角色", per.get("flaw_contrast") or "外冷内热"),
+        "服装锁定：%s" % (vis.get("costume") or "简洁日常素色服饰"),
+        "记忆道具：%s" % (vis.get("signature_prop") or "随身常备物件"),
         "拍摄视角：%s" % view_desc,
-        "画风约束：%s" % (vis.get("art_style") or "电影级写实光影，高一致性角色设定图"),
+        "画风约束：%s" % (vis.get("art_style") or "电影级统一光影，高一致性角色设定图"),
     ]
     return "，".join(parts)
 

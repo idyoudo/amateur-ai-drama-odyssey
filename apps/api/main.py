@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import case, create_engine, select, func, or_
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 
 from apps.api import auth
 from film import formats as fmt
@@ -2087,9 +2088,10 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
     s.flush()
     by_name = {c.name: c for c in existing}
     used_voices = [c.voice_key for c in existing if c.voice_key and c.voice_key != "v1"]
+    _BAD_NAMES = {"主角", "配角", "旁白", "画外音", "路人", "群众"}
     for ec in extracted_chars:
         name = str(ec.get("name") or "").strip()[:64]
-        if not name:
+        if not name or name in _BAD_NAMES:
             continue
         cur = by_name.get(name)
         if cur and cur.voice_key and cur.voice_key not in ("", "v1"):
@@ -2097,23 +2099,31 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
         else:
             voice = acting_mod.pick_distinct_voice(ec, used_voices=used_voices)
             used_voices.append(voice)
-        old_vis = ((cur.source_meta or {}).get("bible") or {}).get("visual") or {} if cur else {}
+        cur_meta = dict(cur.source_meta or {}) if cur else {}
+        old_bib = cur_meta.get("bible") or {}
+        old_vis = old_bib.get("visual") or {}
+        old_per = old_bib.get("persona") or {}
+        has_locked_portrait = bool(cur and media_cache.is_media_url(cur_meta.get("portrait_url")))
         app_raw = str(ec.get("appearance") or "").strip()
         cos_raw = str(ec.get("costume") or "").strip()
         prop_raw = str(ec.get("signature_prop") or "").strip()
-        # 绝不注入空壳占位词（如"轮廓立体、极具辨识度"/"固定主色调服装"），有具体外貌才覆盖
-        if not app_raw or "轮廓立体" in app_raw:
+        # 已有锁定定妆照的角色冻结视觉外貌/服装，防止第 2..N 集剧本漂移破坏第 1 集定妆一致性
+        if has_locked_portrait and str(old_vis.get("appearance") or "").strip():
             app_raw = str(old_vis.get("appearance") or "").strip()
-        if not cos_raw or "固定主色调服装" in cos_raw:
+        elif not app_raw or "轮廓立体" in app_raw:
+            app_raw = str(old_vis.get("appearance") or "").strip()
+        if has_locked_portrait and str(old_vis.get("costume") or "").strip():
+            cos_raw = str(old_vis.get("costume") or "").strip()
+        elif not cos_raw or "固定主色调服装" in cos_raw:
             cos_raw = str(old_vis.get("costume") or "").strip()
         if not prop_raw or "标志性随身物件" in prop_raw:
             prop_raw = str(old_vis.get("signature_prop") or "").strip()
         bib = m3ch.build_character_bible(
             name,
-            archetype=str(ec.get("archetype") or "核心角色"),
-            flaw_contrast=str(ec.get("flaw_contrast") or "外冷内热"),
-            obsession=str(ec.get("obsession") or "突破困境"),
-            speech_style=str(ec.get("speech_style") or "短句有锋芒"),
+            archetype=str(ec.get("archetype") or old_per.get("archetype") or "核心角色"),
+            flaw_contrast=str(ec.get("flaw_contrast") or old_per.get("flaw_contrast") or "外冷内热"),
+            obsession=str(ec.get("obsession") or old_per.get("obsession") or "突破困境"),
+            speech_style=str(ec.get("speech_style") or old_per.get("speech_style") or "短句有锋芒"),
             appearance=app_raw,
             costume=cos_raw,
             signature_prop=prop_raw,
@@ -2124,49 +2134,81 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
                 anchors=["front", "side", "full_body"], status="待定妆",
                 source_meta={"bible": bib}))
         else:
-            meta = dict(cur.source_meta or {})
-            meta["bible"] = bib
-            cur.source_meta = meta
+            cur_meta["bible"] = bib
+            cur.source_meta = cur_meta
+            flag_modified(cur, "source_meta")
             if not cur.voice_key or cur.voice_key == "v1":
                 cur.voice_key = voice
     s.flush()
     return _project_character_maps(s, project_id)
 
 
-def _sync_extracted_locations(p, extracted_locs):
-    """合并剧本抽出的场景定景列表到 Project.source_meta['locations']（保留已生成的定景图）。"""
+def _sync_extracted_locations(p, extracted_locs, scenes=None):
+    """合并剧本抽出的场景定景列表到 Project.source_meta['locations']（按场景名优先匹配；跨集 LOC_01 撞号自动分配全局新号并回写 scenes，绝不串图或覆盖旧场景）。"""
     if not extracted_locs:
         return (p.source_meta or {}).get("locations") or []
     sm = dict(p.source_meta or {})
-    existing = list(sm.get("locations") or [])
-    by_key = {}
+    existing = [dict(x) for x in (sm.get("locations") or []) if isinstance(x, dict)]
+    by_name = {}
+    used_lids = set()
     for loc in existing:
-        if isinstance(loc, dict):
-            if loc.get("location_id"):
-                by_key[str(loc["location_id"])] = loc
-            if loc.get("name"):
-                by_key[str(loc["name"])] = loc
-    merged = []
-    seen = set()
+        if loc.get("name"):
+            by_name[str(loc["name"]).strip()] = loc
+        if loc.get("location_id"):
+            used_lids.add(str(loc["location_id"]).strip())
+
+    def _next_global_lid():
+        n = 1
+        while True:
+            cand = "LOC_%02d" % n if n < 100 else "LOC_%03d" % n
+            if cand not in used_lids:
+                used_lids.add(cand)
+                return cand
+            n += 1
+
+    id_remap = {}
     for loc in extracted_locs:
         if not isinstance(loc, dict) or not loc.get("name"):
             continue
-        lid = str(loc.get("location_id") or "").strip()
+        raw_lid = str(loc.get("location_id") or "").strip()
         lname = str(loc.get("name") or "").strip()
-        old = by_key.get(lid) or by_key.get(lname) or {}
-        rec = dict(old)
-        rec.update({k: v for k, v in loc.items() if v not in (None, "")})
-        if old.get("image_key"):
-            rec["image_key"] = old["image_key"]
-        merged.append(rec)
-        seen.add(rec.get("location_id") or lname)
-    for loc in existing:
-        k = (loc.get("location_id") or loc.get("name")) if isinstance(loc, dict) else None
-        if k and k not in seen:
-            merged.append(loc)
-    sm["locations"] = merged
+        old = by_name.get(lname)
+        if old is not None:
+            canon_lid = str(old.get("location_id") or raw_lid or _next_global_lid()).strip()
+            for k, v in loc.items():
+                if k in ("location_id", "image_key"):
+                    continue
+                if v not in (None, "") and not (k == "visual_anchor" and old.get("image_key") and old.get("visual_anchor")):
+                    old[k] = v
+            old["location_id"] = canon_lid
+            if raw_lid and raw_lid != canon_lid:
+                id_remap[raw_lid] = canon_lid
+        else:
+            if not raw_lid or raw_lid in used_lids:
+                new_lid = _next_global_lid()
+            else:
+                new_lid = raw_lid
+                used_lids.add(new_lid)
+            rec = dict(loc)
+            rec["location_id"] = new_lid
+            rec["name"] = lname
+            rec.pop("image_key", None)
+            existing.append(rec)
+            by_name[lname] = rec
+            if raw_lid and raw_lid != new_lid:
+                id_remap[raw_lid] = new_lid
+
+    if scenes and id_remap:
+        for sc in scenes:
+            if isinstance(sc, dict):
+                slid = str(sc.get("location_id") or "").strip()
+                if slid in id_remap:
+                    sc["location_id"] = id_remap[slid]
+
+    sm["locations"] = existing
     p.source_meta = sm
-    return merged
+    flag_modified(p, "source_meta")
+    return existing
 
 
 def _project_location_image(p, location_id="", location_name=""):
@@ -2320,8 +2362,10 @@ def run_project(project_id: int, reset_shots: bool = False):
 
         shots_all = []
         total_eps = p.episodes or 6
+        # 超大规模长季保护（100–500 集绝不在单次同步 HTTP 里批量写入上万条 Mock 骨架，仅首运行初始化第 1..min(6,N) 集，后续集按需/批次生成）
+        init_eps = min(total_eps, 6)
         ep1_meta = {"real_llm": False, "usage": {}, "elapsed_ms": 0}
-        for _ep in range(1, total_eps + 1):
+        for _ep in range(1, init_eps + 1):
             if _ep in protected_eps and _ep in existing_scripts:
                 # 已有 AI 精写剧本或已付费关键帧/视频/配音的分集受保护，运行流水线绝不静默覆盖
                 continue
@@ -2333,7 +2377,8 @@ def run_project(project_id: int, reset_shots: bool = False):
                     ol, cp1 = m2gen.generate_outline(
                         p.logline, real_text_ad, episode=1, mode=script_mode,
                         genre=p.genre or "", formula=formula_name,
-                        characters=char_names, memory_context=excerpt)
+                        characters=char_names, memory_context=excerpt,
+                        existing_locations=(p.source_meta or {}).get("locations") or [])
                     ep1_meta = {"real_llm": bool(cp1.get("real_llm")),
                                 "usage": cp1.get("usage") or {},
                                 "elapsed_ms": cp1.get("elapsed_ms") or 0}
@@ -2348,7 +2393,14 @@ def run_project(project_id: int, reset_shots: bool = False):
                     bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
                     char_names = list(bibles.keys()) or char_names
                 if ol.get("extracted_locations"):
-                    _sync_extracted_locations(p, ol["extracted_locations"])
+                    _sync_extracted_locations(p, ol["extracted_locations"], scenes=ol.get("scenes"))
+                if ep1_meta.get("real_llm"):
+                    from film import memory as mem_mod
+                    sm_rm = dict(p.source_meta or {})
+                    base_rm = mem_mod.init_rolling_memory(world_bible=p.logline or "", pinned_entities=char_names[:4])
+                    sm_rm["rolling_memory"] = mem_mod.advance_rolling_memory(base_rm, 1, ep_outline=ol)
+                    p.source_meta = sm_rm
+                    flag_modified(p, "source_meta")
             else:
                 ol, _ = m2gen.generate_outline(p.logline, mock_text_ad, episode=_ep)
             viol = [] if ol.get("form") == "short_drama" else m2out.validate_outline(ol)
@@ -2429,14 +2481,15 @@ def rewrite_episode_script(project_id: int, body: dict = None):
             ol, cp = m2gen.generate_outline(
                 p.logline, text_ad, episode=ep, mode=script_mode,
                 genre=p.genre or "", formula=formula_name,
-                characters=char_names, memory_context=mem)
+                characters=char_names, memory_context=mem,
+                existing_locations=(p.source_meta or {}).get("locations") or [])
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="AI 精写剧本失败：%s" % e)
         if ol.get("extracted_characters"):
             bibles, _ = _sync_extracted_characters(s, project_id, ol["extracted_characters"])
             char_names = list(bibles.keys()) or char_names
         if ol.get("extracted_locations"):
-            _sync_extracted_locations(p, ol["extracted_locations"])
+            _sync_extracted_locations(p, ol["extracted_locations"], scenes=ol.get("scenes"))
         if cp.get("usage") or cp.get("real_llm"):
             _record_usage(s, "text", "script_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
                           project_id=project_id, episode_id=ep,
@@ -2448,7 +2501,8 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         ret_rep = cp.get("retention_score") or ol.get("retention_score")
         s.add(jobs_db.Script(project_id=project_id, episode_id=ep, form=ol["form"],
                              scenes=ol["scenes"],
-                             structure={"violations": viol, "beats_covered": 15,
+                             structure={"violations": viol,
+                                        "beats_covered": len(ol.get("scenes") or []) if ol.get("form") == "short_drama" else 15,
                                         "truby": list(m2out.enums.TRUBY_NODES),
                                         "ppi": ol.get("ppi", ol.get("act1_break", 0.22)),
                                         "midpoint": ol.get("midpoint", 0.50),
@@ -2459,12 +2513,14 @@ def rewrite_episode_script(project_id: int, body: dict = None):
                                         "real_llm": bool(cp.get("real_llm")),
                                         "usage": cp.get("usage") or {},
                                         "elapsed_ms": cp.get("elapsed_ms") or 0}))
-        # 推进 O(1) 滚动记忆并同步更新 EpisodePlan（若有）
+        # 仅在真实 LLM 成功且不倒退集序时推进 O(1) 滚动记忆（防 Mock 污染与重改旧集倒退记忆）
         sm_upd = dict(p.source_meta or {})
         base_rm = sm_upd.get("rolling_memory") if isinstance(sm_upd.get("rolling_memory"), dict) else mem_mod.init_rolling_memory(
             world_bible=p.logline or "", pinned_entities=char_names[:4])
-        sm_upd["rolling_memory"] = mem_mod.advance_rolling_memory(base_rm, ep, ep_outline=ol)
-        p.source_meta = sm_upd
+        if cp.get("real_llm") and ep >= int(base_rm.get("last_episode") or 0):
+            sm_upd["rolling_memory"] = mem_mod.advance_rolling_memory(base_rm, ep, ep_outline=ol)
+            p.source_meta = sm_upd
+            flag_modified(p, "source_meta")
         ep_plan_row = s.scalars(select(jobs_db.EpisodePlan).where(
             jobs_db.EpisodePlan.project_id == project_id,
             jobs_db.EpisodePlan.episode_no == ep,
@@ -2599,13 +2655,23 @@ def batch_shots(project_id: int, body: dict):
         rows = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.id.in_(ids)).order_by(jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
-        # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 全部角色净图；镜 2..K 挂上一镜尾帧/关键帧 + 主角色 + 场景图）
+        # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 角色净图；镜 2..K 挂上一镜尾帧/关键帧 + 说话角色 + 场景图，确保场景绝不被挤掉）
+        from film import preflight_qc as _pqc
         scene_last_frame = {}
+        p_is_short = ((p.episode_seconds if p else 1800) or 1800) <= 300
+        p_aspect = str(((p.delivery_spec or {}).get("master") if p else "") or ("9:16" if p_is_short else "16:9"))
+        img_size = "720*1280" if "9:16" in p_aspect else "1280*720"
+        portrait_keys = list(portraits.keys())
         for r in rows:
             if real_mode:
                 cont = r.continuity or {}
                 loc_img = _project_location_image(p, cont.get("location_id") or "", cont.get("location") or "") if p else ""
-                char_refs = [portraits[cn] for cn in (r.characters or []) if portraits.get(cn)]
+                char_refs = []
+                for cn in (r.characters or []):
+                    m_cn = _pqc._match_char_name(cn, portrait_keys) if cn else ""
+                    pu = portraits.get(cn) or (portraits.get(m_cn) if m_cn else "")
+                    if pu and pu not in char_refs:
+                        char_refs.append(pu)
                 sc_key = (r.episode_id, r.scene_no)
                 prev_ref = scene_last_frame.get(sc_key)
                 if not prev_ref:
@@ -2623,12 +2689,21 @@ def batch_shots(project_id: int, body: dict):
                             prev_ref = cand_ref
                 ordered_raw_refs = []
                 if prev_ref:
+                    # 镜 2..K：上一镜尾帧 + 说话主角 + 场景基准图（3 槽齐全不挤掉场景锚点）
                     ordered_raw_refs.append(prev_ref)
-                for cr in char_refs[:2]:
-                    if cr not in ordered_raw_refs:
-                        ordered_raw_refs.append(cr)
-                if loc_img and loc_img not in ordered_raw_refs:
-                    ordered_raw_refs.append(loc_img)
+                    if char_refs:
+                        ordered_raw_refs.append(char_refs[0])
+                    if loc_img and loc_img not in ordered_raw_refs:
+                        ordered_raw_refs.append(loc_img)
+                    elif len(char_refs) > 1 and char_refs[1] not in ordered_raw_refs:
+                        ordered_raw_refs.append(char_refs[1])
+                else:
+                    # 镜 1：场景基准图 + 最多 2 位角色净图
+                    if loc_img:
+                        ordered_raw_refs.append(loc_img)
+                    for cr in char_refs[:2]:
+                        if cr not in ordered_raw_refs:
+                            ordered_raw_refs.append(cr)
                 refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:3]]
                 try:
                     safe_prompt = _apply_safety_prompt(
@@ -2637,9 +2712,14 @@ def batch_shots(project_id: int, body: dict):
                         character_bibles=bibles,
                     )
                     sub = img_ad.submit({"prompt": safe_prompt,
-                                         "reference_images": refs, "n": 1})
-                    url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
-                    r.image_key = url or ("mock/shot_%d.png" % r.shot_no)
+                                         "reference_images": refs, "n": 1, "size": img_size})
+                    raw_url = str(sub.get("url") or "").strip()
+                    if not raw_url:
+                        raise RuntimeError("供应商返回空图片 URL")
+                    url = media_cache.persist_remote_media(raw_url, kind="image", default_ext=".png")
+                    if not (media_cache.is_media_url(url) or media_cache.is_remote_url(url)):
+                        raise RuntimeError("关键帧图片持久化失败")
+                    r.image_key = url
                     r.status = "已生成"
                     if media_cache.is_media_url(r.image_key):
                         scene_last_frame[sc_key] = r.image_key
@@ -2768,8 +2848,9 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
         cont["tts_fallback_reason"] = ""
         cont["acting_instruction"] = acting_spec["instruction"]
         cont["acting_rate"] = acting_spec["rate"]
-    sh.continuity = cont
-    return cont, real_mode
+    sh.continuity = dict(cont)
+    flag_modified(sh, "continuity")
+    return dict(cont), real_mode
 
 
 @app.post("/api/dramas/{project_id}/characters/auto-cast-voices")
@@ -2787,11 +2868,12 @@ def auto_cast_project_voices(project_id: int):
         for c in chars:
             bib = ((c.source_meta or {}).get("bible") or {})
             vis = bib.get("visual") or {}
+            per = bib.get("persona") or {}
             info = {
                 "name": c.name,
-                "archetype": bib.get("archetype") or "",
+                "archetype": per.get("archetype") or bib.get("archetype") or "",
                 "appearance": vis.get("appearance") or "",
-                "speech_style": bib.get("speech_style") or "",
+                "speech_style": per.get("speech_style") or bib.get("speech_style") or "",
                 "voice_key": "",
             }
             vk = acting_mod.pick_distinct_voice(info, used_voices=used)
@@ -2804,7 +2886,7 @@ def auto_cast_project_voices(project_id: int):
 
 @app.post("/api/shots/{shot_id}/video")
 def gen_shot_video(shot_id: int, body: dict = None):
-    """导演单镜音频驱动图生视频（Audio-First）：有台词镜先出情感配音，再传入 Wan 2.6 audio_url 与演戏指令实现口型表演合一。"""
+    """导演单镜音频驱动图生视频（Audio-First）：有台词镜先出情感配音，再传入 Wan 3.0 reference_audio 与演戏指令实现口型表演合一。"""
     from film import acting as acting_mod
     from film.suppliers import adapter as sup_adapter
     body = body or {}
@@ -2812,22 +2894,30 @@ def gen_shot_video(shot_id: int, body: dict = None):
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
+        cont = dict(sh.continuity or {})
+        # 防重复扣费护栏：已在云端渲染中的镜头默认返回既有 task_id，除非显式传 force=True
+        if cont.get("video_status") == "生成中" and cont.get("video_task_id") and not bool(body.get("force")):
+            return {"shot_id": shot_id, "status": cont["video_status"],
+                    "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"),
+                    "audio_driven": bool(cont.get("audio_driven")),
+                    "use_native_audio": bool(cont.get("use_native_audio")),
+                    "already_running": True, "real": not str(cont.get("video_task_id")).startswith("mock:")}
         route_res = _resolve_shot_video_cfg(sh, explicit_profile_id=body.get("profile_id"))
         vid_cfg = route_res["video_cfg"]
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
         bibles_v, portraits_v = _project_character_maps(s, sh.project_id)
-        cont = dict(sh.continuity or {})
 
-        # Audio-First 铁律：有台词镜若尚未配音，先自动生成情感演戏配音，再传入 audio_url 驱动口型与肢体表演
+        # Audio-First 铁律：有台词镜若尚未配音，先自动生成情感演戏配音并立即落库（防后续视频提交异常回滚已付费配音，并规避 SQLAlchemy JSON 脏标记丢失！）
         auto_audio_drive = bool(body.get("auto_audio_drive", True))
         if real_mode and auto_audio_drive and (sh.dialogue or "").strip() and not _resolve_public_audio_url(cont):
             try:
                 upd_cont, _ = _synthesize_shot_voice_in_session(s, sh, {})
                 if upd_cont:
-                    cont = upd_cont
-            except Exception:  # noqa: BLE001
-                pass
+                    s.commit()
+                    cont = dict(upd_cont)
+            except Exception as _tts_e:  # noqa: BLE001
+                cont["tts_fallback_reason"] = str(_tts_e)[:180]
 
         drive_audio_url = _resolve_public_audio_url(cont) if (auto_audio_drive and (sh.dialogue or "").strip()) else ""
         base_prompt = _apply_safety_prompt(
@@ -2903,7 +2993,8 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["use_native_audio"] = False
             cont["video_fallback_reason"] = ""
             cont.pop("video_error", None)
-        sh.continuity = cont
+        sh.continuity = dict(cont)
+        flag_modified(sh, "continuity")
         s.commit()
     return {"shot_id": shot_id, "status": cont["video_status"],
             "task_id": cont.get("video_task_id"), "video_url": cont.get("video_url"),
@@ -2979,7 +3070,8 @@ def refresh_shot_video(shot_id: int):
                 )
             elif code or msg:
                 cont["video_error"] = ("%s：%s" % (code, msg)).strip("：")
-        sh.continuity = cont
+        sh.continuity = dict(cont)
+        flag_modified(sh, "continuity")
         s.commit()
     return {"shot_id": shot_id, "status": cont.get("video_status"),
             "video_url": cont.get("video_url"), "error": cont.get("video_error")}
@@ -5547,27 +5639,41 @@ def _set_auto_produce_state(project_id: int, episode_no: int, **kwargs):
         _AUTO_PRODUCE_STATE[key] = cur
 
 
+def _is_auto_produce_cancelled(project_id: int, episode_no: int) -> bool:
+    with _AUTO_PRODUCE_LOCK:
+        st = _AUTO_PRODUCE_STATE.get((int(project_id), int(episode_no))) or {}
+        return bool(st.get("cancel_requested"))
+
+
 def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
-    """后台单集全自动制片引擎：剧本/分镜 → 选角定妆/定景 → 门禁 → 关键帧 → 情感配音 → 音频驱动视频 → 4轨MP4合成。"""
+    """后台单集全自动制片引擎：单集剧本/分镜 → 选角定妆/定景 → 严格门禁 → 关键帧 → 情感配音 → 有界超时视频轮询 → 4轨MP4合成。"""
     import time as _t
+    worker_deadline = _t.time() + 45 * 60.0  # 45 分钟总上限，绝不无限死锁
     try:
-        # 1) 剧本与连续分镜
+        # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
         _set_auto_produce_state(project_id, episode_no, status="running", step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
         with Session() as s:
             sc = s.scalars(select(jobs_db.Script).where(
                 jobs_db.Script.project_id == project_id,
                 jobs_db.Script.episode_id == episode_no,
             )).first()
-            shot_cnt = int(s.scalar(select(func.count(jobs_db.Shot.id)).where(
+            ep_shots_cur = s.scalars(select(jobs_db.Shot).where(
                 jobs_db.Shot.project_id == project_id,
                 jobs_db.Shot.episode_id == episode_no,
-            )) or 0)
+            )).all()
             is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
-        if (sc is None) or (not is_real_sc) or shot_cnt == 0:
-            if episode_no == 1:
-                run_project(project_id, reset_shots=True)
-            else:
-                rewrite_episode_script(project_id, {"episode": episode_no, "rebuild_shots": True})
+            has_paid_media = any(_shot_has_real_media(x) for x in ep_shots_cur)
+        if ((sc is None) or (not is_real_sc) or not ep_shots_cur) and not has_paid_media:
+            rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True})
+            if not rw.get("real"):
+                _set_auto_produce_state(project_id, episode_no, status="failed", step="script",
+                                        message="剧本生成未命中真实大模型",
+                                        error="当前未配置有效文本大模型或模型返回异常，已阻断后续付费生图/视频")
+                return
+
+        if _is_auto_produce_cancelled(project_id, episode_no):
+            _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+            return
 
         # 2) 差异化音色选角 + 角色净版定妆 + 场景定景基准图
         _set_auto_produce_state(project_id, episode_no, step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
@@ -5589,34 +5695,58 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
                 and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
             ]
         for cid, cname in missing_char_ids:
+            if _is_auto_produce_cancelled(project_id, episode_no):
+                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+                return
             _set_auto_produce_state(project_id, episode_no, step="casting", message="正在生成角色「%s」净版定妆照…" % cname)
             gen_character_portrait(project_id, cid, {"view": "clean"})
         _set_auto_produce_state(project_id, episode_no, step="locations", message="正在生成核心场景定景基准图…")
-        generate_location_anchors(project_id, {})
+        try:
+            generate_location_anchors(project_id, {})
+        except HTTPException as _loc_he:
+            if _loc_he.status_code != 422:
+                raise
 
-        # 3) 连续性 7 项门禁自检
-        qc = get_preflight_qc(project_id, episode=episode_no, strict=False)
+        # 3) 连续性 7 项严格门禁自检（strict=True，真实付费前严拦截）
+        qc = get_preflight_qc(project_id, episode=episode_no, strict=True)
         if not qc.get("ok") and qc.get("blockers"):
-            msg = "；".join(str(b.get("message") or b) for b in qc["blockers"][:2])
+            msg = "；".join(str(b.get("detail") or b.get("message") or b) for b in qc["blockers"][:2])
             _set_auto_produce_state(project_id, episode_no, status="failed", step="qc", message="门禁拦截", error=msg[:240])
             return
 
-        # 4) 批量关键帧（每批 3 镜顺延接力）
+        # 4) 批量关键帧（仅认真实媒体 URL，不信任旧版 /produce 写死的状态；失败自动重试 1 次，仍失败则阻断）
         with Session() as s:
             todo_kf = [
                 sh.id for sh in s.scalars(select(jobs_db.Shot).where(
                     jobs_db.Shot.project_id == project_id,
                     jobs_db.Shot.episode_id == episode_no,
                 ).order_by(jobs_db.Shot.shot_no)).all()
-                if not (sh.status in ("已生成", "已选定") or media_cache.is_media_url(sh.image_key))
+                if not media_cache.is_media_url(sh.image_key)
             ]
+        kf_failed = []
         for i in range(0, len(todo_kf), 3):
+            if _is_auto_produce_cancelled(project_id, episode_no):
+                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+                return
             chunk = todo_kf[i:i + 3]
             _set_auto_produce_state(project_id, episode_no, step="keyframes",
                                     message="正在生成关键帧 %d/%d…" % (min(len(todo_kf), i + len(chunk)), len(todo_kf)))
-            batch_shots(project_id, {"shot_ids": chunk, "episode": episode_no})
+            res_kf = batch_shots(project_id, {"shot_ids": chunk, "episode": episode_no})
+            if res_kf.get("failed"):
+                retry_ids = [f["shot_id"] for f in res_kf["failed"] if f.get("shot_id")]
+                if retry_ids:
+                    _t.sleep(2.0)
+                    res_kf2 = batch_shots(project_id, {"shot_ids": retry_ids, "episode": episode_no})
+                    if res_kf2.get("failed"):
+                        kf_failed.extend(res_kf2["failed"])
+        if kf_failed:
+            f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
+            _set_auto_produce_state(project_id, episode_no, status="failed", step="keyframes",
+                                    message="关键帧生成存在失败镜",
+                                    error="以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
+            return
 
-        # 5) Audio-First 情感配音（先出全部台词配音）
+        # 5) Audio-First 情感配音（逐镜带 1 次瞬时重试，不因单镜网络抖动整集崩溃）
         with Session() as s:
             todo_tts = [
                 (sh.id, sh.shot_no) for sh in s.scalars(select(jobs_db.Shot).where(
@@ -5626,13 +5756,31 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
                 if (sh.dialogue or "").strip()
                 and not media_cache.is_media_url(((sh.continuity or {}).get("voice_url") or ""))
             ]
+        tts_failed = []
         for idx_t, (sid, sno) in enumerate(todo_tts, 1):
+            if _is_auto_produce_cancelled(project_id, episode_no):
+                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+                return
             _set_auto_produce_state(project_id, episode_no, step="voice",
                                     message="正在生成情感配音 %d/%d（镜 %d）…" % (idx_t, len(todo_tts), sno))
-            gen_shot_voice(sid, {})
+            ok_t = False
+            for _att in range(2):
+                try:
+                    gen_shot_voice(sid, {})
+                    ok_t = True
+                    break
+                except Exception:  # noqa: BLE001
+                    _t.sleep(1.5)
+            if not ok_t:
+                tts_failed.append(sno)
             _t.sleep(0.35)
+        if tts_failed:
+            _set_auto_produce_state(project_id, episode_no, status="failed", step="voice",
+                                    message="情感配音存在失败镜",
+                                    error="以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
+            return
 
-        # 6) 音频驱动原生视频（并发限流 4 路 + 自动轮询）
+        # 6) 音频驱动原生视频（并发限流 4 路 + 单镜 15 分钟超时 + 连续查询异常上限 + 整集 45 分钟截止，绝不死循环）
         with Session() as s:
             all_ep_shots = s.scalars(select(jobs_db.Shot).where(
                 jobs_db.Shot.project_id == project_id,
@@ -5640,6 +5788,7 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
             ).order_by(jobs_db.Shot.shot_no)).all()
             pending_vid = []
             running_vid = []
+            submitted_at = {}
             for sh in all_ep_shots:
                 cont = sh.continuity or {}
                 vst = cont.get("video_status") or ""
@@ -5648,42 +5797,74 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
                     continue
                 if vst == "生成中" and cont.get("video_task_id"):
                     running_vid.append((sh.id, sh.shot_no))
+                    submitted_at[sh.id] = float(cont.get("video_submitted_at") or _t.time())
                 else:
                     pending_vid.append((sh.id, sh.shot_no))
 
         total_v = len(all_ep_shots)
         retries = {}
+        err_streak = {}
+        perm_failed = []
         while pending_vid or running_vid:
+            if _is_auto_produce_cancelled(project_id, episode_no):
+                _set_auto_produce_state(project_id, episode_no, status="cancelled", step="cancelled", message="已手动取消自动制片")
+                return
+            if _t.time() > worker_deadline:
+                for sid, sno in pending_vid + running_vid:
+                    perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
+                break
             while pending_vid and len(running_vid) < 4:
                 sid, sno = pending_vid.pop(0)
                 try:
                     res_v = gen_shot_video(sid, {})
                     if res_v.get("status") == "生成中":
                         running_vid.append((sid, sno))
-                except Exception:  # noqa: BLE001
+                        submitted_at[sid] = _t.time()
+                except Exception as _ve:  # noqa: BLE001
                     if retries.get(sid, 0) < 1:
                         retries[sid] = retries.get(sid, 0) + 1
                         pending_vid.append((sid, sno))
+                    else:
+                        perm_failed.append((sno, str(_ve)[:80]))
                 _t.sleep(0.4)
             if not running_vid:
                 break
             _t.sleep(6.0)
             still = []
+            now_t = _t.time()
             for sid, sno in running_vid:
+                if (now_t - float(submitted_at.get(sid, now_t))) > 15 * 60.0:
+                    perm_failed.append((sno, "单镜云端渲染超过 15 分钟超时"))
+                    continue
                 try:
                     rq = refresh_shot_video(sid)
+                    err_streak[sid] = 0
                     st_v = rq.get("status") or ""
                     if st_v == "生成中":
                         still.append((sid, sno))
-                    elif st_v == "失败" and retries.get(sid, 0) < 1:
-                        retries[sid] = retries.get(sid, 0) + 1
-                        pending_vid.append((sid, sno))
-                except Exception:  # noqa: BLE001
-                    still.append((sid, sno))
+                    elif st_v == "失败":
+                        if retries.get(sid, 0) < 1:
+                            retries[sid] = retries.get(sid, 0) + 1
+                            pending_vid.append((sid, sno))
+                        else:
+                            perm_failed.append((sno, str(rq.get("error") or "上游返回失败")[:80]))
+                except Exception as _qe:  # noqa: BLE001
+                    err_streak[sid] = err_streak.get(sid, 0) + 1
+                    if err_streak[sid] >= 5:
+                        perm_failed.append((sno, "连续查询失败 5 次：%s" % str(_qe)[:60]))
+                    else:
+                        still.append((sid, sno))
             running_vid = still
-            done_cnt = max(0, total_v - len(pending_vid) - len(running_vid))
+            done_cnt = max(0, total_v - len(pending_vid) - len(running_vid) - len(perm_failed))
             _set_auto_produce_state(project_id, episode_no, step="video",
                                     message="音频驱动视频渲染 %d/%d（%d 镜云端生成中）…" % (done_cnt, total_v, len(running_vid)))
+
+        if perm_failed:
+            f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
+            _set_auto_produce_state(project_id, episode_no, status="failed", step="video",
+                                    message="部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed),
+                                    error=f_desc[:260])
+            return
 
         # 7) 合成完整 4 轨 MP4 成片
         _set_auto_produce_state(project_id, episode_no, step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片…" % episode_no)
@@ -5701,20 +5882,42 @@ def _run_episode_auto_produce_worker(project_id: int, episode_no: int):
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce")
 def start_episode_auto_produce(project_id: int, episode_no: int):
-    """启动单集后台全自动制片（单飞防重复扣费）：从剧本到完整 MP4 成片一步到位。"""
+    """启动单集后台全自动制片（单锁原子单飞防重复扣费）：从剧本到完整 MP4 成片一步到位。"""
+    import time as _t
     ep = max(1, int(episode_no))
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-    cur = _get_auto_produce_state(project_id, ep)
-    if cur.get("status") == "running":
-        return {"started": False, "already_running": True, "state": cur}
-    _set_auto_produce_state(project_id, ep, status="running", step="starting",
-                            message="已启动第 %d 集全自动制片…" % ep, error="")
+    key = (int(project_id), int(ep))
+    with _AUTO_PRODUCE_LOCK:
+        cur = _AUTO_PRODUCE_STATE.get(key)
+        if cur and cur.get("status") == "running":
+            return {"started": False, "already_running": True, "state": dict(cur)}
+        new_st = {
+            "status": "running", "step": "starting",
+            "message": "已启动第 %d 集全自动制片…" % ep,
+            "error": "", "cancel_requested": False,
+            "updated_at": round(_t.time(), 1),
+        }
+        _AUTO_PRODUCE_STATE[key] = new_st
     th = threading.Thread(target=_run_episode_auto_produce_worker, args=(project_id, ep), daemon=True)
     th.start()
     return {"started": True, "already_running": False, "state": _get_auto_produce_state(project_id, ep)}
+
+
+@app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/cancel")
+def cancel_episode_auto_produce(project_id: int, episode_no: int):
+    """安全中止正在运行的单集自动制片任务（已完成阶段与资产均保留）。"""
+    ep = max(1, int(episode_no))
+    key = (int(project_id), int(ep))
+    with _AUTO_PRODUCE_LOCK:
+        cur = _AUTO_PRODUCE_STATE.get(key)
+        if not cur or cur.get("status") != "running":
+            return {"cancelled": False, "state": dict(cur) if cur else {"status": "idle"}}
+        cur["cancel_requested"] = True
+        cur["message"] = "正在安全停止当前步骤…"
+    return {"cancelled": True, "state": _get_auto_produce_state(project_id, ep)}
 
 
 @app.get("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/status")
@@ -5771,6 +5974,11 @@ def generate_location_anchors(project_id: int, body: dict = None):
         img_cfg = _project_model_config(project_id).get("image", {})
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        is_short_loc = (p.episode_seconds or 1800) <= 300
+        raw_aspect_loc = str((p.delivery_spec or {}).get("master") or ("9:16" if is_short_loc else "16:9"))
+        is_vert_loc = "9:16" in raw_aspect_loc
+        loc_aspect_label = "9:16 竖构图" if is_vert_loc else ("%s 横构图" % raw_aspect_loc)
+        loc_size = "720*1280" if is_vert_loc else "1280*720"
         generated = 0
         for loc in locs:
             if not isinstance(loc, dict):
@@ -5781,10 +5989,11 @@ def generate_location_anchors(project_id: int, body: dict = None):
             if not force and media_cache.is_media_url(loc.get("image_key")):
                 continue
             prompt = (
-                "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），9:16 竖构图。"
+                "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），%s。"
                 "场景：%s。环境陈设：%s。光照与时段：%s，%s/%s。"
             ) % (
                 preset["prompt_clause"],
+                loc_aspect_label,
                 loc.get("name") or "",
                 loc.get("visual_anchor") or loc.get("name") or "",
                 loc.get("lighting") or "电影级戏剧主光",
@@ -5793,7 +6002,7 @@ def generate_location_anchors(project_id: int, body: dict = None):
             )
             if real_mode:
                 try:
-                    sub = img_ad.submit({"prompt": prompt, "reference_images": [], "n": 1})
+                    sub = img_ad.submit({"prompt": prompt, "reference_images": [], "n": 1, "size": loc_size})
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
                 url = media_cache.persist_remote_media(sub.get("url") or "", kind="image", default_ext=".png")
@@ -5807,11 +6016,11 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 loc["image_key"] = "mock/location_%s.png" % (lid or "01")
                 loc["style_key"] = style_key
             generated += 1
-        from sqlalchemy.orm.attributes import flag_modified
-        sm["locations"] = locs
-        p.source_meta = sm
-        flag_modified(p, "source_meta")
-        s.commit()
+            # 每张定景图完成后立即落库，防止后续单张失败导致已付费定景图被回滚
+            sm["locations"] = [dict(x) if isinstance(x, dict) else x for x in locs]
+            p.source_meta = dict(sm)
+            flag_modified(p, "source_meta")
+            s.commit()
     return {"generated": generated, "locations": locs, "real": real_mode}
 
 
@@ -6440,7 +6649,14 @@ def start_season_batch(project_id: int, body: dict = None):
     ep_end = max(ep_start, int(body.get("ep_end") or ep_start))
     if (ep_end - ep_start + 1) > 20:
         raise HTTPException(status_code=422, detail="为防止失控扣费，单次批次最多 20 集，请分批运行（如 1–20、21–40）")
-    stages = [str(x).strip() for x in (body.get("stages") or ["script", "storyboard"]) if str(x).strip() in _STAGE_UNIT_COST_CNY]
+    raw_stages = [str(x).strip() for x in (body.get("stages") or ["script", "storyboard"]) if str(x).strip()]
+    unsupported = [x for x in raw_stages if x not in ("script", "storyboard")]
+    if unsupported and not bool(body.get("dry_run", False)):
+        raise HTTPException(
+            status_code=422,
+            detail="批量区间任务当前仅执行 script/storyboard 阶段（不支持的阶段：%s）；单集完整出图/配音/视频/MP4 请使用「一键自动制作本集」" % ",".join(unsupported),
+        )
+    stages = [x for x in raw_stages if x in _STAGE_UNIT_COST_CNY]
     if not stages:
         stages = ["script", "storyboard"]
     budget_cap = max(0.0, float(body.get("budget_cap_cny") or 0.0))

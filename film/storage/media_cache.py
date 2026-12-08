@@ -151,7 +151,7 @@ def resolve_for_provider(url, allow_data_uri=True):
     s = str(url or "").strip()
     if not s.startswith("/media/"):
         return s
-    base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    base = (os.environ.get("AADO_PUBLIC_BASE_URL") or os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     if base:
         return base + s
     if allow_data_uri:

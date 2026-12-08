@@ -67,7 +67,9 @@ class OpenAICompatText:
             msgs.append({"role": "system", "content": payload["system_prompt"]})
         msgs.append({"role": "user", "content": payload.get("prompt", "")})
         body = {"model": self.model, "messages": msgs}
-        if payload.get("enable_thinking") is False:
+        url_l = str(self.api_url or "").lower()
+        mod_l = str(self.model or "").lower()
+        if payload.get("enable_thinking") is False and ("dashscope" in url_l or "aliyuncs" in url_l or "qwen" in mod_l):
             body["enable_thinking"] = False
         if payload.get("json_mode"):
             body["response_format"] = {"type": "json_object"}
@@ -81,9 +83,9 @@ class OpenAICompatText:
                 r = httpx.post(url, json=body, timeout=self.timeout,
                                headers={"Authorization": "Bearer " + self.api_key})
             except Exception as e:  # noqa: BLE001
-                raise ProviderError("文本请求失败：%s" % e, retryable=True)
+                raise ProviderError("文本请求失败：%s" % e, retryable=_is_connect_only_exc(e))
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("文本供应商 %d" % r.status_code, retryable=True)
+                raise ProviderError("文本供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
             if r.status_code >= 400:
                 raise ProviderError("文本供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
@@ -113,17 +115,22 @@ class OpenAICompatImage:
     def submit(self, payload):
         import httpx
         url = _join(self.api_url, "/images/generations")
-        body = {"model": self.model, "prompt": payload.get("prompt", ""), "size": self.size, "n": 1}
-        try:
-            r = httpx.post(url, json=body, timeout=self.timeout,
-                           headers={"Authorization": "Bearer " + self.api_key})
-        except Exception as e:  # noqa: BLE001
-            raise ProviderError("图像请求失败：%s" % e, retryable=True)
-        if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("图像供应商 %d" % r.status_code, retryable=True)
-        if r.status_code >= 400:
-            raise ProviderError("图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
-        items = r.json().get("data", [])
+        body = {"model": self.model, "prompt": payload.get("prompt", ""), "size": payload.get("size") or self.size, "n": 1}
+
+        def _do():
+            try:
+                r = httpx.post(url, json=body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("图像请求失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("图像供应商 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+            if r.status_code >= 400:
+                raise ProviderError("图像供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+            return r.json()
+
+        data = _with_retry(_do, retries=2)
+        items = data.get("data", [])
         return {"task_id": "image-ok", "status": "done", "url": items[0].get("url") if items else None}
 
     def query(self, task_id):
@@ -556,9 +563,12 @@ class DashScopeTTSProvider:
                 raise
         elapsed_ms = int((time.time() - t0) * 1000)
         audio = ((data.get("output") or {}).get("audio") or {})
+        aud_url = str(audio.get("url") or "").strip()
+        if not aud_url:
+            raise ProviderError("百炼语音返回空音频 URL（模型：%s）" % self.model, retryable=False)
         usage = data.get("usage") or {}
         return {"task_id": audio.get("id") or "ds-tts-ok", "status": "done",
-                "url": audio.get("url"), "usage": usage,
+                "url": aud_url, "usage": usage,
                 "actual_voice": actual_voice,
                 "acting_applied": acting_applied,
                 "fallback_reason": fallback_reason,
@@ -651,6 +661,7 @@ class VolcengineSeedanceProvider:
                 raise ProviderError("火山方舟 Seedance %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
+        native_audio_ok = bool(body.get("generate_audio"))
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
@@ -658,9 +669,13 @@ class VolcengineSeedanceProvider:
                 fb = dict(body)
                 fb.pop("generate_audio", None)
                 data = _with_retry(lambda: _do(fb), retries=1)
+                native_audio_ok = False
             else:
                 raise
-        return {"task_id": data.get("id") or data.get("task_id"), "status": "submitted", "audio_driven": True}
+        tid = data.get("id") or data.get("task_id")
+        if not tid:
+            raise ProviderError("火山方舟 Seedance 未返回 task_id", retryable=False)
+        return {"task_id": str(tid), "status": "submitted", "audio_driven": False, "native_audio": native_audio_ok}
 
     def query(self, task_id):
         import httpx
@@ -736,6 +751,7 @@ class KlingVideoProvider:
                 raise ProviderError("可灵 Kling %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
+        native_audio_ok = bool(body.get("sound"))
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
@@ -743,12 +759,15 @@ class KlingVideoProvider:
                 fb = dict(body)
                 fb.pop("sound", None)
                 data = _with_retry(lambda: _do(fb), retries=1)
+                native_audio_ok = False
             else:
                 raise
         inner = data.get("data") or {}
         raw_id = inner.get("task_id") or data.get("task_id")
+        if not raw_id:
+            raise ProviderError("可灵 Kling 未返回 task_id", retryable=False)
         prefix = "i2v:" if is_i2v else "t2v:"
-        return {"task_id": prefix + str(raw_id), "status": "submitted", "audio_driven": True}
+        return {"task_id": prefix + str(raw_id), "status": "submitted", "audio_driven": False, "native_audio": native_audio_ok}
 
     def query(self, task_id):
         import httpx
@@ -831,7 +850,10 @@ class ViduVideoProvider:
             return r.json()
 
         data = _with_retry(lambda: _do(body), retries=2)
-        return {"task_id": data.get("task_id") or data.get("id"), "status": "submitted", "audio_driven": True}
+        tid = data.get("task_id") or data.get("id")
+        if not tid:
+            raise ProviderError("生数 Vidu 未返回 task_id", retryable=False)
+        return {"task_id": str(tid), "status": "submitted", "audio_driven": False, "native_audio": bool(body.get("audio"))}
 
     def query(self, task_id):
         import httpx
@@ -903,7 +925,10 @@ class GoogleVeoProvider:
             return r.json()
 
         data = _with_retry(_do, retries=2)
-        return {"task_id": data.get("name") or data.get("task_id"), "status": "submitted", "audio_driven": True}
+        tid = data.get("name") or data.get("task_id")
+        if not tid:
+            raise ProviderError("Google Veo 未返回任务名", retryable=False)
+        return {"task_id": str(tid), "status": "submitted", "audio_driven": False, "native_audio": True}
 
     def query(self, task_id):
         import httpx

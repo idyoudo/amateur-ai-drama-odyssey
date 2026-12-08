@@ -22,14 +22,12 @@ PLACEHOLDER_TOKENS = (
     "标志性随身物件",
     "固定随身配饰",
     "余波与悬念延伸",
-    "事件 1",
-    "目标 1",
-    "冲突 1",
-    "结果 1",
     "参考槽位：@",
     "mock/",
     "[object Object]",
 )
+
+_PLACEHOLDER_NUM_RE = re.compile(r"(?:事件|目标|冲突|结果)\s*1(?!\d)")
 
 _DIRTY_SERIALIZATION_RE = re.compile(
     r"(\{['\"]\w+['\"]\s*:|\"choices\"\s*:|'choices'\s*:|chatcmpl-|第\s*\d+\s*集[·.]事件\s*\d+)"
@@ -50,7 +48,9 @@ _IRREVERSIBLE_REGRESSIONS = (
 )
 
 
-_NEGATED_STYLE_RE = re.compile(r"(?:非|绝非|不要|禁止|不是)(?:真人摄影|真人实拍|真人照片|写实摄影|实拍质感)")
+_NEGATED_STYLE_RE = re.compile(
+    r"(?:非|绝非|不要|禁止|不是)\s*(?:真人摄影|真人实拍|真人照片|写实摄影|实拍质感|二次元|赛璐璐|动画风格|2\.5D|半厚涂|厚涂插画|国漫\s*3D|3D\s*国漫)"
+)
 
 
 def _detect_style_buckets(text, explicit_style=""):
@@ -111,6 +111,9 @@ def _has_placeholder(text):
     for tok in PLACEHOLDER_TOKENS:
         if tok in s:
             return tok
+    m0 = _PLACEHOLDER_NUM_RE.search(s)
+    if m0:
+        return m0.group(0)
     m = _DIRTY_SERIALIZATION_RE.search(s)
     if m:
         return m.group(0)
@@ -223,7 +226,10 @@ def run_preflight_qc(
                    "当前分集仍是占位骨架剧本（非真实 AI 精写或人工定稿），禁止消耗真实付费生图/视频额度",
                    "请先在「剧本与记忆」点击「AI 生成本集短剧剧本」后再渲染画面")
 
-    # ---------- 逐镜检查 Q1 / Q2 / Q3 / Q4 / Q5 / Q6 ----------
+    if real_mode and not shot_list:
+        _block("Q5", "Q5_EMPTY_SHOTS", "script",
+               "当前分集没有任何分镜，无法进入付费渲染",
+               "请先运行 AI 导演拆解连续分镜")
     prev_shot_no = 0
     prev_scene_no = 0
     scene_loc_map: Dict[int, str] = {}
@@ -278,6 +284,11 @@ def run_preflight_qc(
         speaker = str(cont.get("speaker") or "").strip()
         voice_over = bool(cont.get("voice_over"))
         if dialogue:
+            if not voice_over and not speaker and not sh_chars:
+                _block("Q3", "Q3_SPEAKER_MISSING", "shot",
+                       "镜 #%d 有台词但既无 speaker 也无出场角色，无法对齐配音与画面" % sno,
+                       "请指定本镜说话人并加入出场角色",
+                       shot_no=sno, shot_id=sid, field="speaker")
             if speaker and not voice_over and sh_chars and not _match_char_name(speaker, sh_chars):
                 _block("Q3", "Q3_SPEAKER_MISMATCH", "shot",
                        "镜 #%d 说话人「%s」不在本镜出场角色 %s 中（音画错位）" % (sno, speaker, sh_chars),
@@ -298,6 +309,12 @@ def run_preflight_qc(
             for cn in sh_chars:
                 matched_c = _match_char_name(cn, list(char_by_name.keys()))
                 cobj = char_by_name.get(matched_c) if matched_c else None
+                if cobj is None and real_char_names and cn not in ("主角", "配角"):
+                    _block("Q3", "Q3_CHAR_UNREGISTERED", "shot",
+                           "镜 #%d 出场角色「%s」未登记在角色圣经中，无定妆照与音色锁定" % (sno, cn),
+                           "请在角色圣经补录该角色或修正角色名拼写",
+                           shot_no=sno, shot_id=sid, field="characters")
+                    continue
                 purl = (cobj or {}).get("portrait_url") or ((cobj or {}).get("source_meta") or {}).get("portrait_url")
                 if cobj and not _is_valid_media_url(purl):
                     _block("Q3", "Q3_CHAR_UNLOCKED", "shot",
@@ -366,21 +383,23 @@ def run_preflight_qc(
         if isinstance(props, dict) and scno > 0:
             hist = scene_props_history.setdefault(scno, {})
             for pk, pv in props.items():
+                pk_norm = str(pk or "").strip().lower()
                 pvs = str(pv or "").strip().lower()
-                old_v = hist.get(pk)
-                if old_v and old_v != pvs:
+                seen_vals = hist.setdefault(pk_norm, set())
+                if pvs and seen_vals:
                     for terminal_set, initial_set in _IRREVERSIBLE_REGRESSIONS:
-                        if old_v in terminal_set and pvs in initial_set:
+                        hit_term = next((ov for ov in seen_vals if ov in terminal_set), None)
+                        if hit_term and pvs in initial_set:
                             _block("Q5", "Q5_TIMELINE_REGRESSION", "shot",
-                                   "场 %d 镜 #%d 道具「%s」状态时间倒序：前镜已为 %s，本镜回退为 %s" % (scno, sno, pk, old_v, pvs),
+                                   "场 %d 镜 #%d 道具「%s」状态时间倒序：前镜已为 %s，本镜回退为 %s" % (scno, sno, pk, hit_term, pvs),
                                    "按真实物理时间轴修正分镜先后顺序",
                                    shot_no=sno, shot_id=sid, field="props_state")
                 if pvs:
-                    hist[pk] = pvs
+                    seen_vals.add(pvs)
 
-        # Q6: 视觉提示词高危 IP 人名未脱敏前置拦截
+        # Q6: 视觉提示词高危 IP 人名未脱敏前置拦截（视频模式同时扫描 video_prompt）
         if anti_celeb and action in ("image", "video"):
-            raw_ip = _find_raw_ip_name(prompt)
+            raw_ip = _find_raw_ip_name(prompt) or (_find_raw_ip_name(cont.get("video_prompt") or "") if action == "video" else None)
             if raw_ip:
                 _block("Q6", "Q6_RAW_IP_NAME", "shot",
                        "镜 #%d 视觉提示词含高危经典 IP 人名「%s」，生图/视频极易触发 FaceDetectionSuspect" % (sno, raw_ip),

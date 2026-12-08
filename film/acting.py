@@ -47,10 +47,10 @@ _EMOTION_RULES = [
     (("高兴", "喜悦", "得意", "狂喜", "欣喜", "微笑", "释然", "大笑", "爽快"), "happy", 1.06, "眉眼舒展、神采飞扬、语气明快"),
 ]
 
-# 书稿朗诵腔 / 旁白总结腔黑名单（商业短剧对白严禁出现）
+# 书稿朗诵腔 / 旁白总结腔黑名单（精准命中第三人称旁白与说教播音腔，不误杀自然口语）
 BOOK_READING_PATTERNS = (
-    re.compile(r"(他|她|我)心里(想|暗想|明白|觉得)"),
-    re.compile(r"(只见|此时此刻|就在这时|原来如此|由此可见|显而易见)"),
+    re.compile(r"(他|她)心里(暗想|明白|觉得|不禁想)"),
+    re.compile(r"(只见|此时此刻|就在这时|由此可见|显而易见)"),
     re.compile(r"(令人感到|让人不禁|仿佛在诉说|命运的齿轮)"),
     re.compile(r"在这个(充满|神秘|残酷|现代)的(世界|都市|时代)里"),
 )
@@ -180,7 +180,13 @@ def compile_performance_video_prompt(
     chars = list(characters or [])
     has_listener = len(chars) >= 2
 
-    spk_label = str(speaker or "").strip() or (chars[0] if chars else "画面中主角")
+    # 防止在说话表演视频提示词中把高危 IP 原名重新注入给视频模型（避免触发 FaceDetectionSuspect）
+    from film import safety as safety_mod
+    raw_spk = str(speaker or "").strip() or (chars[0] if chars else "画面中主角")
+    spk_label = "说话角色" if raw_spk in safety_mod._KNOWN_IP_VISUAL_MAP or (
+        "·" in raw_spk and raw_spk.split("·", 1)[0].strip() in safety_mod._KNOWN_IP_VISUAL_MAP
+    ) else raw_spk
+    pb = safety_mod.scrub_ip_names(pb) if pb else ""
     perf_parts = []
     if audio_driven:
         perf_parts.append(

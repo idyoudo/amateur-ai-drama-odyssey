@@ -878,13 +878,16 @@ async function importNovelFile(file) {
       body: JSON.stringify({ filename: file.name, content_b64: b64 }) });
     window._NOVEL = d;
     const t = $("#pf_title"), a = $("#pf_author"), w = $("#pf_words");
-    const c = $("#pf_chapters"), l = $("#pf_logline");
+    const c = $("#pf_chapters"), l = $("#pf_logline"), g = $("#pf_genre");
     if (t && (!t.value.trim() || t.dataset.auto === "1")) { t.value = d.title || ""; t.dataset.auto = "1"; }
     if (a && (!a.value.trim() || a.dataset.auto === "1")) { a.value = d.author || ""; a.dataset.auto = "1"; }
-    if (w) w.value = d.words_wan || w.value;
-    if (c) c.value = d.chapters || c.value;
+    if (w && d.words_wan != null) w.value = d.words_wan;
+    if (c && d.chapters != null) c.value = d.chapters;
     if (l && !l.value.trim()) l.value = d.logline || "";
-    if (st) st.innerHTML = `已导入《${esc(d.title)}》 · ${d.chapters} 章 · ${d.words_wan >= 0.1 ? d.words_wan : "<0.1"} 万字 · ${esc(d.encoding)} · ${esc(d.filename)}`;
+    if (g && d.inferred_genre && (!g.value.trim() || g.value === "悬疑" || g.dataset.auto === "1")) {
+      g.value = d.inferred_genre; g.dataset.auto = "1";
+    }
+    if (st) st.innerHTML = `已导入《${esc(d.title)}》 · ${d.chapters} 章 · ${d.words_wan >= 0.1 ? d.words_wan : "<0.1"} 万字 · 识别题材：${esc(d.inferred_genre || "都市/剧情")} · ${esc(d.encoding)} · ${esc(d.filename)}`;
     refreshFormatRec();
   } catch (e) {
     if (st) st.textContent = "导入失败：" + e.message;
@@ -1543,7 +1546,10 @@ async function loadEpisodeProgress(pid, epNo) {
       ? `<div class="ep-todo-bar ok" style="margin-bottom:8px">
            <div class="ep-todo-item">
              <span><b>⚡ 后台全自动制片执行中：</b>${esc(ap.message || "处理中…")}（页面每 4 秒自动同步进度）</span>
-             <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="viewProject(${pid})">↻ 同步画面</button>
+             <span style="display:flex;gap:6px">
+               <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="viewProject(${pid})">↻ 同步画面</button>
+               <button class="btn ghost sm" style="height:24px;font-size:11px;color:var(--bad)" onclick="cancelEpisodeAutoProduce(${pid},${epNo})">■ 停止</button>
+             </span>
            </div>
          </div>`
       : (ap.status === "failed" && ap.error
@@ -1589,8 +1595,20 @@ async function loadEpisodeProgress(pid, epNo) {
       </div>
       ${todoHtml}`;
   } catch (e) {
-    box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">本集进度加载失败：${esc(e.message)}</div>`;
+    box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">本集进度加载波动：${esc(e.message)}（8 秒后自动重试…）</div>`;
+    if (_autoProduceTimer) { clearTimeout(_autoProduceTimer); _autoProduceTimer = null; }
+    if (CUR && String(CUR.id) === String(pid) && Number(CUR_EP) === Number(epNo)) {
+      _autoProduceTimer = setTimeout(() => { _apiCache.clear(); loadEpisodeProgress(pid, epNo); }, 8000);
+    }
   }
+}
+async function cancelEpisodeAutoProduce(pid, epNo) {
+  try {
+    await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce/cancel`, { method: "POST" });
+    toast("已发送停止信号，当前步骤结束后安全停止（已完成资产均保留）");
+    _apiCache.clear();
+    loadEpisodeProgress(pid, epNo);
+  } catch (e) { toast("停止失败：" + e.message); }
 }
 
 async function loadArcNavigator(pid, arcNo) {
@@ -2521,25 +2539,36 @@ async function sbBatch() {
     `确认批量并发生成 ${n} 个镜头的关键帧？`,
     "将调用百炼万相生图模型为所选镜头生成静态关键帧，每完成 1 镜立即入库保存，不会因单镜波动丢失进度。",
     async () => {
-      const concurrency = Math.min(3, n);
-      let idx = 0, ok = 0, fail = 0, firstErr = "";
+      // 按场次分组：跨场最多 3 路并发，同场内严格按镜序串行接力（保证上一镜关键帧传入下一镜实现视觉连续！）
+      const byId = new Map((SB_SHOTS || []).map(s => [Number(s.id), s]));
+      const sceneMap = new Map();
+      ids.slice().sort((a, b) => ((byId.get(a)?.shot_no || a) - (byId.get(b)?.shot_no || b))).forEach(sid => {
+        const scNo = Number(byId.get(sid)?.scene_no || 0);
+        if (!sceneMap.has(scNo)) sceneMap.set(scNo, []);
+        sceneMap.get(scNo).push(sid);
+      });
+      const sceneQueues = Array.from(sceneMap.values());
+      const concurrency = Math.min(3, Math.max(1, sceneQueues.length));
+      let qIdx = 0, ok = 0, fail = 0, firstErr = "";
       const t0 = Date.now();
-      toast(`已启动 3 路并发生成 ${n} 镜关键帧，请稍候…`);
+      toast(`已启动跨场 ${concurrency} 路并发（同场串行接力）生成 ${n} 镜关键帧，请稍候…`);
       const worker = async () => {
-        while (idx < ids.length) {
-          const sid = ids[idx++];
-          try {
-            await api("/api/dramas/" + pid + "/shots/batch", {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ shot_ids: [sid] }), timeoutMs: 240000,
-            });
-            ok += 1;
-            SBSEL.delete(String(sid));
-          } catch (e) {
-            fail += 1;
-            if (!firstErr) firstErr = (e && e.message) ? e.message : String(e);
+        while (qIdx < sceneQueues.length) {
+          const queue = sceneQueues[qIdx++];
+          for (const sid of queue) {
+            try {
+              await api("/api/dramas/" + pid + "/shots/batch", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ shot_ids: [sid] }), timeoutMs: 240000,
+              });
+              ok += 1;
+              SBSEL.delete(String(sid));
+            } catch (e) {
+              fail += 1;
+              if (!firstErr) firstErr = (e && e.message) ? e.message : String(e);
+            }
+            toast(`关键帧进度：${ok + fail}/${n}（成功 ${ok}${fail ? " · 失败 " + fail : ""} · ${Math.round((Date.now() - t0) / 1000)}s）`);
           }
-          toast(`关键帧进度：${ok + fail}/${n}（成功 ${ok}${fail ? " · 失败 " + fail : ""} · ${Math.round((Date.now() - t0) / 1000)}s）`);
         }
       };
       await Promise.all(Array.from({ length: concurrency }, worker));
