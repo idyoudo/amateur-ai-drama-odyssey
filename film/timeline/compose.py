@@ -1123,10 +1123,11 @@ def compose_episode_mp4(
             idx_map["sfx"] = next_in
             next_in += 1
 
-        # loudnorm 内部会升采样到 192kHz，必须先 aresample=48000 再按 48kHz 采样截齐（补偿 AAC 1024-sample priming 帧）
+        # loudnorm 内部会升采样到 192kHz，必须先 aresample=48000 再按 48kHz 采样截齐（补偿 AAC 1024-sample priming 帧），最后砖墙限幅压在 -2.8dBFS 防 AAC 真峰值越界
         loud_chain = (
-            "loudnorm=I=%.1f:TP=-1.5:LRA=11,alimiter=limit=0.82:attack=5:release=50:level=disabled,"
-            "aresample=48000,atrim=end_sample=%d,asetpts=PTS-STARTPTS"
+            "loudnorm=I=%.1f:TP=-1.5:LRA=11,"
+            "aresample=48000,atrim=end_sample=%d,asetpts=PTS-STARTPTS,"
+            "alimiter=limit=0.72:attack=2:release=40:level=disabled"
         ) % (lufs_i, max(1024, total_samples - 1024))
         if idx_map:
             fc_parts = []

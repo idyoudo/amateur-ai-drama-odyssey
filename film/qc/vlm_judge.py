@@ -378,22 +378,23 @@ def judge_raw_video_clips(
 
     em = episode_meta or {}
     sys_p = (
-        "短剧原始视频质检官。输入为烧录字幕前的单镜视频中帧网格图，画面绝对不应出现任何文字！只输出单个精简JSON对象（禁止数组/Markdown，只列问题镜，理由<=25字）："
+        "短剧原始视频质检官。输入为烧录字幕前的单镜视频中帧网格图。重要：每格最左上角黑底黄字编号（如#01/#02）是系统贴的排号标签，绝不算画面文字，必须忽略！只输出单个精简JSON对象（禁止数组/Markdown，只列真正问题镜，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
         '"defects":["GIBBERISH_TEXT|SCENE_SCALE_COLLAPSE|CLONE_OR_DRIFT|CROPPED_CHARACTER|DAY_NIGHT_JUMP"],'
         '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"重拍修正提示词"}'
     )
     user_p = (
         "《%s》第%s集原始视频（未烧字幕）｜%s｜角色:%s。\n"
-        "严查：1)画面内任意位置出现AI自生中英文/乱码假字幕或水印(GIBBERISH_TEXT=必fail);"
+        "忽略每格左上角黑底黄字「#数字」编号标签，只严查画面内部："
+        "1)画面主体/底部出现AI自生中英文或乱码假字幕/水印(GIBBERISH_TEXT=必fail);"
         "2)场景尺度缩水变窄沟/乱换景(SCENE_SCALE_COLLAPSE);"
         "3)人物变双胞胎撞衫/年龄服装错误(CLONE_OR_DRIFT)或严重裁边(CROPPED_CHARACTER);"
-        "4)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP)。有硬伤必判fail并精确列shot_issues。"
+        "4)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP)。无硬伤判pass且shot_issues为空数组。"
     ) % (
         str(em.get("title") or "未命名")[:24],
         str(em.get("episode") or 1),
         str(em.get("genre") or "")[:16],
         str(em.get("cast_summary") or "")[:48],
     )
-    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=560, max_side=720, timeout=60)
+    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
     return _normalize_vlm_verdict(parsed, err, "R3:raw_video_clip_vlm", usage=usage)
