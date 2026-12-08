@@ -1074,7 +1074,10 @@ def compose_episode_mp4(
             raise RuntimeError("对白轨拼接失败：%s" % (p_ma.stderr or "")[:300])
 
         total_dur = sum(m["out_dur"] for m in segments_meta)
-        total_samples = int(round(total_dur * 48000.0))
+        # 以拼接后真实视频轨时长为最终对齐基准，消除个别源素材少 1 帧导致的 42ms 视音频流漂移
+        probed_v_dur = float((_probe_media(merged_v) or {}).get("duration") or 0.0)
+        mux_dur = probed_v_dur if probed_v_dur > 0.5 else total_dur
+        total_samples = int(round(mux_dur * 48000.0))
 
         amb_full = os.path.join(tmpdir, "track2_ambience.wav")
         bgm_full = os.path.join(tmpdir, "track3_bgm.wav")
@@ -1139,7 +1142,7 @@ def compose_episode_mp4(
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart",
-            "-t", "%.4f" % total_dur,
+            "-t", "%.4f" % mux_dur,
             out_path,
         ]
         pm = subprocess.run(mcmd, capture_output=True, text=True, timeout=300)
