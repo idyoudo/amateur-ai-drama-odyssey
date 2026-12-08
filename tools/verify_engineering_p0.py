@@ -76,6 +76,8 @@ has_np_roll_call = any(
 )
 check("E7: film/timeline/compose.py 彻底清除 -shortest 与 np.roll 梳状滤波调用",
       ('"-shortest"' not in compose_src) and (not has_np_roll_call))
+check("E7: compose.py loudnorm 后若用 atrim=end_sample 必须先 aresample=48000 防 192kHz 截断 75% 音频",
+      "aresample=48000,atrim=end_sample=" in compose_src)
 
 
 def _check_all_subprocess_run_have_timeout(src_text, label):
