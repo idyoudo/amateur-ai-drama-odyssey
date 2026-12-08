@@ -1074,6 +1074,7 @@ def compose_episode_mp4(
             raise RuntimeError("对白轨拼接失败：%s" % (p_ma.stderr or "")[:300])
 
         total_dur = sum(m["out_dur"] for m in segments_meta)
+        total_samples = int(round(total_dur * 48000.0))
 
         amb_full = os.path.join(tmpdir, "track2_ambience.wav")
         bgm_full = os.path.join(tmpdir, "track3_bgm.wav")
@@ -1103,7 +1104,11 @@ def compose_episode_mp4(
             idx_map["sfx"] = next_in
             next_in += 1
 
-        loud_chain = "loudnorm=I=%.1f:TP=-1.5:LRA=11,alimiter=limit=0.82:attack=5:release=50:level=disabled" % lufs_i
+        # 末尾精确采样截齐（补偿 AAC 1024-sample priming 帧，防止 28+ 镜长剧出现 42ms 视音频流漂移）
+        loud_chain = (
+            "loudnorm=I=%.1f:TP=-1.5:LRA=11,alimiter=limit=0.82:attack=5:release=50:level=disabled,"
+            "atrim=end_sample=%d,asetpts=PTS-STARTPTS"
+        ) % (lufs_i, max(1024, total_samples - 1024))
         if idx_map:
             fc_parts = []
             mix_labels = []

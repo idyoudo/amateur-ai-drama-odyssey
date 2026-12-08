@@ -112,6 +112,17 @@ def _extract_json_obj(raw_text: str) -> Optional[Dict[str, Any]]:
         obj = json.loads(txt)
         if isinstance(obj, dict):
             return obj
+        if isinstance(obj, list) and obj:
+            # 容错：模型偶发返回逐项审核数组，自动汇总为标准对象
+            fails = [x for x in obj if isinstance(x, dict) and str(x.get("result") or x.get("verdict") or "").lower() in ("fail", "reject", "block")]
+            reasons = [str(x.get("reason") or x.get("detail") or "") for x in fails if x.get("reason") or x.get("detail")]
+            return {
+                "verdict": "fail" if fails else "pass",
+                "score": 45 if fails else 85,
+                "defects": [str(x.get("item") or x.get("code") or "DEFECT") for x in fails],
+                "reasons": reasons,
+                "rewrite_hint": "",
+            }
     except Exception:  # noqa: BLE001
         pass
     m = re.search(r"\{[\s\S]*\}", txt)
@@ -130,8 +141,8 @@ def _call_vlm_json(
     system_prompt: str,
     user_prompt: str,
     text_cfg: Optional[Dict[str, Any]],
-    max_tokens: int = 1200,
-    timeout: int = 45,
+    max_tokens: int = 1800,
+    timeout: int = 50,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """调用兼容 OpenAI 协议的多模态视觉模型（显式关闭 thinking 防止推理消耗配额截断 JSON），返回 (parsed_dict, error_reason)。"""
     if not _is_vlm_configured(text_cfg):
@@ -243,10 +254,10 @@ def judge_location_anchor(
 
     sys_p = (
         "你是严格的电影美术指导与后期质检官。请审核这张【定景空镜母图】是否满足商业短剧开拍标准。"
-        "你必须只输出严格 JSON（不要 Markdown 代码块）："
+        "必须只输出单个 JSON 对象（严禁返回数组、严禁 Markdown 代码块、每条理由不超过 30 字）："
         '{"verdict": "pass或fail", "score": 0到100整数, '
         '"defects": ["S1_NARROW_SCALE|S2_HAS_PEOPLE|S2_HAS_TEXT|S2_COLLAGE|S3_LIGHTING_MISMATCH"], '
-        '"reasons": ["中文具体缺陷说明"], "rewrite_hint": "若fail给出一句具体重绘修改指令，pass填空串"}'
+        '"reasons": ["中文简短缺陷说明"], "rewrite_hint": "若fail给出一句重绘修正指令，pass填空串"}'
     )
     user_p = (
         "待审定景母图元数据：场景名「%s」、时段「%s」、天气「%s」、视觉要求「%s」。\n"
@@ -336,11 +347,11 @@ def judge_episode_contact_sheet(
     em = episode_meta or {}
     sys_p = (
         "你是商业短剧终审总导演。输入是同一集按镜号顺序排列的抽帧网格图（每格左上角标有 #镜号）。"
-        "请从观众视角严格审查跨镜连贯性与画面瑕疵，只输出严格 JSON（不要 Markdown）："
+        "请从观众视角严格审查跨镜连贯性与画面瑕疵，必须只输出单个 JSON 对象（严禁返回数组、严禁 Markdown、只列出有问题的镜头、每条说明不超过 30 字）："
         '{"verdict": "pass或fail", "score": 0到100整数, '
         '"defects": ["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF|GIBBERISH_TEXT"], '
         '"reasons": ["总评缺陷列表"], '
-        '"shot_issues": [{"shot_no": 整数镜号, "code": "缺陷码", "detail": "中文具体问题"}], '
+        '"shot_issues": [{"shot_no": 整数镜号, "code": "缺陷码", "detail": "中文简短问题"}], '
         '"rewrite_hint": "最优先修复建议"}'
     )
     user_p = (
@@ -357,5 +368,5 @@ def judge_episode_contact_sheet(
         str(em.get("genre") or ""),
         str(em.get("style") or ""),
     )
-    parsed, err = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=800, timeout=60)
+    parsed, err = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=1800, timeout=60)
     return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm")

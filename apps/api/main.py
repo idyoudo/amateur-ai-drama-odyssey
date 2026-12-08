@@ -6035,6 +6035,17 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
             run_vlm=run_vlm,
         )
         if ce:
+            ce["release_gate"] = {
+                "ok": (report["gates"].get("M1_subtitle_presence", {}).get("verdict") != "fail"
+                       and report["gates"].get("M3_sync_loudness", {}).get("verdict") != "fail"),
+                "verdict": "fail" if (report["gates"].get("M1_subtitle_presence", {}).get("verdict") == "fail"
+                                      or report["gates"].get("M3_sync_loudness", {}).get("verdict") == "fail") else "pass",
+                "checks": {
+                    "M1_subtitle_presence": report["gates"].get("M1_subtitle_presence") or {},
+                    "M3_sync_loudness": report["gates"].get("M3_sync_loudness") or {},
+                },
+                "metrics": report.get("metrics") or {},
+            }
             ce["full_release_gate"] = {
                 "verdict": report["verdict"],
                 "summary": report["summary"],

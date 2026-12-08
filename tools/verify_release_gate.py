@@ -91,6 +91,11 @@ def _run_offline_tests() -> int:
         nv_loc = vlm_judge.judge_location_anchor(loc_noon, {"name": "河边"}, text_cfg={})
         check("S1-S3 VLM 未配置模型时诚实标 not_verified", nv_loc["verdict"] == "not_verified", str(nv_loc))
 
+        # 3b) _extract_json_obj 容错解析模型偶发返回的数组结构
+        arr_parsed = vlm_judge._extract_json_obj('[{"item": "S1", "result": "fail", "reason": "河道过窄"}]')
+        check("VLM 解析器兼容数组返回结构并准确识别 fail",
+              isinstance(arr_parsed, dict) and arr_parsed.get("verdict") == "fail", str(arr_parsed))
+
         # 4) VLM 审片器：mock 多模态返回 FAIL（窄水沟）与 PASS，以及三联图/网格图拼接
         class _FakeResp:
             def __init__(self, body_dict):
