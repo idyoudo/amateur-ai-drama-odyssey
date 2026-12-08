@@ -107,8 +107,12 @@ def _run_offline_tests() -> int:
                 "verdict": "fail", "score": 38, "defects": ["S1_NARROW_SCALE"],
                 "reasons": ["河道过窄被压成小水沟"], "rewrite_hint": "拉远广角展现开阔大片河面"
             }, ensure_ascii=False)}}]
-        })):
+        })) as mock_vlm_post:
             r_narrow = vlm_judge.judge_location_anchor(loc_noon, {"name": "村口老柳树下河岸边"}, text_cfg=fake_cfg)
+            sent_p = mock_vlm_post.call_args[1]["json"]
+            check("S1-S3 VLM 关闭 enable_thinking 并传足够 max_tokens 防止截断 JSON",
+                  sent_p.get("enable_thinking") is False and int(sent_p.get("max_tokens", 0)) >= 1024,
+                  str(sent_p.get("enable_thinking")) + "/" + str(sent_p.get("max_tokens")))
             check("S1-S3 VLM 正确识别并拦截 S1_NARROW_SCALE + 返回 rewrite_hint",
                   r_narrow["verdict"] == "fail" and "S1_NARROW_SCALE" in r_narrow["defects"] and bool(r_narrow["rewrite_hint"]),
                   str(r_narrow))

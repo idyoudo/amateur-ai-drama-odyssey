@@ -130,10 +130,10 @@ def _call_vlm_json(
     system_prompt: str,
     user_prompt: str,
     text_cfg: Optional[Dict[str, Any]],
-    max_tokens: int = 512,
+    max_tokens: int = 1200,
     timeout: int = 45,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    """调用兼容 OpenAI 协议的多模态视觉模型，返回 (parsed_dict, error_reason)。"""
+    """调用兼容 OpenAI 协议的多模态视觉模型（显式关闭 thinking 防止推理消耗配额截断 JSON），返回 (parsed_dict, error_reason)。"""
     if not _is_vlm_configured(text_cfg):
         return None, "未配置真实多模态模型（诚实标 not_verified）"
     import httpx
@@ -145,7 +145,7 @@ def _call_vlm_json(
     model = str(text_cfg.get("model") or "qwen4-max").strip()
     api_key = str(text_cfg.get("api_key") or "").strip()
     data_uri = _img_to_data_uri(img)
-    payload = {
+    base_payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -155,29 +155,34 @@ def _call_vlm_json(
             ]},
         ],
         "temperature": 0.1,
-        "max_tokens": max_tokens,
+        "max_tokens": max(1024, int(max_tokens)),
     }
+    payload = dict(base_payload)
+    payload["enable_thinking"] = False
+    payload["response_format"] = {"type": "json_object"}
+    headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
     try:
-        r = httpx.post(
-            url,
-            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-            json=payload,
-            timeout=timeout,
-        )
+        r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        if r.status_code == 400:
+            # 兼容不支持 enable_thinking 或 response_format 的第三方 OpenAI 兼容网关
+            r = httpx.post(url, headers=headers, json=base_payload, timeout=timeout)
     except Exception as e:  # noqa: BLE001
         return None, "VLM 请求异常：%s" % str(e)[:120]
     if r.status_code >= 400:
         return None, "VLM HTTP %d：%s" % (r.status_code, (r.text or "")[:120])
     try:
         data = r.json()
-        content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        content = msg.get("content") or ""
         if isinstance(content, list):
             content = "".join(str(x.get("text") or "") for x in content if isinstance(x, dict))
+        if not str(content).strip() and msg.get("reasoning_content"):
+            content = str(msg.get("reasoning_content"))
     except Exception as e:  # noqa: BLE001
         return None, "VLM 响应解析异常：%s" % str(e)[:120]
     parsed = _extract_json_obj(str(content))
     if parsed is None:
-        return None, "VLM 返回非 JSON：%s" % str(content)[:120]
+        return None, "VLM 返回非 JSON：%s" % str(content)[:160]
     return parsed, ""
 
 
