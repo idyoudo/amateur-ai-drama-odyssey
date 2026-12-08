@@ -215,6 +215,28 @@ check("E1: _match_char_name 拦截单字误匹配（「我」不匹配「我们�
       preflight_qc._match_char_name("我", ["我们村长", "陈默"]) == ""
       and preflight_qc._match_char_name("陈默", ["我们村长", "陈默"]) == "陈默")
 
+# M2 实盘闭环回归：LLM 返回 dialogue:[{character,line,tone}] 绝不 stringify 成字典字符串，且自动收割角色与户外河畔音景
+from film.script import generate as _sgen
+_raw_alt_script = json.dumps({
+    "scenes": [
+        {"number": 1, "location_id": "LOC_01", "location": "村口大河老柳树下", "event": "小天拿竹竿来钓鱼",
+         "dialogue": [{"character": "张叔", "line": "拿馒头渣钓鱼啊？", "tone": "笑着打趣"},
+                      {"character": "林小天", "line": "吹吹风就行！", "tone": "轻松"}]},
+        {"number": 2, "location_id": "LOC_01", "location": "村口大河老柳树下", "event": "大鲤鱼上钩拉扯",
+         "dialogue": [{"character": "林小天", "line": "救命啊水里有怪兽！", "tone": "惊呼"}]},
+        {"number": 3, "location_id": "LOC_01", "location": "村口大河老柳树下", "event": "合影后放生大鱼",
+         "dialogue": [{"character": "林小天", "line": "帮我放回去吧。", "tone": "温柔"}]},
+    ]
+}, ensure_ascii=False)
+_ol_alt = _sgen._parse_llm_outline(_raw_alt_script, episode=1, mode="short_drama")
+check("M2: 兼容 dialogue 列表键与 character/tone 别名，绝不把字典串写进台词且自动提取角色与河畔音景",
+      _ol_alt is not None
+      and len(_ol_alt["scenes"][0].get("dialogue_turns") or []) == 2
+      and not str(_ol_alt["scenes"][0].get("dialogue_sample") or "").startswith("[{")
+      and _ol_alt["scenes"][0].get("ambient_sound") == "river_cicada"
+      and "林小天" in (_ol_alt["scenes"][0].get("characters") or []),
+      str(_ol_alt["scenes"][0] if _ol_alt else None))
+
 
 # =====================================================================
 # 3. E2 + E3: director_storyboard 内/外景打光、同地调色锁、道具视线、JSON 容错重试

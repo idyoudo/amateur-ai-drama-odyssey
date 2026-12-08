@@ -68,7 +68,7 @@ SHORT_DRAMA_PROMPT_TEMPLATE = (
     "2) 第 1 场 `beat_role=\"hook_0_3s\"` 黄金3秒直接抛最强冲突/异象（`sfx_cue=\"impact_boom\"`），最后 1 场 `beat_role=\"cliffhanger_freeze\"` 必留强悬念断章（`sfx_cue=\"cliff_sting\"`）；\n"
     "3) **每场必须含 2–4 轮有来有回的 A/B 角色短打对白 `dialogue_turns`**（每句 6–20 字、极度口语化、每轮必填 `vocal_delivery` 与 `physical_beat` 让台词和画面动作融为一体，严禁照着小说书稿念说明文！），每轮 `speaker` 严格属于本场 `characters`；\n"
     "4) 音色差异化分配（禁止全剧男女各挤 1 个音色！）：少年 `longjielidou`、少女 `longanlingxin`、都市/严厉女 `longxiaochun`、暴躁中年男 `longanlufeng`、豪爽大汉 `longlaotie`、低沉神秘男 `longanzhi`、干练青年男 `longshuo`；\n"
-    "5) 角色外貌/服装与场景陈设必须写具体可画细节，严禁出现任何模板空词。\n"
+    "5) 角色外貌/服装与场景陈设必须写具体可画细节，严禁出现任何模板空词；同一物理地点（如同一片河岸/同一房间）必须全程复用同一个 `location_id`（如全集共用 `LOC_01`），严禁把同一地点拆成多个不同 LOC。\n"
     "只输出合法 JSON。"
 )
 
@@ -222,7 +222,15 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         loc_name = str(sc.get("location") or lmeta.get("name") or "").strip()
         tod = str(sc.get("time_of_day") or lmeta.get("time_of_day") or "日").strip()
         weather = str(sc.get("weather") or lmeta.get("weather") or "阴").strip()
-        amb = str(sc.get("ambient_sound") or lmeta.get("ambient_sound") or "indoor_hum").strip()
+        amb = str(sc.get("ambient_sound") or lmeta.get("ambient_sound") or "").strip()
+        if not amb or amb == "indoor_hum":
+            _lp = loc_name + " " + str(lmeta.get("visual_anchor") or "")
+            if any(k in _lp for k in ("河", "湖", "溪", "江", "海", "柳树", "草坡", "水岸", "岸边", "水库", "池塘")):
+                amb = "river_cicada"
+            elif any(k in _lp for k in ("街道", "马路", "广场", "市集", "户外", "公园", "山林", "村口")):
+                amb = "outdoor_wind"
+            else:
+                amb = "indoor_hum"
         slug = ("%s · %s" % (loc_name, tod)) if loc_name else ("场景 %d · %s" % (i, tod))
         item = outline.make_scene(
             num_val, slug, ev_txt or ("事件 %d" % i),
@@ -240,18 +248,26 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         item["sfx_cue"] = str(sc.get("sfx_cue") or "none").strip()
         item["is_flashback"] = bool(sc.get("is_flashback"))
 
-        turns_raw = sc.get("dialogue_turns")
+        turns_raw = (
+            sc.get("dialogue_turns")
+            or sc.get("dialogues")
+            or (sc.get("dialogue") if isinstance(sc.get("dialogue"), list) else None)
+            or (sc.get("台词") if isinstance(sc.get("台词"), list) else None)
+        )
         turns = []
         if isinstance(turns_raw, list):
             for t in turns_raw[:6]:
-                if isinstance(t, dict) and str(t.get("line") or "").strip():
-                    turns.append({
-                        "speaker": str(t.get("speaker") or "").strip(),
-                        "line": str(t.get("line") or "").strip(),
-                        "emotion": str(t.get("emotion") or "").strip(),
-                        "vocal_delivery": str(t.get("vocal_delivery") or "").strip(),
-                        "physical_beat": str(t.get("physical_beat") or "").strip(),
-                    })
+                if isinstance(t, dict):
+                    ln_txt = str(t.get("line") or t.get("text") or t.get("content") or t.get("台词") or "").strip()
+                    if ln_txt:
+                        spk_t = str(t.get("speaker") or t.get("character") or t.get("role") or t.get("name") or t.get("说话人") or "").strip()
+                        turns.append({
+                            "speaker": spk_t,
+                            "line": ln_txt,
+                            "emotion": str(t.get("emotion") or t.get("情绪") or "").strip(),
+                            "vocal_delivery": str(t.get("vocal_delivery") or t.get("tone") or t.get("delivery") or "").strip(),
+                            "physical_beat": str(t.get("physical_beat") or t.get("action") or "").strip(),
+                        })
         if turns:
             item["dialogue_turns"] = turns
             item["dialogue_sample"] = turns[0]["line"]
@@ -260,20 +276,26 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
         else:
             dlg_raw = (sc.get("dialogue_sample") or sc.get("dialogue")
                        or sc.get("line") or sc.get("台词") or "")
-            if str(dlg_raw).strip():
-                item["dialogue_sample"] = str(dlg_raw).strip()
-            spk_raw = sc.get("speaker") or sc.get("说话人") or ""
-            if str(spk_raw).strip():
-                item["speaker"] = str(spk_raw).strip()
+            if isinstance(dlg_raw, str) and dlg_raw.strip():
+                item["dialogue_sample"] = dlg_raw.strip()
+            spk_raw = sc.get("speaker") or sc.get("character") or sc.get("说话人") or ""
+            if isinstance(spk_raw, str) and spk_raw.strip():
+                item["speaker"] = spk_raw.strip()
 
         if sc.get("hook"):
             item["hook"] = str(sc["hook"]).strip()
         chars_raw_sc = sc.get("characters") or sc.get("角色")
+        sc_chars = []
         if isinstance(chars_raw_sc, list) and chars_raw_sc:
             sc_chars = [str(c).strip() for c in chars_raw_sc if str(c).strip()][:4]
-            item["characters"] = sc_chars
-            for cn in sc_chars:
-                if cn not in seen_char_names and cn not in ("主角", "配角"):
+        for t in turns:
+            sp_t = t.get("speaker") or ""
+            if sp_t and sp_t not in sc_chars and sp_t not in ("主角", "配角", "旁白"):
+                sc_chars.append(sp_t)
+        if sc_chars:
+            item["characters"] = sc_chars[:4]
+            for cn in sc_chars[:4]:
+                if cn not in seen_char_names and cn not in ("主角", "配角", "旁白"):
                     seen_char_names.append(cn)
         scenes.append(item)
 
