@@ -2804,6 +2804,15 @@ def batch_shots(project_id: int, body: dict):
                     bind_clauses.append("本镜为空镜或静物镜，画面严禁凭空出现多余人物")
                 refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:4]]
                 try:
+                    from film.qc import release_gate as _rg, vlm_judge as _vlm_j
+                    enable_vlm_gate = bool(body.get("enable_vlm_gate", True))
+                    text_cfg_kf = _project_model_config(project_id).get("text", {}) if enable_vlm_gate else None
+                    local_loc_anchor = media_cache.local_media_path(loc_img) if loc_img else None
+                    local_portraits = [
+                        (cn, media_cache.local_media_path(pu))
+                        for cn, pu in bound_chars[:2]
+                        if media_cache.local_media_path(pu)
+                    ]
                     base_safe = _apply_safety_prompt(
                         r.prompt or ("镜头 %d" % r.shot_no),
                         characters=r.characters or [],
@@ -2811,33 +2820,72 @@ def batch_shots(project_id: int, body: dict):
                     )
                     bind_header = safety_mod.scrub_ip_names("；".join(bind_clauses), characters=r.characters or [], character_bibles=bibles) if bind_clauses else ""
                     safe_prompt = ("【多图参考强锁定：%s。】%s" % (bind_header, base_safe)) if bind_header else base_safe
-                    sub = img_ad.submit({
-                        "prompt": safe_prompt,
-                        "negative_prompt": _DEFAULT_NEG_PROMPT,
-                        "reference_images": refs,
-                        "n": 1,
-                        "size": img_size,
-                    })
-                    raw_url = str(sub.get("url") or "").strip()
-                    if not raw_url:
-                        raise RuntimeError("供应商返回空图片 URL")
-                    url = media_cache.persist_remote_media(raw_url, kind="image", default_ext=".png", strict=True)
-                    local_kf = media_cache.local_media_path(url)
-                    if local_kf:
+                    cur_prompt = safe_prompt
+                    url = ""
+                    sub = {}
+                    for _kf_att in range(2):
+                        sub = img_ad.submit({
+                            "prompt": cur_prompt,
+                            "negative_prompt": _DEFAULT_NEG_PROMPT,
+                            "reference_images": refs,
+                            "n": 1,
+                            "size": img_size,
+                        })
+                        raw_url = str(sub.get("url") or "").strip()
+                        if not raw_url:
+                            raise RuntimeError("供应商返回空图片 URL")
+                        url = media_cache.persist_remote_media(raw_url, kind="image", default_ext=".png", strict=True)
+                        _record_usage(s, "image", "shot_batch", img_cfg.get("model", ""),
+                                      project_id=project_id, episode_id=r.episode_id,
+                                      usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
+                                      elapsed_ms=sub.get("elapsed_ms") or 0)
+                        local_kf = media_cache.local_media_path(url)
+                        if not local_kf:
+                            break
                         kf_qc = _clip_qc.check_keyframe_image(local_kf, expected_aspect=p_aspect)
                         cont["keyframe_qc"] = kf_qc
-                        r.continuity = dict(cont)
-                        flag_modified(r, "continuity")
                         if kf_qc.get("verdict") == "fail":
+                            if _kf_att == 0:
+                                cur_prompt = safe_prompt + "。修正要求：严禁黑屏、纯色或画幅异常，保持主体清晰饱满。"
+                                continue
+                            r.continuity = dict(cont)
+                            flag_modified(r, "continuity")
                             raise RuntimeError("关键帧 Tier-1 QC 拦截：%s" % "；".join(kf_qc.get("reasons") or []))
+                        # 门禁 2-K1（0费用 CV 色温漂移）+ 门禁 2-K2..K5（VLM 三联对照审片）
+                        retry_hints = []
+                        if local_loc_anchor and not bool(cont.get("is_flashback")):
+                            cd_qc = _rg.check_frame_color_against_anchor(local_kf, local_loc_anchor)
+                            cont["color_drift_qc"] = cd_qc
+                            if cd_qc.get("verdict") == "fail":
+                                retry_hints.append("严格锁定图1同一时段与光色色温，严禁跳成夕阳或改变明暗")
+                        if enable_vlm_gate and text_cfg_kf:
+                            vlm_qc = _vlm_j.judge_keyframe_continuity(
+                                local_kf,
+                                loc_img_path=local_loc_anchor or "",
+                                portrait_paths=local_portraits,
+                                shot_meta={
+                                    "size": r.size,
+                                    "characters": r.characters or [],
+                                    "time_of_day": (loc_meta or {}).get("time_of_day") if isinstance(loc_meta, dict) else "日",
+                                    "action": r.prompt or "",
+                                },
+                                text_cfg=text_cfg_kf,
+                            )
+                            cont["keyframe_vlm_qc"] = vlm_qc
+                            if vlm_qc.get("verdict") == "fail":
+                                hint = vlm_qc.get("rewrite_hint") or ("；".join(vlm_qc.get("reasons") or []))
+                                if hint:
+                                    retry_hints.append(hint[:140])
+                        if retry_hints and _kf_att == 0:
+                            cur_prompt = safe_prompt + "。视觉审片返工修正：" + "；".join(retry_hints)
+                            continue
+                        break
+                    r.continuity = dict(cont)
+                    flag_modified(r, "continuity")
                     r.image_key = url
                     r.status = "已生成"
                     if media_cache.is_media_url(r.image_key):
                         scene_last_frame[sc_key] = r.image_key
-                    _record_usage(s, "image", "shot_batch", img_cfg.get("model", ""),
-                                  project_id=project_id, episode_id=r.episode_id,
-                                  usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
-                                  elapsed_ms=sub.get("elapsed_ms") or 0)
                     s.commit()
                     generated += 1
                 except Exception as e:  # noqa: BLE001
@@ -3963,7 +4011,63 @@ def qc_report(project_id: int, episode: Optional[int] = None):
         "verdict": sub_verdict,
     })
 
-    # 9) 硬件级色差 ΔE 与 PSE 闪白（无专业校色/光敏检测器，诚实标 not_verified，绝不冒充通过）
+    # 9) 门禁 3-M1：成片黑盒「有声必有字」实测（从最终 MP4 抽帧+音轨实测）
+    rg_saved = (comp_entry or {}).get("release_gate") if isinstance(comp_entry, dict) else None
+    m1_chk = ((rg_saved or {}).get("checks") or {}).get("M1_subtitle_presence") if isinstance(rg_saved, dict) else None
+    if not probe.get("available"):
+        m1_v, m1_m = "not_verified", "尚未合成实测 MP4，无法执行黑盒字幕像素验收"
+    elif isinstance(m1_chk, dict) and m1_chk.get("verdict") in ("pass", "fail"):
+        m1_v = m1_chk["verdict"]
+        if m1_v == "pass":
+            m1_m = "黑盒实测通过（%d 句对白在人声 25%%/55%%/85%% 处 100%% 烧出可见字幕 · av_drift=%.2fms）" % (
+                int(m1_chk.get("checked_dialogue_shots") or 0),
+                float(((rg_saved or {}).get("metrics") or {}).get("av_drift_ms") or 0.0),
+            )
+        else:
+            m1_m = "；".join((m1_chk.get("reasons") or ["存在有声无字镜头"])[:3])
+    else:
+        m1_v, m1_m = "not_verified", "当前成片缺少黑盒字幕像素验收数据（重新合成或运行 release-gate 即可产出）"
+    items.append({
+        "item": "成片黑盒「有声必有字」像素验收 (M1)",
+        "threshold": "全部对白镜在人声 25%/55%/85% 均可见字幕 · 视音漂移 ≤25ms",
+        "measured": m1_m,
+        "verdict": m1_v,
+    })
+
+    # 10) 门禁 2-K1：同场景跨镜色温/亮度一致性（0 费用 CV 实测）
+    from film.qc import release_gate as _rg_qc
+    loc_img_map_qc = {}
+    for _loc in (sm.get("locations") or []):
+        if isinstance(_loc, dict) and _loc.get("location_id") and media_cache.is_media_url(_loc.get("image_key")):
+            _lp = media_cache.local_media_path(_loc["image_key"])
+            if _lp:
+                loc_img_map_qc[str(_loc["location_id"])] = _lp
+    k1_recs = []
+    for sh in shots:
+        if media_cache.is_media_url(sh.image_key):
+            _kp = media_cache.local_media_path(sh.image_key)
+            if _kp:
+                _sc_c = sh.continuity or {}
+                k1_recs.append({
+                    "shot_no": sh.shot_no,
+                    "location_id": _sc_c.get("location_id") or "LOC_01",
+                    "time_of_day": _sc_c.get("time_of_day") or "日",
+                    "is_flashback": bool(_sc_c.get("is_flashback")),
+                    "image_path": _kp,
+                })
+    k1_res = _rg_qc.check_same_location_color_drift(k1_recs, location_images=loc_img_map_qc)
+    items.append({
+        "item": "同地跨镜色温与昼夜一致性 (K1)",
+        "threshold": "同场关键帧与定景母图无晴日跳夕阳/明暗突变",
+        "measured": (
+            "实测通过（核查 %d 镜，0 色温跳变）" % k1_res.get("checked", 0)
+            if k1_res["verdict"] == "pass"
+            else ("；".join((k1_res.get("reasons") or [])[:3]) or "无本地关键帧可比对")
+        ),
+        "verdict": k1_res["verdict"],
+    })
+
+    # 11) 硬件级色差 ΔE 与 PSE 闪白（无专业校色/光敏检测器，诚实标 not_verified，绝不冒充通过）
     items.append({
         "item": "硬件级色彩一致性 (ΔE) 与 PSE 闪白",
         "threshold": "ΔE ≤3 / 肤色 ≤2 / PSE 0 违规（待补真机测色工具）",
@@ -5819,6 +5923,25 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
             ep_url = media_cache.persist_local_media(tmp_mp4, kind="episode", default_ext=".mp4")
 
+        # 门禁 3（0 费用黑盒验收）：成片合成后自动从磁盘读取最终 MP4 实测 M1「有声必有字」+ M3 同步与响度
+        from film.qc import release_gate as _rg_ep
+        local_ep_mp4 = media_cache.local_media_path(ep_url)
+        seg_durs = res.get("segment_durations") or []
+        shot_tl = [
+            {
+                "shot_no": clips[i]["shot_no"],
+                "duration": float(seg_durs[i]) if i < len(seg_durs) else 0.0,
+                "dialogue": clips[i]["dialogue"] if burn_subtitles else "",
+            }
+            for i in range(len(clips))
+        ]
+        rg_mp4 = _rg_ep.audit_composed_episode_mp4(
+            local_ep_mp4 or "",
+            shot_timeline=shot_tl,
+            expected_aspect=aspec_ep["raw_aspect"],
+            target_lufs=aspec_ep["target_lufs"],
+        )
+
         sm = dict(p.source_meta or {})
         composed = dict(sm.get("composed_episodes") or {})
         meta = {
@@ -5831,6 +5954,7 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "subtitle_clips": res["subtitle_clips"],
             "subtitle_audit_ok": bool(res.get("subtitle_audit_ok", True)),
             "subtitle_audit_failed": res.get("subtitle_audit_failed") or [],
+            "release_gate": rg_mp4,
             "target_lufs": aspec_ep["target_lufs"],
             "width": res["width"],
             "height": res["height"],
@@ -5840,7 +5964,7 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "burn_subtitles": burn_subtitles,
             "mix_voice": mix_voice,
             "audio_tracks": res.get("audio_tracks") or {},
-            "segment_durations": res.get("segment_durations") or [],
+            "segment_durations": seg_durs,
             "composed_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         composed[str(int(episode_no))] = meta
@@ -5856,6 +5980,72 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             ep_plan_row.composed_url = ep_url
         s.commit()
     return meta
+
+
+@app.post("/api/dramas/{project_id}/episodes/{episode_no}/release-gate")
+def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = None):
+    """全自动 12 项发版验收门禁（S1-S3 母图 + K1 色温漂移 + M1-M3 黑盒 MP4 + M4 VLM 全集导演终审）。"""
+    from film.qc import release_gate as _rg_api
+    body = body or {}
+    run_vlm = bool(body.get("run_vlm", True))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        aspec = _project_aspect_spec(p)
+        sm = dict(p.source_meta or {})
+        comp_map = dict(sm.get("composed_episodes") or {})
+        ce = dict(comp_map.get(str(int(episode_no))) or {})
+        mp4_path = media_cache.local_media_path(ce.get("url") or "") or ""
+        seg_durs = ce.get("segment_durations") or []
+        shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == int(episode_no),
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        shots_data = []
+        for idx, sh in enumerate(shots):
+            cont = sh.continuity or {}
+            shots_data.append({
+                "shot_no": sh.shot_no,
+                "scene_no": sh.scene_no,
+                "size": sh.size,
+                "dialogue": sh.dialogue or "",
+                "duration": sh.duration or 3,
+                "composed_duration": float(seg_durs[idx]) if idx < len(seg_durs) else float(sh.duration or 3),
+                "location_id": cont.get("location_id") or "LOC_01",
+                "time_of_day": cont.get("time_of_day") or "日",
+                "is_flashback": bool(cont.get("is_flashback")),
+                "image_path": media_cache.local_media_path(sh.image_key or "") or "",
+            })
+        locs_data = []
+        for loc in (sm.get("locations") or []):
+            if isinstance(loc, dict):
+                item = dict(loc)
+                item["image_path"] = media_cache.local_media_path(loc.get("image_key") or "") or ""
+                locs_data.append(item)
+        text_cfg = _project_model_config(project_id).get("text", {}) if run_vlm else None
+        report = _rg_api.run_episode_release_gate(
+            mp4_path=mp4_path,
+            shots_data=shots_data,
+            locations_data=locs_data,
+            episode_meta={"title": p.title, "episode": int(episode_no), "genre": p.genre or "", "style": p.style or ""},
+            expected_aspect=aspec["raw_aspect"],
+            target_lufs=aspec["target_lufs"],
+            text_cfg=text_cfg,
+            run_vlm=run_vlm,
+        )
+        if ce:
+            ce["full_release_gate"] = {
+                "verdict": report["verdict"],
+                "summary": report["summary"],
+                "blockers": report["blockers"][:8],
+            }
+            comp_map[str(int(episode_no))] = ce
+            sm["composed_episodes"] = comp_map
+            p.source_meta = dict(sm)
+            flag_modified(p, "source_meta")
+            s.commit()
+    return report
 
 
 @app.get("/api/dramas/{project_id}/episodes/{episode_no}/progress")
@@ -6759,26 +6949,43 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 loc.get("weather") or "阴",
             )
             if real_mode:
-                try:
-                    sub = img_ad.submit({
-                        "prompt": prompt,
-                        "negative_prompt": loc_neg,
-                        "reference_images": [],
-                        "n": 1,
-                        "size": loc_size,
-                    })
-                except Exception as e:  # noqa: BLE001
-                    raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
-                raw_loc_url = str(sub.get("url") or "").strip()
-                if not raw_loc_url:
-                    raise HTTPException(status_code=502, detail="场景 %s 定景图返回空图片 URL" % loc.get("name"))
-                url = media_cache.persist_remote_media(raw_loc_url, kind="image", default_ext=".png", strict=True)
+                from film.qc import clip_qc as _cqc_loc, vlm_judge as _vlm_loc
+                enable_loc_vlm = bool(body.get("enable_vlm_gate", True))
+                text_cfg_loc = _project_model_config(project_id).get("text", {}) if enable_loc_vlm else None
+                cur_loc_prompt = prompt
+                url = ""
+                for _loc_att in range(2):
+                    try:
+                        sub = img_ad.submit({
+                            "prompt": cur_loc_prompt,
+                            "negative_prompt": loc_neg,
+                            "reference_images": [],
+                            "n": 1,
+                            "size": loc_size,
+                        })
+                    except Exception as e:  # noqa: BLE001
+                        raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
+                    raw_loc_url = str(sub.get("url") or "").strip()
+                    if not raw_loc_url:
+                        raise HTTPException(status_code=502, detail="场景 %s 定景图返回空图片 URL" % loc.get("name"))
+                    url = media_cache.persist_remote_media(raw_loc_url, kind="image", default_ext=".png", strict=True)
+                    _record_usage(s, "image", "location_anchor", img_cfg.get("model", ""),
+                                  project_id=project_id, usage=sub.get("usage"),
+                                  image_count=sub.get("image_count") or 1,
+                                  elapsed_ms=sub.get("elapsed_ms") or 0)
+                    lp_loc = media_cache.local_media_path(url)
+                    if not lp_loc:
+                        break
+                    t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=raw_aspect_loc)
+                    vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
+                    loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
+                    if _loc_att == 0 and (t1_loc.get("verdict") == "fail" or vlm_loc_res.get("verdict") == "fail"):
+                        hint = vlm_loc_res.get("rewrite_hint") or ("；".join((vlm_loc_res.get("reasons") or []) + (t1_loc.get("reasons") or [])))
+                        cur_loc_prompt = prompt + "。门禁返工强修正：" + (hint[:160] or "画面必须更开阔大气、纯空镜无人无文字")
+                        continue
+                    break
                 loc["image_key"] = url
                 loc["style_key"] = style_key
-                _record_usage(s, "image", "location_anchor", img_cfg.get("model", ""),
-                              project_id=project_id, usage=sub.get("usage"),
-                              image_count=sub.get("image_count") or 1,
-                              elapsed_ms=sub.get("elapsed_ms") or 0)
             else:
                 loc["image_key"] = "mock/location_%s.png" % (lid or "01")
                 loc["style_key"] = style_key

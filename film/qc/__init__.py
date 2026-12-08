@@ -1,4 +1,5 @@
-"""Tier-1 确定性媒体质检门禁（E6：零付费 API 成本拦截黑帧、冻帧、错画幅、纯色图、静音对白与重叠字幕）。"""
+"""Tier-1 确定性媒体质检 + Tier-2 多模态视觉审片 + 12 条标准发版黑盒验收门禁。"""
+from . import clip_qc, release_gate, vlm_judge
 from .clip_qc import (
     check_ass_non_overlap,
     check_dialogue_wav,
@@ -8,6 +9,9 @@ from .clip_qc import (
 )
 
 __all__ = [
+    "clip_qc",
+    "release_gate",
+    "vlm_judge",
     "check_ass_non_overlap",
     "check_dialogue_wav",
     "check_keyframe_image",

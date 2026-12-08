@@ -23,6 +23,7 @@
 | M11-T01 | W2-4 调色母版 QC | 进行中 | 2026-10-11 | [P1-实施计划](../plans/P1-实施计划.md) | M11.1~M11.7；ACES/IDT+母版+QC+TC（⚠ ffmpeg/ProRes 工具链、IDT 实测） |
 | M11-T02 | 真实 `ffprobe`/`ebur128` 实测 QC 报告（彻底移除静态写死 pass） | 已完成 | 2026-12-08 | [P1-实施计划](../plans/P1-实施计划.md) | `GET /api/dramas/{id}/qc-report` v2.0 改为对已合成 MP4 真实执行 `ffprobe` + `ffmpeg ebur128` 与 DB 镜头/配音覆盖率检查，硬件 ΔE/PSE 及无成片项诚实标注 `not_verified`（不冒充通过），前端 `renderQC` 同步支持「未测」标签 |
 | M11-T03 | P0 工程硬伤根治（E6）：Tier-1 确定性媒体质检包 `film/qc/clip_qc.py` 与消除全部伪造评分/假通过 | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | 新增 `film/qc/clip_qc.py`（关键帧画幅/黑图/纯色/清晰度检测与暗调悬疑防误杀、对白人声频带校验、ASS 40ms 零重叠审计、视频黑帧/冻帧/音轨检测）；接入 `batch_shots`/`refresh_shot_video`/`gen_candidates`/`compose`；彻底清除 `apps/api/main.py` 全部 `randint` 假分数与 `qc-report` 第 8 项硬编码 pass |
+| M11-T04 | 四道自动化影视验收门禁与 12 条硬指标黑盒审片引擎（`vlm_judge` + `release_gate`） | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | 新增 `film/qc/vlm_judge.py`（复用现有多模态 `qwen4-max` 执行 S1-S3 母图/K2-K5 关键帧三联图/M4 全集拼图审片与自动返工）与 `film/qc/release_gate.py`（K1 0费用色温漂移 + M1-M3 磁盘成片「有声必有字」像素/同步/响度黑盒验收），接入 `generate_location_anchors`/`batch_shots`/`compose`/`qc-report` 并新增 `POST .../release-gate` 与 `tools/verify_release_gate.py` |
 
 ## 3. 专题文档索引
 
@@ -39,3 +40,4 @@
 | 2026-10-11 | Agent | 契约层 slice 1 完成：`film/master` 色偏阈值（ΔE≤3/肤色≤2）/母版规格（ProRes/24-bit/48kHz/TC/头尾黑场）/字幕合规（5-7s/≤2行/≤23字）/平台拒收项/母版门禁（`tools/verify_master.py` 22/22）；进入 ACES/渲染/QC 工具接入 |
 | 2026-12-08 | Agent | 完成 M11-T02：淘汰 `GET /api/dramas/{id}/qc-report` 的静态硬编码 pass，接入 `compose.probe_episode_qc`（`ffprobe` 分辨率/帧率/采样/编码 + `ffmpeg ebur128` 实测 LUFS/LRA/Peak）与 DB 真实镜头/配音覆盖统计，未测硬件项按治理铁律诚实标 `not_verified` |
 | 2026-12-08 | Agent | 完成 M11-T03（5 人盲选 P0 工程硬伤 E6）：新建 `film/qc/clip_qc.py` 落地单镜关键帧/音频/ASS/视频 Tier-1 确定性质检（无 ffmpeg 时诚实标 `not_verified`，暗调悬疑夜景防误杀），彻底清除 `gen_candidates`/`produce` 中的 `randint` 假分并改为实测图像分/Mock `None`，修复 `qc-report` 第 8 项硬编码 pass 改为实测 ASS 审计与单镜 QC 汇总（`verify_engineering_p0.py` 41/41） |
+| 2026-12-08 | Agent | 完成 M11-T04：建立四道自动化验收门禁与 12 条硬指标黑盒引擎（`film/qc/vlm_judge.py` + `film/qc/release_gate.py` + `tools/verify_release_gate.py`），在定景母图/关键帧生成阶段接入 VLM + CV 色温自动拦截返工，在成片合成阶段自动执行最终 MP4 像素级「有声必有字」(M1) 与视音漂移(M3) 黑盒验收并接入 `qc-report` 与 `POST .../release-gate` |
