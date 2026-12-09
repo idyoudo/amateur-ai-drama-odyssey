@@ -1465,22 +1465,32 @@ function confirmRunPipeline(id) {
   );
 }
 let _autoProduceTimer = null;
-function startEpisodeAutoProduce(pid, epNo) {
+function startEpisodeAutoProduce(pid, epNo, pauseAfterAssets = false) {
+  const title = pauseAfterAssets
+    ? `启动第 ${epNo} 集前置资产包（5% 成本锁颜值/场景/道具）？`
+    : `启动第 ${epNo} 集一键全自动制片？`;
+  const desc = pauseAfterAssets
+    ? "后台将先完成：AI 剧本/连续分镜 → 商业萌系/高颜值角色定妆（A1 颜值门禁）→ 宽阔场景定景（S1-S3 门禁）→ 核心生物/道具资产图（PROP_01），然后自动暂停等你一眼确认颜值与造型，满意后再批量出视频，绝不盲烧预算。"
+    : "后台将自动串行完成：AI 剧本/连续分镜 → 角色音色与定妆/定景/核心道具资产 → 连续性门禁 → 关键帧与强动势首尾帧 → 情感配音 → Wan 3.0 音频驱动原生视频 → R3 自愈 → 字级 ASR 对齐字幕与 4 轨 MP4 成片。";
   confirmDialog(
-    `启动第 ${epNo} 集一键全自动制片？`,
-    "后台将自动串行完成：AI 剧本/连续分镜 → 角色音色与定妆/定景 → 7 项连续性门禁 → 关键帧接力 → 情感配音 → Wan 3.0 音频驱动原生视频 → 合成完整 4 轨 MP4 成片，全程无需手工逐页点击。",
+    title,
+    desc,
     async () => {
       try {
-        const r = await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce`, { method: "POST" });
-        toast(r.already_running ? "第 " + epNo + " 集全自动制片已在后台运行中" : "已启动第 " + epNo + " 集全自动制片，进度条将实时自动刷新");
+        const r = await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pause_after_assets: Boolean(pauseAfterAssets) }),
+        });
+        toast(r.already_running ? "第 " + epNo + " 集制片任务已在后台运行中" : (pauseAfterAssets ? "已启动前置资产包生成，完成后将暂停等你把关颜值" : "已启动第 " + epNo + " 集全自动制片，进度条将实时自动刷新"));
         loadEpisodeProgress(pid, epNo);
       } catch (e) {
         toast("启动自动制片失败：" + e.message);
       }
     },
-    "立即后台全自动制作",
+    pauseAfterAssets ? "先出资产把关（省 95% 预算）" : "立即后台全自动制作",
     [
-      "<b>防重保护：</b>已生成的定妆照、关键帧、配音和视频会自动跳过，绝不重复扣费。",
+      "<b>防重保护：</b>已生成的定妆照、场景/道具图、关键帧、配音和视频会自动跳过，绝不重复扣费。",
       "<b>实时进度：</b>页面每 4 秒自动刷新完成百分比，关闭页面后台也会继续执行。",
     ]
   );
@@ -1552,14 +1562,24 @@ async function loadEpisodeProgress(pid, epNo) {
              </span>
            </div>
          </div>`
-      : (ap.status === "failed" && ap.error
-        ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+      : (ap.step === "assets_review"
+        ? `<div class="ep-todo-bar ok" style="margin-bottom:8px">
              <div class="ep-todo-item">
-               <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
-               <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo})">继续补齐</button>
+               <span><b>🎨 前置资产包已就绪：</b>${esc(ap.message || "请先确认角色颜值、场景开阔度与核心道具/生物造型")}</span>
+               <span style="display:flex;gap:6px">
+                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="pickStage('M3 角色')">查看角色/资产</button>
+                 <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false)">▶ 资产已满意，继续批量出片</button>
+               </span>
              </div>
            </div>`
-        : "");
+        : (ap.status === "failed" && ap.error
+          ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+               <div class="ep-todo-item">
+                 <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
+                 <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false)">继续补齐</button>
+               </div>
+             </div>`
+          : ""));
     const todoHtml = d.is_complete
       ? `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">
@@ -1591,7 +1611,8 @@ async function loadEpisodeProgress(pid, epNo) {
             ${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
           </select>
           <button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
-          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo})" title="后台持久化 Worker 自动跑完定妆/定景/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true)" title="仅花 5% 成本先生成角色/场景/核心道具资产图并暂停等你把关颜值">🎨 先锁资产把关</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false)" title="后台持久化 Worker 自动跑完定妆/定景/核心道具/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
           ${na.label && (!apRunning || na.trigger === "scroll_composed") && na.trigger !== "auto_produce" ? `<button class="btn ${d.is_complete ? "sm" : "ghost sm"}" onclick="${onNext}">${esc(na.label)}</button>` : ""}
         </div>
       </div>
