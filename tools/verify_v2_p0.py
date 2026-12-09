@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""V2.0 Phase P0 架构重构机器验证（0 费用离线正/负变异测试）。
+
+覆盖五大支柱：
+1. 商业审美宪章（film/aesthetic.py）：治愈/童趣 3D 自动激活 pixar_cute_3d、净化缺牙/眉疤/深皱纹丑化词、萌童/成年差异化定妆编译；
+2. 核心生物/道具资产库（film/props.py）：自动提取 PROP_01（七八斤金红大鲤鱼）、跨镜匹配、强动势检测与首尾双关键帧尾帧编译；
+3. 字级 ASR 强制对齐与 CER 门禁（film/audio_align.py）：字级时间戳精确切句、串词/漏字/静音乱语拦截；
+4. A1 颜值门禁 + P1 资产门禁（film/qc/vlm_judge.py）：score < 78 自动拦截并返工；
+5. API 端点集成：POST /props/anchors + POST /auto-produce {pause_after_assets: true} 前置资产审定卡点。
+"""
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def main():
+    from film import aesthetic, audio_align, props
+    from film.qc import release_gate, vlm_judge
+    from film.timeline import compose
+
+    failed = []
+    total = [0]
+
+    def check(name, cond, detail=""):
+        total[0] += 1
+        if not cond:
+            failed.append("%s%s" % (name, (" -> " + str(detail)) if detail else ""))
+
+    # 1) 商业审美宪章 + 丑化词净化
+    ps_cute = aesthetic.resolve_aesthetic_preset(style_key="guoman_3d", genre="治愈/成长", title="柳树下的大鱼")
+    ps_susp = aesthetic.resolve_aesthetic_preset(style_key="guoman_3d", genre="都市悬疑", title="回声")
+    check("治愈童趣 3D 自动激活 pixar_cute_3d 萌系宪章", ps_cute["key"] == "pixar_cute_3d", str(ps_cute["key"]))
+    check("都市悬疑 3D 激活 guoman_handsome_3d 高颜值宪章", ps_susp["key"] == "guoman_handsome_3d", str(ps_susp["key"]))
+
+    dirty_boy = "八岁男孩，圆脸晒成小麦色，板寸头额前一撮翘毛，左眉尾一道浅白旧疤，门牙缺一颗"
+    clean_boy = aesthetic.sanitize_character_appeal(dirty_boy, preset_key="pixar_cute_3d")
+    check("萌系宪章自动剔除旧疤与缺门牙丑化特征",
+          ("旧疤" not in clean_boy) and ("门牙缺" not in clean_boy) and ("整齐小白牙" in clean_boy),
+          clean_boy)
+
+    boy_p = aesthetic.build_portrait_appeal_prompt(
+        "林小天",
+        {"visual": {"appearance": dirty_boy, "costume": "洗到发白的蓝色T恤"}, "persona": {"archetype": "八岁顽童"}},
+        preset=ps_cute,
+    )
+    check("萌童定妆提示词注入 3.2 头身大眼萌感且无旧疤/缺牙",
+          ("3.2头身" in boy_p) and ("旧疤" not in boy_p) and ("干净明亮" in boy_p),
+          boy_p[:160])
+
+    # 2) 核心生物/道具资产库 PROP_01 + 强动势尾帧编译
+    ex_props = props.extract_hero_props(
+        title="柳树下的大鱼",
+        logline="八岁男童在河边钓起七八斤金红大鲤鱼并放生",
+    )
+    check("自动提取 PROP_01 核心活体生物「七八斤金红大鲤鱼」",
+          len(ex_props) == 1 and ex_props[0]["prop_id"] == "PROP_01" and ex_props[0]["category"] == "living_creature",
+          str(ex_props))
+    matched = props.match_shot_props("林小天吃力拽住弯成弓形的竹竿，水面炸出巨型大鲤鱼", ex_props)
+    check("镜头提示词准确命中 PROP_01 资产并判定为强动势动作镜",
+          len(matched) == 1 and props.is_kinetic_action_shot("水面炸出巨型大鲤鱼", matched_props=matched),
+          str(matched))
+    lf_p = props.compile_kinetic_end_frame_prompt("【多图参考强锁定：xxx】河岸上大鲤鱼破水跃出", matched_props=matched)
+    check("强动势尾帧提示词含活蹦乱跳S形弓身水花且无残留锁定头",
+          ("【多图参考强锁定" not in lf_p) and ("水花" in lf_p) and ("严禁僵直平躺像死鱼" in lf_p),
+          lf_p[:160])
+
+    # 3) 字级 ASR 对齐与 CER 计算（纯离线确定性校验）
+    cer_good = audio_align.compute_cer("钓不着我就吹吹风呗！", "钓不着我就吹吹风呗")
+    cer_leak = audio_align.compute_cer("行，叔等着看你空军——", "行叔等着看你空军小天竹竿竹空杆")
+    check("CER 精确匹配返回 0.0 / 召回 1.0", cer_good["cer"] == 0.0 and cer_good["recall"] == 1.0, str(cer_good))
+    check("CER 精准抓出 Wan 3.0 尾部串词多念 7 字", cer_leak["extra_chars"] >= 6 and cer_leak["cer"] > 0.5, str(cer_leak))
+
+    asr_words = [
+        {"start": 0.62, "end": 0.90, "word": "救命"},
+        {"start": 0.90, "end": 1.12, "word": "啊"},
+        {"start": 1.45, "end": 1.75, "word": "水里"},
+        {"start": 1.75, "end": 1.92, "word": "有"},
+        {"start": 1.92, "end": 2.35, "word": "怪兽"},
+    ]
+    mapped = audio_align.map_clauses_to_asr_words(["救命啊！", "水里有怪兽！！"], asr_words, 0.05, 3.5)
+    check("字级 ASR 时间轴精确对齐真实开口 0.62s（绝不被 0.1s 水花提前触发）且零重叠",
+          len(mapped) == 2 and abs(mapped[0][0] - 0.62) < 0.05 and mapped[1][0] >= mapped[0][1] + 0.04,
+          str(mapped))
+
+    with tempfile.TemporaryDirectory(prefix="aado_v2_p0_") as td:
+        ass_p = os.path.join(td, "asr_test.ass")
+        ass_txt = compose._write_clip_ass(ass_p, "救命啊！水里有怪兽！！", 0.05, 3.5, 720, 1280, asr_words=asr_words)
+        check("compose._write_clip_ass 支持 asr_words 并生成 0:00:00.62 精准起点",
+              "0:00:00.62" in ass_txt and "水里有怪兽" in ass_txt, ass_txt[-260:])
+
+        # 4) A1 颜值门禁（score=68 低于 78 强制判 fail）+ P1 资产门禁
+        img_p = os.path.join(td, "char.png")
+        Image.fromarray(np.full((320, 200, 3), 180, dtype=np.uint8)).save(img_p)
+
+        class _FakeResp:
+            def __init__(self, d):
+                self.status_code = 200
+                self._d = d
+                self.text = json.dumps(d)
+
+            def json(self):
+                return self._d
+
+        fake_cfg = {"api_url": "https://api.example.com/v1", "api_key": "sk-test", "model": "qwen4-max"}
+        with mock.patch("httpx.post", return_value=_FakeResp({
+            "choices": [{"message": {"content": json.dumps({
+                "verdict": "pass", "score": 68, "defects": [], "reasons": ["略显粗糙"], "rewrite_hint": "增加皮克斯大眼萌感"
+            }, ensure_ascii=False)}}]
+        })):
+            a1 = vlm_judge.judge_character_appeal(img_p, {"name": "林小天", "expect": "八岁可爱男孩"}, text_cfg=fake_cfg)
+            check("A1 颜值门禁强制拦截低于 78 分的定妆照", a1["verdict"] == "fail" and a1["score"] == 68, str(a1))
+
+        with mock.patch("httpx.post", return_value=_FakeResp({
+            "choices": [{"message": {"content": json.dumps({
+                "verdict": "fail", "score": 40, "defects": ["P1_DEAD_OR_DULL"],
+                "reasons": ["鱼呈灰白死鱼态"], "rewrite_hint": "改为金红鲜活大鲤鱼带水光"
+            }, ensure_ascii=False)}}]
+        })):
+            p1 = vlm_judge.judge_prop_anchor(img_p, ex_props[0], text_cfg=fake_cfg)
+            check("P1 核心资产门禁精准拦截灰白死鱼设定图", p1["verdict"] == "fail" and "P1_DEAD_OR_DULL" in p1["defects"], str(p1))
+
+        # 5) R5 ASR 门禁在无 faster-whisper 环境诚实标 not_verified
+        if not audio_align.is_asr_available():
+            r5_nv = release_gate.check_asr_speech_fidelity([{"shot_no": 1, "dialogue": "测试", "video_path": img_p}])
+            check("R5 在无 faster-whisper 本地环境诚实返回 not_verified", r5_nv["verdict"] == "not_verified", str(r5_nv))
+
+        # 6) API 端点测试：POST /props/anchors + POST /auto-produce {pause_after_assets: true}
+        tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_db.close()
+        os.environ["DATABASE_URL"] = "sqlite:///%s" % tmp_db.name
+        os.environ["ADMIN_USERNAME"] = "admin"
+        os.environ["ADMIN_PASSWORD"] = "test-password"
+        os.environ["AADO_USE_WORKER_QUEUE"] = "0"
+        try:
+            from fastapi.testclient import TestClient
+            from apps.api import main as api_main
+            tc = TestClient(api_main.app)
+            lr = tc.post("/api/auth/login", json={"username": "admin", "password": "test-password"})
+            hdr = {"Authorization": "Bearer " + lr.json()["token"]}
+            pid = tc.post("/api/dramas", headers=hdr, json={
+                "title": "柳树下的大鱼V2测试",
+                "logline": "七月午后八岁男童在宽阔大河边钓起七八斤金红大鲤鱼后放生",
+                "platform": "红果漫剧", "rating": "全龄", "genre": "治愈/成长", "episodes": 1, "minutes": 1,
+            }).json()["id"]
+            pr_r = tc.post("/api/dramas/%d/props/anchors" % pid, headers=hdr, json={})
+            check("API POST /props/anchors 自动提取并生成 PROP_01 大鲤鱼资产",
+                  pr_r.status_code == 200 and pr_r.json()["generated"] == 1
+                  and pr_r.json()["props"][0]["prop_id"] == "PROP_01",
+                  str(pr_r.json()))
+            ap_r = tc.post("/api/dramas/%d/episodes/1/auto-produce" % pid, headers=hdr, json={"pause_after_assets": True})
+            check("API POST /auto-produce 支持 pause_after_assets=True 前置资产审定卡点",
+                  ap_r.status_code == 200 and ap_r.json().get("job_id") is not None,
+                  str(ap_r.json()))
+        finally:
+            try:
+                os.unlink(tmp_db.name)
+            except OSError:
+                pass
+
+    print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
+    if failed:
+        for f in failed:
+            print("  - %s" % f, file=sys.stderr)
+        sys.exit(1)
+    print("PASS", total[0])
+
+
+if __name__ == "__main__":
+    main()

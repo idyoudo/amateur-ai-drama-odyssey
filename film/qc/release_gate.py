@@ -515,6 +515,66 @@ def check_speech_pacing_cleanliness(
     }
 
 
+def check_asr_speech_fidelity(
+    shots_data: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """红线 R5（字级 ASR 语音保真门禁）：实听每镜实际视频人声 vs 剧本台词，拦截 Wan 3.0 串词、吞字与静音镜乱语。"""
+    from film import audio_align as align_mod
+    if not align_mod.is_asr_available() or not shutil.which("ffmpeg"):
+        return {
+            "ok": None, "verdict": "not_verified",
+            "reasons": ["当前环境未安装本地 ASR（faster-whisper）或 ffmpeg，跳过 R5 字级听写核验"],
+            "failed_shots": [],
+        }
+    shots = [s for s in (shots_data or []) if str(s.get("video_path") or "") and os.path.isfile(str(s.get("video_path") or ""))]
+    if not shots:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["无本地单镜视频文件可供 ASR 听写核验"], "failed_shots": []}
+
+    failed_shots: List[Dict[str, Any]] = []
+    checked = 0
+    with tempfile.TemporaryDirectory(prefix="aado_rg_r5_") as td:
+        for idx, sh in enumerate(shots):
+            sno = int(sh.get("shot_no") or (idx + 1))
+            dlg = str(sh.get("dialogue") or "").strip()
+            vp = str(sh.get("video_path") or "")
+            # 静音镜若已关闭 use_native_audio 则合成不会混入其音轨，只核验有对白或开启原声的镜
+            if (not dlg) and (not bool(sh.get("use_native_audio"))):
+                continue
+            wav_p = os.path.join(td, "r5_s%02d.wav" % sno)
+            ex = subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", vp, "-vn", "-ar", "16000", "-ac", "1", wav_p],
+                capture_output=True, text=True, timeout=20,
+            )
+            if ex.returncode != 0 or not os.path.isfile(wav_p):
+                continue
+            ar = align_mod.align_dialogue_audio(wav_p, dlg, total_dur=float(sh.get("duration") or 0.0))
+            if not ar.get("available"):
+                continue
+            checked += 1
+            if ar.get("verdict") == "fail":
+                failed_shots.append({
+                    "shot_no": sno,
+                    "expected": dlg[:24],
+                    "asr_text": str(ar.get("asr_text") or "")[:28],
+                    "cer": (ar.get("metrics") or {}).get("cer"),
+                    "reasons": ar.get("reasons") or [],
+                })
+    if checked == 0:
+        return {"ok": None, "verdict": "not_verified", "reasons": ["未能提取到有效语音镜进行 R5 听写核验"], "failed_shots": []}
+    ok = len(failed_shots) == 0
+    reasons = [
+        "镜 %d：%s" % (f["shot_no"], "；".join(f.get("reasons") or ["台词听写不符"]))
+        for f in failed_shots[:6]
+    ]
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "checked_shots": checked,
+        "failed_shots": failed_shots,
+        "reasons": reasons,
+    }
+
+
 def audit_raw_video_clips(
     shots_data: Optional[Sequence[Dict[str, Any]]],
     episode_meta: Optional[Dict[str, Any]] = None,
@@ -617,6 +677,7 @@ def run_episode_release_gate(
     eff_audio_mode = str(audio_mode or (episode_meta or {}).get("audio_mode") or "").strip()
     gates["R2_audio_motion_coupling"] = check_audio_motion_coupling(shots, audio_mode=eff_audio_mode)
     gates["R4_speech_pacing_cleanliness"] = check_speech_pacing_cleanliness(shots)
+    gates["R5_asr_speech_fidelity"] = check_asr_speech_fidelity(shots)
     if run_vlm and any(sh.get("video_path") for sh in shots):
         gates["R3_raw_video_clip_vlm"] = audit_raw_video_clips(shots, episode_meta=episode_meta, text_cfg=text_cfg)
     else:

@@ -272,8 +272,8 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
     return st, ed
 
 
-def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False):
-    """生成广播级竖屏安全区真同步分句字幕：WrapStyle=2 + 22% 安全区 + 避头点 + 严格 >=40ms 零重叠。"""
+def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False, asr_words=None):
+    """生成广播级竖屏安全区真同步分句字幕：优先字级 ASR 强制对齐（±30ms），否则语音频带停顿对齐；严格 >=40ms 零重叠。"""
     font_name = _detect_cjk_font()
     font_size = max(34, int(min(width, height) * 0.068))
     margin_v = max(130, int(height * 0.21)) if height >= width else max(48, int(height * 0.10))
@@ -287,47 +287,54 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
     while len(clauses) > 1 and total_span < len(clauses) * 0.38 + (len(clauses) - 1) * gap:
         clauses = ["".join(clauses)]
 
-    weights = [max(2, len(c)) for c in clauses]
-    w_sum = float(sum(weights) or 1)
-    min_seg = 0.30
-
-    split_pts = []
-    avail_pauses = list(pauses or [])
-    acc_w = 0.0
-    prev_t = st_f
-    for ci in range(len(clauses) - 1):
-        rem = len(clauses) - 1 - ci
-        lo = prev_t + min_seg + gap
-        hi = ed_f - rem * (min_seg + gap)
-        acc_w += weights[ci]
-        ideal_t = st_f + total_span * (acc_w / w_sum)
-        best_p = None
-        best_score = -1.0
-        for p in avail_pauses:
-            pt = float(p[0])
-            if pt <= lo or pt >= hi:
-                continue
-            dist = abs(pt - ideal_t)
-            if dist <= max(0.55, total_span * 0.26):
-                score = float(p[1]) / (0.15 + dist)
-                if score > best_score:
-                    best_score = score
-                    best_p = pt
-        chosen = best_p if best_p is not None else ideal_t
-        chosen = max(lo, min(hi, chosen)) if hi > lo else (lo + hi) * 0.5
-        split_pts.append(chosen)
-        prev_t = chosen
-
-    bounds = [st_f] + split_pts + [ed_f]
     style_name = "VoiceOver" if is_voice_over else "Default"
     events = []
-    for ci, cl in enumerate(clauses):
-        c_st = bounds[ci] + (gap * 0.5 if ci > 0 else 0.0)
-        c_ed = bounds[ci + 1] - (gap * 0.5 if ci < len(clauses) - 1 else 0.0)
-        if c_ed <= c_st + 0.08:
-            c_ed = c_st + 0.08
-        wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
-        events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
+    if asr_words and len(asr_words) >= 2:
+        from film import audio_align as _aalign
+        mapped = _aalign.map_clauses_to_asr_words(clauses, asr_words, st_f, ed_f, gap=gap)
+        for c_st, c_ed, cl in mapped:
+            wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
+            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
+    else:
+        weights = [max(2, len(c)) for c in clauses]
+        w_sum = float(sum(weights) or 1)
+        min_seg = 0.30
+
+        split_pts = []
+        avail_pauses = list(pauses or [])
+        acc_w = 0.0
+        prev_t = st_f
+        for ci in range(len(clauses) - 1):
+            rem = len(clauses) - 1 - ci
+            lo = prev_t + min_seg + gap
+            hi = ed_f - rem * (min_seg + gap)
+            acc_w += weights[ci]
+            ideal_t = st_f + total_span * (acc_w / w_sum)
+            best_p = None
+            best_score = -1.0
+            for p in avail_pauses:
+                pt = float(p[0])
+                if pt <= lo or pt >= hi:
+                    continue
+                dist = abs(pt - ideal_t)
+                if dist <= max(0.55, total_span * 0.26):
+                    score = float(p[1]) / (0.15 + dist)
+                    if score > best_score:
+                        best_score = score
+                        best_p = pt
+            chosen = best_p if best_p is not None else ideal_t
+            chosen = max(lo, min(hi, chosen)) if hi > lo else (lo + hi) * 0.5
+            split_pts.append(chosen)
+            prev_t = chosen
+
+        bounds = [st_f] + split_pts + [ed_f]
+        for ci, cl in enumerate(clauses):
+            c_st = bounds[ci] + (gap * 0.5 if ci > 0 else 0.0)
+            c_ed = bounds[ci + 1] - (gap * 0.5 if ci < len(clauses) - 1 else 0.0)
+            if c_ed <= c_st + 0.08:
+                c_ed = c_st + 0.08
+            wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
+            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
 
     content = (
         "[Script Info]\n"
@@ -859,6 +866,7 @@ def compose_episode_mp4(
 
     voice_count = 0
     sub_count = 0
+    asr_aligned_clips = 0
     sub_audit_failed = []
     segments_meta = []
     global_sub_cues = []
@@ -1019,15 +1027,30 @@ def compose_episode_mp4(
                 eff_vdur = (voice_dur / max(0.5, a_tempo)) if voice_dur > 0 else 0.0
                 fb_end = min(out_dur - 0.04, (fb_start + eff_vdur) if (apath and eff_vdur > 0) else max(0.8, out_dur - 0.08))
                 pauses = []
-                if (use_native_audio and v_info["has_audio"]) or apath:
-                    sub_start, sub_end, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
-                    # 广电/短剧阅读驻留（reading hold）：尾音落定后多保留 0.35s 直至切镜前 0.04s，彻底杜绝「说着说着字幕提前没了」
-                    sub_end = min(out_dur - 0.04, max(sub_end + 0.35, fb_end + 0.12, sub_start + 0.65))
+                asr_words = None
+                if eff_use_native or (apath and dialogue):
+                    # V2.0 字级 ASR 强制对齐优先（±30ms 精准贴合真实开口与停顿，彻底免受水花/呼吸音干扰）
+                    try:
+                        from film import audio_align as _aalign_c
+                        if _aalign_c.is_asr_available():
+                            asr_res = _aalign_c.align_dialogue_audio(seg_dlg, dialogue, total_dur=out_dur)
+                            if asr_res.get("available") and asr_res.get("words"):
+                                asr_words = asr_res["words"]
+                                sub_start = max(0.01, float(asr_res["speech_start"]))
+                                sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.25, sub_start + 0.45))
+                                asr_aligned_clips += 1
+                    except Exception:  # noqa: BLE001
+                        asr_words = None
+                    if not asr_words:
+                        sub_start, sub_end, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
+                        # 广电/短剧阅读驻留（reading hold）：尾音落定后多保留 0.35s 直至切镜前 0.04s，彻底杜绝「说着说着字幕提前没了」
+                        sub_end = min(out_dur - 0.04, max(sub_end + 0.35, fb_end + 0.12, sub_start + 0.65))
                 else:
                     sub_start, sub_end = fb_start, min(out_dur - 0.04, fb_end + 0.25)
                 ass_txt = _write_clip_ass(
                     ass_file, dialogue, sub_start, sub_end, w, h,
                     pauses=pauses, is_voice_over=bool(clip.get("voice_over")),
+                    asr_words=asr_words,
                 )
                 from film.qc import clip_qc as _cqc
                 if not _cqc.check_ass_non_overlap(ass_txt, min_gap_sec=0.04)["ok"]:
@@ -1203,6 +1226,7 @@ def compose_episode_mp4(
         "clips": len(valid),
         "voice_clips": voice_count,
         "subtitle_clips": sub_count,
+        "asr_aligned_clips": asr_aligned_clips,
         "subtitle_audit_ok": (len(sub_audit_failed) == 0),
         "subtitle_audit_failed": sub_audit_failed,
         "width": w,

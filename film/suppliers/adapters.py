@@ -408,7 +408,9 @@ class DashScopeVideoProvider:
             last_frame_url = str(payload.get("last_frame_url") or "").strip()
             media = []
             if audio_mode == "tts_r2v" and audio_url.startswith(("http://", "https://")) and refs:
-                media.append({"type": "reference_image", "url": refs[0]})
+                # V2.0：Wan 3.0 R2V 支持最多 10 张 reference_image；挂入 [本镜关键帧, 核心道具/生物资产图] 实现运动中道具零漂移
+                for _r_img in refs[:3]:
+                    media.append({"type": "reference_image", "url": _r_img})
                 media.append({"type": "reference_audio", "url": audio_url})
                 params.setdefault("audio", True)
                 audio_driven_used = True

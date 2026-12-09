@@ -398,3 +398,75 @@ def judge_raw_video_clips(
     )
     parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
     return _normalize_vlm_verdict(parsed, err, "R3:raw_video_clip_vlm", usage=usage)
+
+
+def judge_character_appeal(
+    img_path: str,
+    char_meta: Optional[Dict[str, Any]] = None,
+    aesthetic_label: str = "皮克斯/追光萌系治愈电影 3D",
+    text_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """V2.0 美学门禁 A1：评估角色定妆照的商业颜值/可爱度/观众缘（低于 78 分或出现丑化/诡异/多格直接拦截重绘）。"""
+    if not img_path or not os.path.isfile(img_path):
+        return _normalize_vlm_verdict(None, "角色定妆照文件不存在", "A1:character_appeal_vlm")
+    try:
+        with Image.open(img_path) as raw:
+            im = raw.convert("RGB")
+    except Exception as e:  # noqa: BLE001
+        return _normalize_vlm_verdict(None, "定妆照读取失败：%s" % e, "A1:character_appeal_vlm")
+    cm = char_meta or {}
+    sys_p = (
+        "顶级漫剧美术总监（皮克斯/彩条屋标准）。审核单人定妆照的商业颜值与可爱度。只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["A1_NOT_CUTE_OR_UNAPPEALING|A1_UNCANNY_OR_SCARY|A1_ROUGH_UGLY_SKIN|A1_COLLAGE_OR_TEXT|A1_AGE_MISMATCH"],'
+        '"reasons":["简短评语"],"rewrite_hint":"若fail给一句提升萌感/颜值的重绘词，否则空串"}'
+    )
+    user_p = (
+        "审定妆照：角色「%s」｜预期：%s｜目标画风：%s。\n"
+        "标准：1)第一眼讨喜有观众缘（儿童必须圆润大眼软萌可爱，成年必须亲和上镜，显老/丑/狰狞/糙皮/诡异=fail且score<75）；"
+        "2)必须为单人纯色影棚净图（多格三视图/出现文字/多出路人=fail）；3)年龄气质符合预期。"
+    ) % (
+        str(cm.get("name") or "")[:16],
+        str(cm.get("expect") or "")[:48],
+        str(aesthetic_label or "")[:24],
+    )
+    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    res = _normalize_vlm_verdict(parsed, err, "A1:character_appeal_vlm", usage=usage)
+    if res.get("verdict") == "pass" and isinstance(res.get("score"), int) and res["score"] < 78:
+        res["verdict"] = "fail"
+        res["ok"] = False
+        res["reasons"] = list(res.get("reasons") or []) + ["商业颜值/可爱度评分偏低(%d<78)" % res["score"]]
+    return res
+
+
+def judge_prop_anchor(
+    img_path: str,
+    prop_meta: Optional[Dict[str, Any]] = None,
+    text_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """V2.0 资产门禁 P1：评估核心生物/道具资产参考图（鲜活亮丽、单主体居中、无死气、无文字拼贴）。"""
+    if not img_path or not os.path.isfile(img_path):
+        return _normalize_vlm_verdict(None, "核心道具/生物资产图不存在", "P1:prop_anchor_vlm")
+    try:
+        with Image.open(img_path) as raw:
+            im = raw.convert("RGB")
+    except Exception as e:  # noqa: BLE001
+        return _normalize_vlm_verdict(None, "资产图读取失败：%s" % e, "P1:prop_anchor_vlm")
+    pm = prop_meta or {}
+    sys_p = (
+        "顶级3D电影资产质检官。审核核心生物/道具设定图。只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
+        '{"verdict":"pass|fail","score":0-100,'
+        '"defects":["P1_DEAD_OR_DULL|P1_WRONG_COLOR_OR_SHAPE|P1_HAS_PEOPLE_OR_TEXT|P1_COLLAGE"],'
+        '"reasons":["简短评语"],"rewrite_hint":"若fail给一句修正词，否则空串"}'
+    )
+    user_p = (
+        "审核心资产图：「%s」｜类别：%s｜要求：%s。\n"
+        "标准：1)主体完整居中、色彩鲜活晶莹有生命力（活体生物若灰暗僵硬像死物=fail）；"
+        "2)纯底单一主体，严禁出现人物、分格拼贴或文字水印。"
+    ) % (
+        str(pm.get("name") or "")[:24],
+        str(pm.get("category") or "hero_prop"),
+        str(pm.get("visual_anchor") or "")[:56],
+    )
+    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    return _normalize_vlm_verdict(parsed, err, "P1:prop_anchor_vlm", usage=usage)

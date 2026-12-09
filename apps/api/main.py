@@ -2868,6 +2868,40 @@ def batch_shots(project_id: int, body: dict):
                     bind_clauses.append("画面严格仅含本镜指定的 %d 位人物，每人仅出现一次，严禁克隆分身或凭空新增背景路人" % len(bound_chars))
                 elif not (r.characters or []):
                     bind_clauses.append("本镜为空镜或静物镜，画面严禁凭空出现多余人物")
+
+                # V2.0 核心生物/道具资产强锁定（PROP_01..）+ 强动势活体物理增强（告别忽大忽小与僵硬死鱼！）
+                from film import aesthetic as _aes_b, props as _props_b
+                proj_props = list(((p.source_meta or {}).get("props") or [])) if p else []
+                shot_probe_txt = " ".join([str(r.prompt or ""), str(r.dialogue or ""), str(cont.get("physical_beat") or "")])
+                matched_props = _props_b.match_shot_props(shot_probe_txt, proj_props)
+                is_kinetic = _props_b.is_kinetic_action_shot(
+                    prompt=r.prompt or "", dialogue=r.dialogue or "",
+                    physical_beat=str(cont.get("physical_beat") or ""), matched_props=matched_props,
+                )
+                bound_prop_imgs = []
+                for mp in matched_props[:1]:
+                    p_img = str(mp.get("image_key") or "").strip()
+                    if p_img and media_cache.is_media_url(p_img):
+                        if len(ordered_raw_refs) >= 4:
+                            # 优先保留关键角色+核心生物，必要时腾出末位给核心道具/生物锚点
+                            ordered_raw_refs = ordered_raw_refs[:3]
+                        ordered_raw_refs.append(p_img)
+                        bound_prop_imgs.append(p_img)
+                        p_idx = len(ordered_raw_refs)
+                        bind_clauses.append(
+                            "图%d为核心主体「%s」的唯一花色、形态与体型比例参考（%s），跨镜严禁缩小或更换物种颜色"
+                            % (p_idx, str(mp.get("name") or ""), str(mp.get("scale_anchor") or "")[:44])
+                        )
+                    if mp.get("kinetic_cue"):
+                        bind_clauses.append(str(mp["kinetic_cue"])[:68])
+                aes_b = _aes_b.resolve_aesthetic_preset(
+                    style_key=str(((p.source_meta or {}).get("visual_constitution") or {}).get("style_key") or (p.style if p else "")),
+                    genre=(p.genre if p else ""), title=(p.title if p else ""), logline=(p.logline if p else ""),
+                    explicit_aesthetic=str((p.source_meta or {}).get("aesthetic_preset") or "") if p else "",
+                )
+                bind_clauses.append("画风与颜值锁定：%s" % aes_b["style_clause"][:64])
+                neg_kf = (_DEFAULT_NEG_PROMPT + ", " + aes_b["negative_appeal"])[:390]
+
                 refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:4]]
                 try:
                     from film.qc import release_gate as _rg, vlm_judge as _vlm_j
@@ -2892,7 +2926,7 @@ def batch_shots(project_id: int, body: dict):
                     for _kf_att in range(2):
                         sub = img_ad.submit({
                             "prompt": cur_prompt,
-                            "negative_prompt": _DEFAULT_NEG_PROMPT,
+                            "negative_prompt": neg_kf,
                             "reference_images": refs,
                             "n": 1,
                             "size": img_size,
@@ -2950,6 +2984,38 @@ def batch_shots(project_id: int, body: dict):
                             cur_prompt = safe_prompt + "。视觉审片返工修正：" + "；".join(retry_hints)
                             continue
                         break
+                    # V2.0 强动势动作镜自动生成「大位移尾帧（last_frame）」（静音动作镜/first_frame_native 支持首尾帧物理插值，强制活鱼甩尾炸水花！）
+                    cont["is_kinetic"] = bool(is_kinetic)
+                    cont["matched_props"] = [mp.get("prop_id") for mp in matched_props if mp.get("prop_id")]
+                    _proj_am_b = str((p.source_meta or {}).get("audio_mode") or "").strip().lower() if p else ""
+                    _need_last_frame = (
+                        is_kinetic and url
+                        and (not (r.dialogue or "").strip() or _proj_am_b in ("", "first_frame_native", "first_frame_tts"))
+                        and bool(body.get("enable_kinetic_last_frame", True))
+                    )
+                    if _need_last_frame:
+                        try:
+                            lf_refs = [media_cache.resolve_for_provider(url)]
+                            for _bp_u in bound_prop_imgs[:1]:
+                                lf_refs.append(media_cache.resolve_for_provider(_bp_u))
+                            lf_prompt = _props_b.compile_kinetic_end_frame_prompt(base_safe, matched_props=matched_props)
+                            lf_sub = img_ad.submit({
+                                "prompt": lf_prompt,
+                                "negative_prompt": neg_kf,
+                                "reference_images": lf_refs,
+                                "n": 1,
+                                "size": img_size,
+                            })
+                            lf_raw = str(lf_sub.get("url") or "").strip()
+                            if lf_raw:
+                                lf_url = media_cache.persist_remote_media(lf_raw, kind="image", default_ext=".png", strict=True)
+                                cont["last_frame_key"] = lf_url
+                                _record_usage(s, "image", "shot_kinetic_last_frame", img_cfg.get("model", ""),
+                                              project_id=project_id, episode_id=r.episode_id,
+                                              usage=lf_sub.get("usage"), image_count=lf_sub.get("image_count") or 1,
+                                              elapsed_ms=lf_sub.get("elapsed_ms") or 0)
+                        except Exception:  # noqa: BLE001
+                            pass
                     r.continuity = dict(cont)
                     flag_modified(r, "continuity")
                     r.image_key = url
@@ -3246,6 +3312,22 @@ def gen_shot_video(shot_id: int, body: dict = None):
                     resolved = media_cache.resolve_for_provider(portraits_v[cn])
                     if resolved not in refs:
                         refs.append(resolved)
+        # V2.0：若本镜含核心生物/道具（PROP_01），在 tts_r2v 模式下附带其资产参考图并注入活体动势物理指令，防运动中变死鱼/缩水
+        from film import props as _props_v
+        _proj_props_v = list(((p_row.source_meta or {}).get("props") or [])) if p_row else []
+        _sh_matched_props = _props_v.match_shot_props(
+            " ".join([str(sh.prompt or ""), str(sh.dialogue or ""), str(cont.get("physical_beat") or "")]),
+            _proj_props_v,
+        )
+        _prop_kinetic_hint = ""
+        if _sh_matched_props:
+            _p0 = _sh_matched_props[0]
+            if audio_mode == "tts_r2v" and (sh.dialogue or "").strip() and _p0.get("image_key") and media_cache.is_media_url(_p0["image_key"]):
+                _p0_res = media_cache.resolve_for_provider(_p0["image_key"])
+                if _p0_res not in refs:
+                    refs.append(_p0_res)
+            if _p0.get("kinetic_cue"):
+                _prop_kinetic_hint = str(_p0["kinetic_cue"])[:56]
 
         # 按实测配音时长动态决定视频生成秒数，防止长台词硬挤进 5 秒导致超速或腰斩
         import math as _math
@@ -3267,7 +3349,10 @@ def gen_shot_video(shot_id: int, body: dict = None):
             dialogue=sh.dialogue or "",
             speaker=speaker_name,
             emotion=str(body.get("emotion") or cont.get("emotion") or ""),
-            physical_beat=str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or ""),
+            physical_beat="，".join(x for x in (
+                str(body.get("physical_beat") or cont.get("physical_beat") or cont.get("visual_action") or "").strip(),
+                _prop_kinetic_hint,
+            ) if x),
             vocal_delivery=str(body.get("vocal_delivery") or cont.get("vocal_delivery") or ""),
             characters=sh.characters or [],
             size=sh.size or "MCU",
@@ -3308,6 +3393,8 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 submit_payload["audio"] = False
             if body.get("last_frame_url") and media_cache.is_media_url(body.get("last_frame_url")):
                 submit_payload["last_frame_url"] = media_cache.resolve_for_provider(body.get("last_frame_url"))
+            elif (not drive_audio_url) and cont.get("last_frame_key") and media_cache.is_media_url(cont.get("last_frame_key")):
+                submit_payload["last_frame_url"] = media_cache.resolve_for_provider(cont.get("last_frame_key"))
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
             try:
@@ -5763,8 +5850,10 @@ def delete_character(project_id: int, char_id: int):
 
 @app.post("/api/dramas/{project_id}/characters/{char_id}/portrait")
 def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
-    """基于角色圣经与项目画风母锁调真实图像模型生成净版定妆照（clean）或三视图（sheet）并锁定。"""
+    """V2.0 基于商业审美宪章与角色圣经生成高颜值/萌系净版定妆照，并经 A1 VLM 美学吸引力门禁自动把关重绘。"""
+    from film import aesthetic as aes_mod
     from film.casting import character as m3ch
+    from film.qc import vlm_judge as _vlm_p
     from film.suppliers import adapter as sup_adapter
     body = body or {}
     view = str(body.get("view") or "clean")
@@ -5777,64 +5866,197 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(c.name)
         vc = _project_visual_constitution(p) if p else {}
         style_key = str(body.get("style_key") or vc.get("style_key") or "").strip()
-        style_clause = safety_mod.get_style_preset(style_key)["prompt_clause"] if style_key else ""
+        aesthetic_preset = aes_mod.resolve_aesthetic_preset(
+            style_key=style_key,
+            genre=(p.genre if p else ""),
+            title=(p.title if p else ""),
+            logline=(p.logline if p else ""),
+            explicit_aesthetic=str(body.get("aesthetic_preset") or ((p.source_meta or {}).get("aesthetic_preset") if p else "") or ""),
+        )
+        aspec_cp = _project_aspect_spec(p)
+        aspect_hint = "9:16 竖构图" if "9:16" in aspec_cp["raw_aspect"] else "16:9 横构图"
         if body.get("prompt"):
             raw_prompt = str(body["prompt"]).strip()
         elif view == "clean":
-            vis = bib.get("visual") or {}
-            app_txt = str(vis.get("appearance") or "").strip()
-            cos_txt = str(vis.get("costume") or "").strip()
-            prop_txt = str(vis.get("signature_prop") or "").strip()
-            parts = [
-                style_clause or "电影级高质感人物定妆照",
-                "单人正面半身清晰定妆锚点照，纯色柔和影棚背景，无分格、无文字、无拼贴",
-                app_txt,
-                ("身穿" + cos_txt) if cos_txt else "",
-                ("随身道具：" + prop_txt) if prop_txt else "",
-                "柔和立体主光，五官清晰稳定，9:16 竖构图",
-            ]
-            raw_prompt = "，".join(x for x in parts if x)
+            raw_prompt = aes_mod.build_portrait_appeal_prompt(c.name, bib, preset=aesthetic_preset, aspect_hint=aspect_hint)
         else:
             raw_prompt = m3ch.compile_anchor_prompt(bib, view=view)
-            if style_clause and style_clause not in raw_prompt:
-                raw_prompt = style_clause + "，" + raw_prompt
+            if aesthetic_preset["style_clause"] not in raw_prompt:
+                raw_prompt = aesthetic_preset["style_clause"] + "，" + raw_prompt
         bibles_all, _ = _project_character_maps(s, project_id)
         prompt = _apply_safety_prompt(raw_prompt, characters=[c.name], character_bibles=bibles_all)
+        neg_p = (_DEFAULT_NEG_PROMPT + ", " + aesthetic_preset["negative_appeal"])[:390]
         img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
-        aspec_cp = _project_aspect_spec(p)
+        text_cfg_p = _project_model_config(project_id).get("text", {}) if bool(body.get("enable_vlm_gate", True)) else None
+        appeal_qc = None
         if real_mode:
-            try:
-                sub = img_ad.submit({
-                    "prompt": prompt,
-                    "negative_prompt": _DEFAULT_NEG_PROMPT,
-                    "n": 1,
-                    "size": aspec_cp["img_size"],
-                })
-            except Exception as e:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
-            raw_url = str(sub.get("url") or "").strip()
-            if not raw_url:
-                raise HTTPException(status_code=502, detail="生成定妆照返回空图片 URL")
+            cur_p = prompt
+            url = ""
+            raw_url = ""
+            for _att_p in range(2):
+                try:
+                    sub = img_ad.submit({
+                        "prompt": cur_p,
+                        "negative_prompt": neg_p,
+                        "n": 1,
+                        "size": aspec_cp["img_size"],
+                    })
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
+                raw_url = str(sub.get("url") or "").strip()
+                if not raw_url:
+                    raise HTTPException(status_code=502, detail="生成定妆照返回空图片 URL")
+                url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png", strict=True)
+                _record_usage(s, "image", "character_portrait",
+                              (_project_model_config(project_id).get("image") or {}).get("model", ""),
+                              project_id=project_id, usage=sub.get("usage"),
+                              image_count=sub.get("image_count") or 1,
+                              elapsed_ms=sub.get("elapsed_ms") or 0)
+                local_cp = media_cache.local_media_path(url)
+                if local_cp and text_cfg_p and view == "clean":
+                    vis_c = (bib.get("visual") or {})
+                    appeal_qc = _vlm_p.judge_character_appeal(
+                        local_cp,
+                        char_meta={"name": c.name, "expect": str(vis_c.get("appearance") or "")[:48]},
+                        aesthetic_label=aesthetic_preset["label"],
+                        text_cfg=text_cfg_p,
+                    )
+                    if appeal_qc.get("usage"):
+                        _record_usage(s, "text", "vlm_gate_character_appeal", text_cfg_p.get("model", ""),
+                                      project_id=project_id, usage=appeal_qc.get("usage"))
+                    if appeal_qc.get("verdict") == "fail" and _att_p == 0:
+                        rh = appeal_qc.get("rewrite_hint") or "提升商业萌感与清澈大眼高光，柔化肤质更讨喜可爱，纯色单人净图"
+                        cur_p = prompt + "。美学返工强化：" + rh[:120]
+                        continue
+                break
             meta["source_portrait_url"] = raw_url
-            url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png", strict=True)
-            _record_usage(s, "image", "character_portrait",
-                          (_project_model_config(project_id).get("image") or {}).get("model", ""),
-                          project_id=project_id, usage=sub.get("usage"),
-                          image_count=sub.get("image_count") or 1,
-                          elapsed_ms=sub.get("elapsed_ms") or 0)
         else:
             url = "mock/portrait_%d_%s.png" % (c.id, view)
         meta["bible"] = bib
         meta["portrait_url"] = url
         meta["portrait_view"] = view
         meta["portrait_style"] = style_key
+        meta["aesthetic_preset"] = aesthetic_preset["key"]
+        meta["appeal_qc"] = appeal_qc
         meta["anchor_prompt"] = prompt
         c.source_meta = dict(meta)
         flag_modified(c, "source_meta")
         c.status = "已定妆"
         s.commit()
-    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "view": view, "status": "已定妆", "real": real_mode}
+    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "view": view,
+            "aesthetic_preset": aesthetic_preset["key"], "appeal_qc": appeal_qc, "status": "已定妆", "real": real_mode}
+
+
+@app.post("/api/dramas/{project_id}/props/anchors")
+def generate_prop_anchors(project_id: int, body: dict = None):
+    """V2.0 核心道具与活体生物资产库（PROP_01..）：自动提取剧本核心生物/关键道具、生成纯底设定图并经 P1 VLM 质检。"""
+    from film import aesthetic as aes_mod, props as props_mod
+    from film.qc import vlm_judge as _vlm_pr
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    force = bool(body.get("force", False))
+    enable_vlm = bool(body.get("enable_vlm_gate", True))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sm = dict(p.source_meta or {})
+        vc = _project_visual_constitution(p)
+        aesthetic_preset = aes_mod.resolve_aesthetic_preset(
+            style_key=str(vc.get("style_key") or p.style or ""),
+            genre=p.genre or "", title=p.title or "", logline=p.logline or "",
+            explicit_aesthetic=str(body.get("aesthetic_preset") or sm.get("aesthetic_preset") or ""),
+        )
+        nov_txt = ""
+        nid = sm.get("novel_id")
+        if nid:
+            nov = s.get(jobs_db.Novel, int(nid))
+            if nov is not None:
+                nov_txt = str(nov.text or "")
+        sc = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.id.desc())).first()
+        existing_props = [x for x in (sm.get("props") or []) if isinstance(x, dict)]
+        extracted = props_mod.extract_hero_props(
+            title=p.title or "", logline=p.logline or "", novel_text=nov_txt,
+            scenes=(sc.scenes if sc else None),
+        )
+        # 保留既有已生成的资产图，同时补充新提取的核心道具/生物
+        by_name = {str(x.get("name") or ""): dict(x) for x in existing_props}
+        merged_props = []
+        for ex in extracted:
+            if ex["name"] in by_name:
+                cur_x = dict(by_name[ex["name"]])
+                cur_x.setdefault("aliases", ex["aliases"])
+                cur_x.setdefault("scale_anchor", ex["scale_anchor"])
+                cur_x.setdefault("visual_anchor", ex["visual_anchor"])
+                cur_x.setdefault("kinetic_cue", ex["kinetic_cue"])
+                merged_props.append(cur_x)
+            else:
+                merged_props.append(ex)
+        for ex in existing_props:
+            if all(m.get("name") != ex.get("name") for m in merged_props):
+                merged_props.append(dict(ex))
+        if not merged_props:
+            return {"project_id": project_id, "generated": 0, "props": [], "real": False}
+
+        img_cfg = _project_model_config(project_id).get("image", {})
+        img_ad = sup_adapter.make_adapter("image", img_cfg)
+        real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        text_cfg_pr = _project_model_config(project_id).get("text", {}) if enable_vlm else None
+        aspec_pr = _project_aspect_spec(p)
+        aspect_hint = "9:16 竖构图" if "9:16" in aspec_pr["raw_aspect"] else "16:9 横构图"
+        neg_pr = (_DEFAULT_NEG_PROMPT + ", " + aesthetic_preset["negative_appeal"])[:390]
+
+        gen_cnt = 0
+        for prop in merged_props:
+            if (not force) and prop.get("image_key") and media_cache.is_media_url(prop["image_key"]):
+                continue
+            base_pr = props_mod.compile_prop_anchor_prompt(prop, aesthetic_preset=aesthetic_preset, aspect_hint=aspect_hint)
+            if real_mode:
+                cur_pr = base_pr
+                url_pr = ""
+                vlm_pr = None
+                for _att_pr in range(2):
+                    sub = img_ad.submit({
+                        "prompt": cur_pr,
+                        "negative_prompt": neg_pr,
+                        "n": 1,
+                        "size": aspec_pr["img_size"],
+                    })
+                    raw_u = str(sub.get("url") or "").strip()
+                    if not raw_u:
+                        continue
+                    url_pr = media_cache.persist_remote_media(raw_u, kind="image", default_ext=".png", strict=True)
+                    _record_usage(s, "image", "prop_anchor", img_cfg.get("model", ""),
+                                  project_id=project_id, usage=sub.get("usage"),
+                                  image_count=sub.get("image_count") or 1,
+                                  elapsed_ms=sub.get("elapsed_ms") or 0)
+                    lp_pr = media_cache.local_media_path(url_pr)
+                    if lp_pr and text_cfg_pr:
+                        vlm_pr = _vlm_pr.judge_prop_anchor(lp_pr, prop_meta=prop, text_cfg=text_cfg_pr)
+                        if vlm_pr.get("usage"):
+                            _record_usage(s, "text", "vlm_gate_prop_anchor", text_cfg_pr.get("model", ""),
+                                          project_id=project_id, usage=vlm_pr.get("usage"))
+                        if vlm_pr.get("verdict") == "fail" and _att_pr == 0:
+                            rh = vlm_pr.get("rewrite_hint") or "鲜活饱满色彩、单一主体居中、严禁死气或出现人物文字"
+                            cur_pr = base_pr + "。资产返工修正：" + rh[:120]
+                            continue
+                    break
+                if url_pr:
+                    prop["image_key"] = url_pr
+                    prop["vlm_qc"] = vlm_pr
+                    prop["anchor_prompt"] = base_pr
+                    gen_cnt += 1
+            else:
+                prop["image_key"] = "mock/prop_%s.png" % prop.get("prop_id", "01")
+                prop["anchor_prompt"] = base_pr
+                gen_cnt += 1
+        sm["props"] = merged_props
+        sm["aesthetic_preset"] = aesthetic_preset["key"]
+        p.source_meta = dict(sm)
+        flag_modified(p, "source_meta")
+        s.commit()
+    return {"project_id": project_id, "generated": gen_cnt, "props": merged_props, "aesthetic_preset": aesthetic_preset["key"], "real": real_mode}
 
 
 @app.get("/api/dramas/{project_id}/production-kit.zip")
@@ -6667,6 +6889,52 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         if _loc_he.status_code != 422:
             raise
 
+    # 2.5) V2.0 核心生物/道具资产库（PROP_01..）：锁定全剧第一道具/活体生物的外观与体型比例
+    _beat(step="props", message="正在提取并锁定核心道具/生物资产锚点…")
+    try:
+        generate_prop_anchors(project_id, {})
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2.8) V2.0 前置审美锁资产卡点（HITL）：仅花 5% 成本先出角色/场景/核心生物三套资产，确认颜值过关再批量烧视频
+    pause_after_assets = False
+    if job_id:
+        with Session() as s:
+            _jr_pa = s.get(jobs_db.Job, int(job_id))
+            if _jr_pa and isinstance(_jr_pa.payload, dict):
+                pause_after_assets = bool(_jr_pa.payload.get("pause_after_assets"))
+    if pause_after_assets:
+        with Session() as s:
+            _p_pa = s.get(jobs_db.Project, project_id)
+            _ch_pa = s.scalars(select(jobs_db.Character).where(jobs_db.Character.project_id == project_id)).all()
+            assets_snap = {
+                "characters": [
+                    {"id": c.id, "name": c.name, "voice_key": c.voice_key,
+                     "portrait_url": ((c.source_meta or {}).get("portrait_url") or ""),
+                     "appeal_score": (((c.source_meta or {}).get("appeal_qc") or {}).get("score"))}
+                    for c in _ch_pa
+                ],
+                "locations": [
+                    {"location_id": l.get("location_id"), "name": l.get("name"), "image_key": l.get("image_key")}
+                    for l in (((_p_pa.source_meta or {}).get("locations") or []) if _p_pa else []) if isinstance(l, dict)
+                ],
+                "props": [
+                    {"prop_id": pr.get("prop_id"), "name": pr.get("name"), "image_key": pr.get("image_key")}
+                    for pr in (((_p_pa.source_meta or {}).get("props") or []) if _p_pa else []) if isinstance(pr, dict)
+                ],
+            }
+        review_cp = {
+            "step": "assets_review",
+            "message": "前置资产包已就绪（角色 %d / 场景 %d / 核心生物道具 %d），请确认颜值与造型后继续出片"
+                       % (len(assets_snap["characters"]), len(assets_snap["locations"]), len(assets_snap["props"])),
+            "assets_snapshot": assets_snap,
+            "composed_url": "",
+            "error": "",
+            "updated_at": round(_t.time(), 1),
+        }
+        _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **review_cp)
+        return review_cp
+
     # 3) 连续性 7 项严格门禁自检（strict=True，真实付费前严拦截）
     qc = get_preflight_qc(project_id, episode=episode_no, strict=True)
     if not qc.get("ok") and qc.get("blockers"):
@@ -7017,9 +7285,11 @@ def _run_inline_auto_produce_thread(project_id: int, episode_no: int, job_id: in
 
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce")
-def start_episode_auto_produce(project_id: int, episode_no: int):
-    """启动单集持久化全自动制片（M13 PG/SQLite 队列持久化 + 单飞防重 + 重启自愈）。"""
+def start_episode_auto_produce(project_id: int, episode_no: int, body: dict = None):
+    """启动单集持久化全自动制片（M13 PG/SQLite 队列持久化 + 单飞防重 + 支持 pause_after_assets 前置审美锁资产）。"""
     import time as _t
+    body = body or {}
+    pause_after_assets = bool(body.get("pause_after_assets", False))
     ep = max(1, int(episode_no))
     with _AUTO_PRODUCE_LOCK:
         with Session() as s:
@@ -7045,10 +7315,10 @@ def start_episode_auto_produce(project_id: int, episode_no: int):
                 attempt_limit=2,
                 priority=10,
                 idempotency_key="auto_produce:p%d:e%d:%d" % (project_id, ep, int(_t.time() * 1000)),
-                payload={"project_id": int(project_id), "episode_no": ep, "cancel_requested": False},
+                payload={"project_id": int(project_id), "episode_no": ep, "cancel_requested": False, "pause_after_assets": pause_after_assets},
                 checkpoint={
                     "step": "queued",
-                    "message": "已入队第 %d 集全自动制片（持久化 Worker 队列）…" % ep,
+                    "message": ("已入队前置资产包生成（角色/场景/核心道具）…" if pause_after_assets else "已入队第 %d 集全自动制片（持久化 Worker 队列）…" % ep),
                     "error": "",
                     "composed_url": "",
                     "updated_at": round(_t.time(), 1),

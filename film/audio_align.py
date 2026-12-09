@@ -1,0 +1,222 @@
+"""V2.0 字级 ASR 强制对齐与红线 R5 听写保真门禁（Word-Level ASR Alignment）。
+
+第一性原理：
+- 靠混合音轨的粗糙 RMS 音量猜字幕起止，必然把水花声、呼吸声误判为台词，导致「字幕提前弹出/错位」；
+- 顶流工业管线（剪映 / FunASR / WhisperX）均采用真实语音识别的字级/词级时间戳（±30ms）对齐字幕，
+  并同时核验「实际说出的话 vs 剧本台词」的字符误差率（CER），拦截 Wan 3.0 串词、吞字与口吃；
+- 严格遵守 AGENTS.md §3.6：当运行环境未安装 faster-whisper 或模型不可用时诚实返回 available=False / not_verified，
+  由 compose.py 平滑回退至语音频带 VAD，绝不伪造 ASR 通过。
+"""
+import os
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:…—\-—\"'“”‘’（）()【】\[\]《》<>~·]+")
+_MODEL_CACHE: Dict[str, Any] = {}
+
+
+def normalize_zh_text(text: str) -> str:
+    """去除标点与空白并统一简体小写，用于准确计算台词听写保真率（CER）。"""
+    return _PUNCT_RE.sub("", str(text or "").strip()).lower()
+
+
+def compute_cer(expected_text: str, actual_text: str) -> Dict[str, Any]:
+    """纯 Python 确定性编辑距离与字符误差率（CER）计算，0 外部依赖。"""
+    exp = normalize_zh_text(expected_text)
+    act = normalize_zh_text(actual_text)
+    if not exp:
+        return {
+            "cer": 0.0 if not act else 1.0,
+            "recall": 1.0 if not act else 0.0,
+            "expected_len": 0,
+            "actual_len": len(act),
+            "extra_chars": len(act),
+        }
+    n, m = len(exp), len(act)
+    dp = list(range(m + 1))
+    for i in range(1, n + 1):
+        prev = dp[0]
+        dp[0] = i
+        ce = exp[i - 1]
+        for j in range(1, m + 1):
+            cur = dp[j]
+            cost = 0 if ce == act[j - 1] else 1
+            dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+            prev = cur
+    dist = dp[m]
+    cer = float(dist) / float(max(1, n))
+    # 计算预期字符在听写中的有序覆盖率（容忍同音字偶发替换，严抓漏句与大段串词）
+    exp_set = set(exp)
+    hit = sum(1 for ch in exp if ch in act)
+    recall = float(hit) / float(max(1, n))
+    return {
+        "cer": round(cer, 3),
+        "recall": round(recall, 3),
+        "edit_distance": dist,
+        "expected_len": n,
+        "actual_len": m,
+        "extra_chars": max(0, m - n),
+    }
+
+
+def is_asr_available() -> bool:
+    """检查当前运行环境是否安装了 faster-whisper（不触发下载）。"""
+    try:
+        import faster_whisper  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _get_whisper_model(model_size: str = "base"):
+    if model_size in _MODEL_CACHE:
+        return _MODEL_CACHE[model_size]
+    if not os.environ.get("HF_ENDPOINT"):
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+    from faster_whisper import WhisperModel
+    cache_dir = os.environ.get("AADO_ASR_CACHE_DIR") or os.path.join(
+        os.environ.get("AADO_MEDIA_DIR") or "/tmp", "_models", "whisper"
+    )
+    os.makedirs(cache_dir, exist_ok=True)
+    model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=cache_dir)
+    _MODEL_CACHE[model_size] = model
+    return model
+
+
+def align_dialogue_audio(
+    audio_path: str,
+    expected_dialogue: str,
+    total_dur: float = 0.0,
+    model_size: str = "",
+) -> Dict[str, Any]:
+    """对单镜真实人声 WAV 执行本地字级 ASR，返回精确起止秒、词级时间轴与台词听写保真指标。"""
+    if not audio_path or not os.path.isfile(audio_path):
+        return {"available": False, "verdict": "not_verified", "reason": "音频文件不存在"}
+    if not is_asr_available():
+        return {"available": False, "verdict": "not_verified", "reason": "当前环境未安装 faster-whisper"}
+    sz = str(model_size or os.environ.get("AADO_ASR_MODEL") or "base").strip()
+    try:
+        model = _get_whisper_model(sz)
+        segments, _info = model.transcribe(
+            audio_path,
+            language="zh",
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 180},
+            initial_prompt=str(expected_dialogue or "")[:80] or None,
+            beam_size=2,
+        )
+        words: List[Dict[str, Any]] = []
+        texts: List[str] = []
+        for seg in segments:
+            if seg.text:
+                texts.append(seg.text.strip())
+            for w in (getattr(seg, "words", None) or []):
+                wt = str(getattr(w, "word", "") or "").strip()
+                if wt:
+                    words.append({
+                        "start": round(max(0.0, float(w.start)), 3),
+                        "end": round(max(float(w.start) + 0.03, float(w.end)), 3),
+                        "word": wt,
+                    })
+        asr_text = "".join(texts).strip()
+    except Exception as e:  # noqa: BLE001
+        return {"available": False, "verdict": "not_verified", "reason": "ASR 推理失败：%s" % str(e)[:120]}
+
+    cer_info = compute_cer(expected_dialogue, asr_text)
+    speech_start = words[0]["start"] if words else 0.0
+    speech_end = words[-1]["end"] if words else max(0.0, float(total_dur or 0.0))
+    if total_dur and total_dur > 0.2:
+        speech_end = min(float(total_dur) - 0.03, speech_end)
+
+    # 检测是否出现严重串词（多出 >=5 字废话）或严重吞字/错词（CER > 0.65 且召回 < 0.50）
+    exp_clean = normalize_zh_text(expected_dialogue)
+    reasons: List[str] = []
+    if not exp_clean:
+        if len(normalize_zh_text(asr_text)) >= 3:
+            reasons.append("静音镜检出多余语音「%s」" % asr_text[:20])
+    else:
+        if not normalize_zh_text(asr_text):
+            reasons.append("对白镜未检出清晰人声")
+        elif cer_info["extra_chars"] >= 5 and cer_info["cer"] > 0.45:
+            reasons.append("疑似模型串词多念（实听「%s」vs 预期「%s」）" % (asr_text[:22], expected_dialogue[:18]))
+        elif cer_info["cer"] > 0.68 and cer_info["recall"] < 0.50:
+            reasons.append("语音与台词严重不符（CER=%.2f，实听「%s」）" % (cer_info["cer"], asr_text[:22]))
+
+    ok = len(reasons) == 0
+    return {
+        "available": True,
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "asr_text": asr_text,
+        "words": words,
+        "speech_start": round(speech_start, 3),
+        "speech_end": round(max(speech_start + 0.25, speech_end), 3),
+        "metrics": cer_info,
+        "reasons": reasons,
+    }
+
+
+def map_clauses_to_asr_words(
+    clauses: Sequence[str],
+    words: Sequence[Dict[str, Any]],
+    fallback_start: float,
+    fallback_end: float,
+    gap: float = 0.04,
+) -> List[Tuple[float, float, str]]:
+    """将剧本分句精确映射到 ASR 字级时间戳（±30ms 对齐），彻底告别水花/呼吸干扰导致的早出与错切。"""
+    cls_list = [str(c).strip() for c in (clauses or []) if str(c).strip()]
+    if not cls_list:
+        return []
+    # 把 word 列表按单字符线性展开，给每个实际说出的字精确时间区间
+    char_spans: List[Tuple[float, float]] = []
+    for w in (words or []):
+        wt = normalize_zh_text(w.get("word") or "")
+        st = float(w.get("start") or 0.0)
+        ed = max(st + 0.03, float(w.get("end") or (st + 0.06)))
+        if not wt:
+            continue
+        step = (ed - st) / float(len(wt))
+        for ci in range(len(wt)):
+            char_spans.append((st + ci * step, st + (ci + 1) * step))
+
+    if len(char_spans) < 2:
+        # 词级太少时均匀分配在 [fallback_start, fallback_end]
+        st_f = max(0.01, float(fallback_start))
+        ed_f = max(st_f + 0.35, float(fallback_end))
+        weights = [max(1, len(normalize_zh_text(c))) for c in cls_list]
+        w_sum = float(sum(weights) or 1)
+        out = []
+        acc = 0.0
+        for i, cl in enumerate(cls_list):
+            c_st = st_f + (ed_f - st_f) * (acc / w_sum) + (gap * 0.5 if i > 0 else 0.0)
+            acc += weights[i]
+            c_ed = st_f + (ed_f - st_f) * (acc / w_sum) - (gap * 0.5 if i < len(cls_list) - 1 else 0.0)
+            out.append((round(c_st, 3), round(max(c_st + 0.12, c_ed), 3), cl))
+        return out
+
+    # 按每句净汉字占比切分真实语音的 char_spans，精确对齐每个分句的真实起止发声时刻
+    c_lens = [max(1, len(normalize_zh_text(c))) for c in cls_list]
+    total_exp = float(sum(c_lens) or 1)
+    total_asr = len(char_spans)
+    out_spans: List[Tuple[float, float, str]] = []
+    acc_exp = 0.0
+    prev_ed = 0.0
+    for i, cl in enumerate(cls_list):
+        i0 = int(round((acc_exp / total_exp) * total_asr))
+        acc_exp += c_lens[i]
+        i1 = int(round((acc_exp / total_exp) * total_asr))
+        i0 = max(0, min(total_asr - 1, i0))
+        i1 = max(i0 + 1, min(total_asr, i1))
+        c_st = char_spans[i0][0]
+        c_ed = char_spans[i1 - 1][1]
+        if i > 0:
+            c_st = max(c_st, prev_ed + gap)
+        if i == len(cls_list) - 1:
+            # 最后一句保留 0.25s 阅读驻留但不越界
+            c_ed = min(max(fallback_end, c_ed + 0.25), c_ed + 0.30)
+        if c_ed <= c_st + 0.12:
+            c_ed = c_st + 0.12
+        out_spans.append((round(max(0.01, c_st), 3), round(c_ed, 3), cl))
+        prev_ed = c_ed
+    return out_spans
