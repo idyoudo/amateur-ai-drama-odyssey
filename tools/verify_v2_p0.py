@@ -160,11 +160,88 @@ def main():
             check("API POST /auto-produce 支持 pause_after_assets=True 前置资产审定卡点",
                   ap_r.status_code == 200 and ap_r.json().get("job_id") is not None,
                   str(ap_r.json()))
+
+            # 7) GET /api/formats 暴露 5 套商业创作母版 + POST /api/dramas 立项持久化双轴解耦配置
+            fmts = tc.get("/api/formats", headers=hdr).json()
+            check("API GET /api/formats 返回 5 套商业创作母版与双轴审美/节奏预设",
+                  len(fmts.get("production_recipes") or []) >= 5 and len(fmts.get("aesthetic_presets") or []) >= 4
+                  and len(fmts.get("narrative_pacings") or []) >= 3,
+                  str(list(fmts.keys())))
+            p_rec = tc.post("/api/dramas", headers=hdr, json={
+                "title": "红果悬疑双轴解耦测试",
+                "logline": "高颜值女主三秒反转揭穿假富豪身份",
+                "platform": "红果漫剧", "rating": "12+", "genre": "都市悬疑", "episodes": 1, "minutes": 1,
+                "source_meta": {
+                    "production_recipe": "hongguo_suspense_twist",
+                    "aesthetic_preset": "anime_cinematic_2d",
+                    "narrative_pacing": "fast_hook",
+                    "audio_mode": "tts_r2v",
+                },
+            }).json()
+            sm_r = p_rec.get("source_meta") or {}
+            check("立项支持选红果强反转母版并独立覆盖为日漫2D皮肤（双轴解耦）",
+                  sm_r.get("production_recipe") == "hongguo_suspense_twist"
+                  and sm_r.get("aesthetic_preset") == "anime_cinematic_2d"
+                  and sm_r.get("narrative_pacing") == "fast_hook"
+                  and sm_r.get("audio_mode") == "tts_r2v",
+                  str(sm_r))
         finally:
             try:
                 os.unlink(tmp_db.name)
             except OSError:
                 pass
+
+    # 8) 多模型即插即用智能路由（Kling 3.0 / Seedance 2.0 / Vidu Q2 / Wan 3.0 按镜型自动分工）
+    from film.suppliers import adapters as sup_adapters, route as sup_route
+    profs_4 = {
+        1: {"id": 1, "name": "百炼·Wan3.0", "enabled": True, "vendor": "dashscope",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "api_key": "sk-w",
+            "models": {"video": "wan3.0-video"}},
+        2: {"id": 2, "name": "可灵·Kling3.0", "enabled": True, "vendor": "kling",
+            "base_url": "https://api-beijing.klingai.com/v1", "api_key": "ak:sk",
+            "models": {"video": "kling-v3"}},
+        3: {"id": 3, "name": "方舟·Seedance2.0", "enabled": True, "vendor": "volcengine",
+            "base_url": "https://ark.cn-beijing.volces.com/api/v3", "api_key": "sk-s",
+            "models": {"video": "doubao-seedance-2-5-260628"}},
+        4: {"id": 4, "name": "生数·ViduQ2", "enabled": True, "vendor": "vidu",
+            "base_url": "https://api.vidu.cn/ent/v2", "api_key": "sk-v",
+            "models": {"video": "viduq2-pro"}},
+    }
+    def_wan = {"model": "wan3.0-video", "api_url": "https://dashscope.aliyuncs.com/api/v1", "api_key": "sk-w"}
+    r_act = sup_route.resolve_video_route({"shot_no": 5, "size": "MCU", "prompt": "金红大鲤鱼破水跃出甩尾炸起水花", "continuity": {"is_kinetic": True}}, def_wan, {}, profs_4)
+    r_mul = sup_route.resolve_video_route({"shot_no": 6, "size": "MS", "characters": ["林小天", "张叔"], "prompt": "两人河边对话", "continuity": {"matched_props": ["PROP_01"]}}, def_wan, {}, profs_4)
+    r_dlg = sup_route.resolve_video_route({"shot_no": 3, "size": "CU", "characters": ["林小天"], "dialogue": "钓不着我就吹吹风呗！", "prompt": "小男孩微笑眨眼"}, def_wan, {}, profs_4)
+    r_std = sup_route.resolve_video_route({"shot_no": 10, "size": "WS", "characters": [], "prompt": "阳光洒在宽阔河面与老柳树"}, def_wan, {}, profs_4)
+    check("多模型即插即用路由: 强动势物理镜自动派发 Kling 3.0", r_act["vendor"] == "kling" and r_act["tier"] == "action", str(r_act))
+    check("多模型即插即用路由: 多主体+道具锁镜自动派发 Seedance 2.0", r_mul["vendor"] == "seedance" and r_mul["tier"] == "multi_character", str(r_mul))
+    check("多模型即插即用路由: 近景特写对白镜自动派发 Vidu Q2", r_dlg["vendor"] == "vidu" and r_dlg["tier"] == "dialogue_closeup", str(r_dlg))
+    check("多模型即插即用路由: 大场景常规镜自动派发 Wan 3.0", r_std["vendor"] == "wan3" and r_std["tier"] == "standard", str(r_std))
+
+    # 9) Kling / Seedance / Vidu 适配器静音护栏 + 负向词 + 动势参数验证
+    class _MockHttp:
+        def __init__(self, body):
+            self.status_code = 200
+            self._b = body
+            self.text = json.dumps(body)
+
+        def json(self):
+            return self._b
+
+    with mock.patch("httpx.post", return_value=_MockHttp({"data": {"task_id": "kl-1"}})) as mk_kl:
+        kl = sup_adapters.KlingVideoProvider("ak:sk", "https://api.klingai.com/v1", "kling-v3")
+        kl.submit({"prompt": "大鲤鱼跃水", "negative_prompt": "字幕,乱码", "reference_images": ["https://a/1.png"], "last_frame_url": "https://a/2.png", "audio": False})
+        kl_sent = mk_kl.call_args[1]["json"]
+        check("Kling 3.0 适配器支持 image_tail 首尾帧 + negative_prompt + 静音镜 sound=off",
+              kl_sent.get("image_tail") == "https://a/2.png" and kl_sent.get("sound") == "off" and "字幕" in kl_sent.get("negative_prompt", ""),
+              str(kl_sent))
+
+    with mock.patch("httpx.post", return_value=_MockHttp({"task_id": "vd-1"})) as mk_vd:
+        vd = sup_adapters.ViduVideoProvider("sk-v", "https://api.vidu.cn/ent/v2", "viduq2-pro")
+        vd.submit({"prompt": "大鱼甩尾", "reference_images": ["https://a/1.png", "https://a/prop.png"], "is_kinetic": True, "audio": True})
+        vd_sent = mk_vd.call_args[1]["json"]
+        check("Vidu Q2 适配器支持多参考图(含PROP) + 动势 movement_amplitude=large + bgm=False",
+              len(vd_sent.get("images") or []) == 2 and vd_sent.get("movement_amplitude") == "large" and vd_sent.get("bgm") is False,
+              str(vd_sent))
 
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:

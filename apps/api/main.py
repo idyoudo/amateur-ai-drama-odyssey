@@ -1362,8 +1362,19 @@ def delete_model_provider(provider_id: int):
 
 @app.get("/api/formats")
 def list_formats():
-    """平台分集格式预设（红果漫剧/抖音/快手/YouTube 等）。"""
-    return fmt.public_presets()
+    """平台分集格式预设（红果漫剧/抖音/快手/YouTube 等）+ V2.0 商业创作母版与双轴审美/节奏预设。"""
+    from film import aesthetic as aes_mod
+    out = dict(fmt.public_presets())
+    out["production_recipes"] = list(aes_mod.PRODUCTION_RECIPES)
+    out["aesthetic_presets"] = [
+        {"key": v["key"], "label": v["label"]}
+        for v in aes_mod.AESTHETIC_PRESETS.values()
+    ]
+    out["narrative_pacings"] = [
+        {"key": v["key"], "label": v["label"], "target_shot_sec": v["target_shot_sec"]}
+        for v in aes_mod.NARRATIVE_PACINGS.values()
+    ]
+    return out
 
 
 @app.post("/api/novels/import")
@@ -1459,13 +1470,32 @@ def create_project(body: CreateProject):
             source_meta.update({"novel_id": nv.id, "filename": nv.filename,
                                 "encoding": nv.encoding, "char_count": nv.char_count})
         source_meta["type"] = "novel"
-    # 支持立项时直接指定视觉画风母锁（Show Bible）
-    init_style_key = str((body.source_meta or {}).get("style_key") or "").strip()
+    # V2.0 支持立项时直接指定「商业创作母版（Production Recipe）」与双轴独立解耦（视觉审美轨 × 叙事节奏轨 × 音画主权）
+    from film import acting as _act_cp, aesthetic as _aes_cp
+    raw_sm = body.source_meta or {}
+    recipe_id = str(raw_sm.get("production_recipe") or "").strip()
+    recipe_obj = _aes_cp.get_production_recipe(recipe_id) if recipe_id else None
+    r_defs = (recipe_obj.get("defaults") or {}) if recipe_obj else {}
+    if recipe_obj:
+        source_meta["production_recipe"] = recipe_obj["id"]
+    init_style_key = str(raw_sm.get("style_key") or r_defs.get("style_key") or "").strip()
     if init_style_key in safety_mod._PRESET_BY_KEY:
         source_meta["visual_constitution"] = {
             "style_key": init_style_key,
             "anti_celebrity": True,
         }
+    init_aes = str(raw_sm.get("aesthetic_preset") or r_defs.get("aesthetic_preset") or "").strip()
+    if init_aes in _aes_cp.AESTHETIC_PRESETS:
+        source_meta["aesthetic_preset"] = init_aes
+    init_pacing = str(raw_sm.get("narrative_pacing") or r_defs.get("narrative_pacing") or "").strip()
+    if init_pacing in _aes_cp.NARRATIVE_PACINGS:
+        source_meta["narrative_pacing"] = init_pacing
+    init_audio_mode = str(raw_sm.get("audio_mode") or r_defs.get("audio_mode") or "").strip().lower()
+    if init_audio_mode in _act_cp.VALID_AUDIO_MODES:
+        source_meta["audio_mode"] = init_audio_mode
+    init_bgm = str(raw_sm.get("default_bgm_mood") or r_defs.get("bgm_mood") or "").strip()
+    if init_bgm:
+        source_meta["default_bgm_mood"] = init_bgm
     with Session() as s:
         row = jobs_db.Project(title=p["title"], logline=p["logline"],
                               platform=p["platform"], rating=p["rating"],
@@ -3387,6 +3417,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 "resolution": "720P",
                 "audio_mode": audio_mode,
                 "prompt_extend": False,
+                "is_kinetic": bool(cont.get("is_kinetic")),
             }
             # 静音/无对白镜头显式关闭模型原生音频（audio=False），彻底根除 Wan 3.0 在空镜/结尾镜自言自语乱码声！
             if not has_dlg_v:
@@ -6167,11 +6198,11 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         if not shots:
             raise HTTPException(status_code=422, detail="第 %d 集暂无分镜" % episode_no)
 
-        # 按项目题材/简介推断缺省环境音与配乐，避免阳光户外治愈剧误落入室内嗡声与暗黑悬疑和弦
+        # 按项目创作母版 / 题材推断缺省环境音与配乐，避免阳光户外治愈剧误落入室内嗡声与暗黑悬疑和弦
         _proj_ctx_txt = "%s %s %s" % (p.title or "", p.genre or "", p.logline or "")
         _is_outdoor_healing = any(k in _proj_ctx_txt for k in ("河", "柳", "钓", "村", "草坡", "森林", "海", "山", "田", "治愈", "成长", "阳光"))
         _default_amb = "river_cicada" if _is_outdoor_healing else "indoor_hum"
-        _default_bgm = "warm_memory" if _is_outdoor_healing else "mystery_tension"
+        _default_bgm = str((p.source_meta or {}).get("default_bgm_mood") or "").strip() or ("warm_memory" if _is_outdoor_healing else "mystery_tension")
         _proj_audio_mode = str((p.source_meta or {}).get("audio_mode") or "").strip()
 
         clips = []

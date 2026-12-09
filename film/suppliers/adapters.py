@@ -715,11 +715,13 @@ class VolcengineSeedanceProvider:
         import httpx
         url = _join(self.api_url, "/contents/generations/tasks")
         content = [{"type": "text", "text": str(payload.get("prompt") or "")}]
-        refs_sd = [r for r in (payload.get("reference_images") or []) if r]
+        refs_sd = [r for r in (payload.get("reference_images") or []) if r][:10]
         for idx, ref in enumerate(refs_sd):
             item = {"type": "image_url", "image_url": {"url": ref}}
             if idx == 0:
                 item["role"] = "first_frame"
+            else:
+                item["role"] = "reference_image"
             content.append(item)
         if payload.get("last_frame_url"):
             content.append({"type": "image_url", "image_url": {"url": str(payload["last_frame_url"])}, "role": "last_frame"})
@@ -729,7 +731,9 @@ class VolcengineSeedanceProvider:
         ar_sd = payload.get("aspect_ratio") or payload.get("ratio")
         if ar_sd:
             body["ratio"] = str(ar_sd)
-        if payload.get("audio") is not False:
+        if payload.get("audio") is False:
+            body["generate_audio"] = False
+        else:
             body["generate_audio"] = True
 
         def _do(req_body):
@@ -814,7 +818,11 @@ class KlingVideoProvider:
             "duration": "10" if dur >= 8 else "5",
             "mode": str(payload.get("mode") or "pro"),
         }
-        if payload.get("audio") is not False:
+        if payload.get("negative_prompt"):
+            body["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
+        if payload.get("audio") is False:
+            body["sound"] = "off"
+        else:
             body["sound"] = "on"
         if is_i2v:
             body["image"] = refs[0]
@@ -923,6 +931,9 @@ class ViduVideoProvider:
             body["aspect_ratio"] = str(ar_vd)
         if payload.get("audio") is not False:
             body["audio"] = True
+            body["bgm"] = False
+        if payload.get("is_kinetic"):
+            body["movement_amplitude"] = "large"
 
         def _do(req_body):
             try:
@@ -935,11 +946,20 @@ class ViduVideoProvider:
                 raise ProviderError("生数 Vidu %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
-        data = _with_retry(lambda: _do(body), retries=2)
+        native_audio_vd = bool(body.get("audio"))
+        try:
+            data = _with_retry(lambda: _do(body), retries=2)
+        except ProviderError as e:
+            if "400" in str(e) and (body.get("audio") or "bgm" in body):
+                fb_vd = {k: v for k, v in body.items() if k not in ("audio", "bgm")}
+                data = _with_retry(lambda: _do(fb_vd), retries=1)
+                native_audio_vd = False
+            else:
+                raise
         tid = data.get("task_id") or data.get("id")
         if not tid:
             raise ProviderError("生数 Vidu 未返回 task_id", retryable=False)
-        return {"task_id": str(tid), "status": "submitted", "audio_driven": False, "native_audio": bool(body.get("audio"))}
+        return {"task_id": str(tid), "status": "submitted", "audio_driven": False, "native_audio": native_audio_vd}
 
     def query(self, task_id):
         import httpx

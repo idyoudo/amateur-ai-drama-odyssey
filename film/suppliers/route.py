@@ -34,9 +34,37 @@ SHOT_ROUTING_TIER_IDS = tuple(t["id"] for t in SHOT_ROUTING_TIERS)
 _ACTION_KEYWORDS = (
     "打斗", "奔跑", "追逐", "推搡", "撞击", "爆破", "摔", "冲刺", "逃跑",
     "挥拳", "踢", "格斗", "搏斗", "拔剑", "飞跃", "坠落", "砸", "翻滚",
-    "fight", "run", "chase", "push", "crash", "explode", "jump", "punch",
+    "跃出", "破水", "甩尾", "挣扎", "扭动", "水花", "扑腾", "弯成", "猛拉", "活蹦乱跳", "扑向", "冲向",
+    "fight", "run", "chase", "push", "crash", "explode", "jump", "punch", "splash", "thrash",
 )
 _ACTION_MOVES = ("跟", "环绕", "急推", "甩", "跟踪", "追踪")
+
+# 2026 四大主力视频模型按镜头原型的智能偏好顺序（已配即自动启用，缺省自动降级）
+_TIER_VENDOR_PRIORITY = {
+    "action": ("kling", "seedance", "wan3", "vidu"),
+    "multi_character": ("seedance", "vidu", "wan3", "kling"),
+    "dialogue_closeup": ("vidu", "seedance", "wan3", "kling"),
+    "standard": ("wan3", "seedance", "kling", "vidu"),
+}
+
+
+def detect_video_vendor(video_cfg):
+    """根据视频配置的 api_url / model 识别厂商能力族群（kling / seedance / vidu / wan3 / veo / other）。"""
+    if not isinstance(video_cfg, dict):
+        return "other"
+    u = str(video_cfg.get("api_url") or "").strip().lower()
+    m = str(video_cfg.get("model") or "").strip().lower()
+    if "kling" in u or "kling" in m:
+        return "kling"
+    if "volces.com" in u or "volcengine" in u or "seedance" in m:
+        return "seedance"
+    if "vidu" in u or "shengshu" in u or "vidu" in m:
+        return "vidu"
+    if "wan3" in m or ("aliyuncs" in u and "wan" in m):
+        return "wan3"
+    if "generativelanguage.googleapis.com" in u or "veo" in m:
+        return "veo"
+    return "other"
 
 
 def route_model(importance, premium, economy):
@@ -56,13 +84,13 @@ def degrade_tier(tier):
 
 
 def classify_shot_tier(shot):
-    """根据镜头号、角色数、景别、运镜、台词与提示词，自动判定混编路由档位。
+    """根据镜头号、角色数、核心道具/活体动势、景别、运镜、台词与提示词，自动判定混编路由档位。
 
     返回 (tier_id, reason_zh)。判定优先级：
-    1) action（大动作物理/打斗）
-    2) multi_character（≥2 角色同框）
-    3) dialogue_closeup（第 1–2 镜黄金钩子 或 CU/ECU/MCU 有台词镜）
-    4) standard（常规跑量镜头）
+    1) action（大动作物理/打斗/活体爆发镜，如大鱼跃水狂甩）→ 首选 Kling 3.0
+    2) multi_character（≥2 角色同框 或 含核心生物/道具多资产锁）→ 首选 Seedance 2.0/2.5
+    3) dialogue_closeup（第 1–2 镜黄金钩子 或 CU/ECU/MCU 有台词近景飙戏）→ 首选 Vidu Q2/Q3
+    4) standard（大场景/常规跑量镜头）→ 首选 Wan 3.0
     """
     if not isinstance(shot, dict):
         return "standard", "常规叙事镜头"
@@ -70,27 +98,35 @@ def classify_shot_tier(shot):
     cont = shot.get("continuity") if isinstance(shot.get("continuity"), dict) else {}
     action_text = (prompt + " " + str(cont.get("physical_beat") or "") + " " + str(cont.get("visual_action") or "")).lower()
     move = str(shot.get("move") or "")
-    if any(kw in action_text for kw in _ACTION_KEYWORDS) or any(mv in move for mv in _ACTION_MOVES):
-        return "action", "含大动作物理或动态运镜"
+    if bool(cont.get("is_kinetic")) or any(kw in action_text for kw in _ACTION_KEYWORDS) or any(mv in move for mv in _ACTION_MOVES):
+        return "action", "含高动量物理/活体爆发动作（推荐 Kling 3.0）"
     chars = [c for c in (shot.get("characters") or []) if str(c or "").strip()]
-    if len(chars) >= 2:
-        return "multi_character", "%d 人同框对手戏" % len(chars)
+    matched_props = [p for p in (cont.get("matched_props") or []) if str(p or "").strip()]
+    if len(chars) >= 2 or (len(chars) >= 1 and len(matched_props) >= 1):
+        return "multi_character", "%d 人+%d 道具多主体强锁（推荐 Seedance 2.0 / Vidu Q2）" % (len(chars), len(matched_props))
     shot_no = int(shot.get("shot_no") or 0)
     size = str(shot.get("size") or "").upper()
     dialogue = str(shot.get("dialogue") or "").strip()
     if shot_no in (1, 2):
-        return "dialogue_closeup", "开场黄金 3 秒钩子镜"
+        return "dialogue_closeup", "开场黄金 3 秒钩子镜（推荐 Vidu Q2 / Seedance 2.0）"
     if dialogue and size in ("CU", "ECU", "MCU", "OTS"):
-        return "dialogue_closeup", "近景/特写台词情绪镜"
-    return "standard", "常规跑量镜头"
+        return "dialogue_closeup", "近景/特写台词情绪与口型镜（推荐 Vidu Q2 / Seedance 2.0）"
+    return "standard", "常规叙事/大场景镜头（推荐 Wan 3.0）"
 
 
 def resolve_video_route(shot, default_cfg, policy, profiles_by_id):
-    """按混编策略解析单条镜头最终使用的视频配置；未绑定或缺 Key 时无痛降级回默认主方案。"""
+    """按混编策略解析单条镜头最终使用的视频配置：
+
+    1) 若项目/全局策略手动绑定了该档位 profile_id，优先严格执行手动绑定；
+    2) 若开启智能自动发现（默认当模型中心已配置 ≥2 家有效视频供应商时即生效，除非显式设 auto_smart_route=False），
+       自动按「动作→Kling 3.0 / 多主体道具→Seedance 2.0 / 近景对白→Vidu Q2 / 常规大场景→Wan 3.0」就近派发；
+    3) 仅配置单模型或目标厂商缺 Key 时，无痛降级回默认主方案，零报错。
+    """
     from . import config as sup_config
     tier, reason = classify_shot_tier(shot)
     pol = policy if isinstance(policy, dict) else {}
     enabled = bool(pol.get("enabled"))
+    auto_smart = bool(pol.get("auto_smart_route", True))
     tier_profiles = pol.get("tier_profiles") if isinstance(pol.get("tier_profiles"), dict) else {}
     tier_takes = pol.get("tier_takes") if isinstance(pol.get("tier_takes"), dict) else {}
     takes = max(1, min(4, int(tier_takes.get(tier) or 1)))
@@ -100,31 +136,63 @@ def resolve_video_route(shot, default_cfg, policy, profiles_by_id):
         "takes": takes,
         "routed": False,
         "fallback": False,
+        "vendor": detect_video_vendor(default_cfg),
         "profile_id": default_cfg.get("profile_id"),
         "profile_name": default_cfg.get("profile_name") or default_cfg.get("provider_name") or "当前主方案",
         "video_cfg": dict(default_cfg or {}),
     }
-    if not enabled:
-        return base_res
-    pid = tier_profiles.get(tier)
-    if not pid:
-        return base_res
-    prof = (profiles_by_id or {}).get(pid) or (profiles_by_id or {}).get(str(pid))
-    if not prof:
-        base_res["fallback"] = True
-        return base_res
-    resolved = sup_config.resolve_profile_config(prof)
-    vid = resolved.get("video")
-    if not vid or not sup_config.is_configured(vid):
-        base_res["fallback"] = True
-        return base_res
-    return {
-        "tier": tier,
-        "reason": reason,
-        "takes": takes,
-        "routed": True,
-        "fallback": False,
-        "profile_id": prof.get("id"),
-        "profile_name": prof.get("name") or "",
-        "video_cfg": vid,
-    }
+
+    # 1) 手动显式混编绑定最高优先
+    if enabled:
+        pid = tier_profiles.get(tier)
+        if pid:
+            prof = (profiles_by_id or {}).get(pid) or (profiles_by_id or {}).get(str(pid))
+            if prof:
+                resolved = sup_config.resolve_profile_config(prof)
+                vid = resolved.get("video")
+                if vid and sup_config.is_configured(vid):
+                    return {
+                        "tier": tier,
+                        "reason": reason,
+                        "takes": takes,
+                        "routed": True,
+                        "fallback": False,
+                        "vendor": detect_video_vendor(vid),
+                        "profile_id": prof.get("id"),
+                        "profile_name": prof.get("name") or "",
+                        "video_cfg": vid,
+                    }
+            base_res["fallback"] = True
+
+    # 2) 即插即用智能多模型自动发现（只要模型中心配齐 Kling/Seedance/Vidu/Wan 任意 2+ 家即可自动按镜型分工！）
+    if auto_smart and not base_res["fallback"] and profiles_by_id:
+        configured_by_vendor = {}
+        for _pid, prof in (profiles_by_id or {}).items():
+            if not isinstance(prof, dict):
+                continue
+            if prof.get("enabled") is False:
+                continue
+            vid = sup_config.resolve_profile_config(prof).get("video")
+            if vid and sup_config.is_configured(vid):
+                vnd = detect_video_vendor(vid)
+                configured_by_vendor.setdefault(vnd, (prof, vid))
+        if len(configured_by_vendor) >= 2:
+            for want_vendor in _TIER_VENDOR_PRIORITY.get(tier, ("wan3",)):
+                if want_vendor in configured_by_vendor:
+                    prof, vid = configured_by_vendor[want_vendor]
+                    is_same = (
+                        str(vid.get("model") or "") == str(default_cfg.get("model") or "")
+                        and str(vid.get("api_url") or "") == str(default_cfg.get("api_url") or "")
+                    )
+                    return {
+                        "tier": tier,
+                        "reason": reason + ("（自动匹配 %s）" % want_vendor.upper()),
+                        "takes": takes,
+                        "routed": not is_same,
+                        "fallback": False,
+                        "vendor": want_vendor,
+                        "profile_id": prof.get("id"),
+                        "profile_name": prof.get("name") or want_vendor,
+                        "video_cfg": vid,
+                    }
+    return base_res

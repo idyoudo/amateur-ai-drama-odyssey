@@ -168,3 +168,129 @@ def build_portrait_appeal_prompt(
         "电影级柔和暖主光加精致眼眸高光，五官讨喜有观众缘，%s" % aspect_hint,
     ]
     return "，".join(x for x in parts if x)
+
+
+# =====================================================================
+# V2.0 商业创作母版（Production Recipes）× 双轴解耦（视觉审美轨 × 叙事节奏轨）
+# 对标 CapCut / Runway / LTX Studio / 巨日禄 / Toonflow 最佳实践：
+# 1) 1-Click 母版预填题材/画风/审美/节奏/音画/配乐，0 门槛上手；
+# 2) 视觉皮肤（aesthetic_preset）与叙事节奏（narrative_pacing）彻底解耦，允许独立微调！
+# =====================================================================
+
+NARRATIVE_PACINGS = {
+    "fast_hook": {
+        "key": "fast_hook",
+        "label": "红果极速爆款节奏（1.8–2.8s 快切 · 强钩子强反转）",
+        "target_shot_sec": 2.4,
+        "hook_rule": "前 3 秒必出强冲突或高能悬念画面，每 15 秒一次情绪转折，结尾强悬念断章",
+    },
+    "warm_engaging": {
+        "key": "warm_engaging",
+        "label": "治愈灵动节奏（2.5–3.5s · 情绪自然流畅）",
+        "target_shot_sec": 3.0,
+        "hook_rule": "前 3 秒高颜值萌点/奇观钩子入画，互动生动有呼吸感，温暖反转收尾",
+    },
+    "cinematic_beat": {
+        "key": "cinematic_beat",
+        "label": "电影剧场节奏（3.0–4.2s · 氛围光影与情绪递进）",
+        "target_shot_sec": 3.6,
+        "hook_rule": "注重空镜氛围、眼神留白与情绪层层推进，适合剧场版漫剧与精品短片",
+    },
+}
+
+PRODUCTION_RECIPES = [
+    {
+        "id": "pixar_healing_cute",
+        "name": "萌系治愈爆款（皮克斯/彩条屋 3D）",
+        "badge": "萌娃/萌宠/全龄治愈",
+        "desc": "3.2 头身软萌大眼角色 + 柔和暖光 + 鲜活萌宠/奇观生物强锁，适合《柳树下的大鱼》等高观众缘治愈成长剧。",
+        "defaults": {
+            "genre": "治愈/成长",
+            "rating": "全龄",
+            "style_key": "guoman_3d",
+            "aesthetic_preset": "pixar_cute_3d",
+            "narrative_pacing": "warm_engaging",
+            "audio_mode": "tts_r2v",
+            "bgm_mood": "warm_memory",
+            "aspect": "9:16",
+            "pause_after_assets": True,
+        },
+    },
+    {
+        "id": "hongguo_suspense_twist",
+        "name": "红果高转化强反转（都市悬疑/逆袭打脸）",
+        "badge": "红果/抖音爆款首选",
+        "desc": "高颜值国漫 3D + 黄金 3 秒强冲突 + 1.8–2.8s 极速正反打 + 强断章钩子，专为高完播率商业短剧打造。",
+        "defaults": {
+            "genre": "都市悬疑",
+            "rating": "12+",
+            "style_key": "guoman_3d",
+            "aesthetic_preset": "guoman_handsome_3d",
+            "narrative_pacing": "fast_hook",
+            "audio_mode": "tts_r2v",
+            "bgm_mood": "mystery_tension",
+            "aspect": "9:16",
+            "pause_after_assets": True,
+        },
+    },
+    {
+        "id": "fantasy_pet_reversal",
+        "name": "奇幻萌宠/国漫爽番（高颜值 + 神兽反转）",
+        "badge": "玄幻/萌宠/年轻向",
+        "desc": "追光高颜值国漫 3D + 核心神兽/灵宠 PROP_01 强锁 + 强物理动作爆发镜自动路由 Kling/首尾帧。",
+        "defaults": {
+            "genre": "奇幻冒险",
+            "rating": "12+",
+            "style_key": "guoman_3d",
+            "aesthetic_preset": "guoman_handsome_3d",
+            "narrative_pacing": "fast_hook",
+            "audio_mode": "tts_r2v",
+            "bgm_mood": "payoff_rise",
+            "aspect": "9:16",
+            "pause_after_assets": True,
+        },
+    },
+    {
+        "id": "cinematic_anime_2d",
+        "name": "剧场版精品日漫（2D 光影情感）",
+        "badge": "二次元/青春脑洞",
+        "desc": "新海诚电影级 2D 赛璐璐光影 + 清澈大眼高光 + 细腻情感对白节奏，适合青春奇幻与二次元漫剧。",
+        "defaults": {
+            "genre": "青春奇幻",
+            "rating": "12+",
+            "style_key": "anime_cyber",
+            "aesthetic_preset": "anime_cinematic_2d",
+            "narrative_pacing": "cinematic_beat",
+            "audio_mode": "tts_r2v",
+            "bgm_mood": "warm_memory",
+            "aspect": "9:16",
+            "pause_after_assets": True,
+        },
+    },
+    {
+        "id": "live_action_short",
+        "name": "高颜值真人影视短剧",
+        "badge": "都市/职场/情感实拍感",
+        "desc": "电影级真人布光与高颜值服化道 + 快节奏强冲突对白，适合现代都市、职场与家庭强戏剧短剧。",
+        "defaults": {
+            "genre": "都市情感",
+            "rating": "12+",
+            "style_key": "east_asian_original",
+            "aesthetic_preset": "live_action_drama",
+            "narrative_pacing": "fast_hook",
+            "audio_mode": "tts_r2v",
+            "bgm_mood": "confrontation_high",
+            "aspect": "9:16",
+            "pause_after_assets": True,
+        },
+    },
+]
+
+_RECIPE_BY_ID = {r["id"]: r for r in PRODUCTION_RECIPES}
+
+
+def get_production_recipe(recipe_id: str) -> Optional[Dict[str, Any]]:
+    rid = str(recipe_id or "").strip().lower()
+    r = _RECIPE_BY_ID.get(rid)
+    return dict(r) if r else None
+

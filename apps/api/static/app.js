@@ -913,11 +913,40 @@ function pickSource(kind) {
   updateCreateSummary();
   refreshFormatRec();
 }
+let _recipe = "";
+function pickProductionRecipe(rid) {
+  const recs = (window._FMTS && window._FMTS.production_recipes) || [];
+  const rec = recs.find(r => r.id === rid);
+  _recipe = rec ? rec.id : "";
+  const hid = $("#pf_recipe");
+  if (hid) hid.value = _recipe;
+  $$("#pf_recipe_grid .source-card").forEach(c => c.classList.toggle("on", c.dataset.recipe === _recipe));
+  if (rec && rec.defaults) {
+    const d = rec.defaults;
+    const setVal = (id, val) => { const el = $("#" + id); if (el && val) el.value = val; };
+    setVal("pf_genre", d.genre);
+    setVal("pf_rating", d.rating);
+    setVal("pf_style_key", d.style_key);
+    setVal("pf_aesthetic", d.aesthetic_preset);
+    setVal("pf_pacing", d.narrative_pacing);
+    setVal("pf_audio_mode", d.audio_mode);
+    setVal("pf_aspect", d.aspect);
+    scheduleFormatRec();
+  }
+  updateCreateSummary();
+}
 function updateCreateSummary() {
   const set = (id, v) => { const e = $("#" + id); if (e) e.textContent = v; };
   const title = (($("#pf_title") || {}).value || "").trim();
   set("sum_title", title || "未命名项目");
   set("sum_source", { original: "原创剧本", txt: "小说 TXT 导入", link: "小说链接" }[_source] || "原创剧本");
+  const recs = (window._FMTS && window._FMTS.production_recipes) || [];
+  const curRec = recs.find(r => r.id === _recipe);
+  set("sum_recipe", curRec ? curRec.name.split("（")[0] : "自定义自由组合");
+  const aesEl = $("#pf_aesthetic");
+  set("sum_aesthetic", aesEl && aesEl.selectedOptions[0] ? aesEl.selectedOptions[0].textContent.replace(/^审美宪章：/, "") : "—");
+  const pacEl = $("#pf_pacing");
+  set("sum_pacing", pacEl && pacEl.selectedOptions[0] ? pacEl.selectedOptions[0].textContent.split("（")[0] : "—");
   const sel = $("#pf_platform");
   set("sum_platform", sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : "—");
   const eps = ($("#pf_eps") || {}).value || "—";
@@ -959,11 +988,30 @@ async function refreshFormatRec() {
     if (seq === _recSeq) box.innerHTML = `<span style="color:var(--bad)">建议加载失败：${esc(e.message)}</span>`;
   }
 }
-function projectCreateBody(platformOpts) {
+function projectCreateBody(platformOpts, fmts) {
+  const recipes = (fmts && fmts.production_recipes) || [];
+  const aesOpts = ((fmts && fmts.aesthetic_presets) || [
+    { key: "pixar_cute_3d", label: "皮克斯/追光萌系治愈电影 3D" },
+    { key: "guoman_handsome_3d", label: "追光/红果爆款高颜值国漫 3D" },
+    { key: "anime_cinematic_2d", label: "新海诚/电影级精品日漫 2D" },
+    { key: "live_action_drama", label: "高颜值真人影视短剧" },
+  ]).map(a => `<option value="${esc(a.key)}">审美宪章：${esc(a.label)}</option>`).join("");
+  const pacOpts = ((fmts && fmts.narrative_pacings) || [
+    { key: "fast_hook", label: "红果极速爆款节奏（1.8–2.8s 快切 · 强钩子强反转）" },
+    { key: "warm_engaging", label: "治愈灵动节奏（2.5–3.5s · 情绪自然流畅）" },
+    { key: "cinematic_beat", label: "电影剧场节奏（3.0–4.2s · 氛围光影与情绪递进）" },
+  ]).map(p => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
+  const recipeCards = recipes.map(r => `
+    <div class="source-card" data-recipe="${esc(r.id)}" onclick="pickProductionRecipe('${esc(r.id)}')">
+      <b>${esc(r.name)}</b>
+      <small style="color:var(--accent);font-weight:500">${esc(r.badge || "")}</small>
+      <small>${esc(r.desc || "")}</small>
+    </div>`).join("");
   return `<div class="create-layout">
     <form class="create-form" id="pf">
       <input type="hidden" name="source_type" id="pf_source_type" value="original">
       <input type="hidden" name="source_method" id="pf_source_method" value="original">
+      <input type="hidden" name="production_recipe" id="pf_recipe" value="">
 
       <section class="form-section">
         <div class="section-head"><span class="section-no">1</span>
@@ -978,6 +1026,13 @@ function projectCreateBody(platformOpts) {
         </div>
       </section>
 
+      ${recipeCards ? `<section class="form-section">
+        <div class="section-head"><span class="section-no">★</span>
+          <div><h2>创作母版（一键定调 · 视觉审美与叙事节奏可独立微调）</h2>
+          <p>选择爆款方向自动联动题材、萌系/高颜值审美宪章、剪辑节奏、配乐与音画驱动，后续仍可自由覆盖</p></div></div>
+        <div class="source-cards" id="pf_recipe_grid" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">${recipeCards}</div>
+      </section>` : ""}
+
       <section class="form-section">
         <div class="section-head"><span class="section-no">2</span>
           <div><h2>基本信息</h2><p>片名、一句话故事与题材</p></div></div>
@@ -987,7 +1042,7 @@ function projectCreateBody(platformOpts) {
         </div>
         <div class="row2">
           <input name="genre" id="pf_genre" placeholder="题材" value="悬疑" oninput="scheduleFormatRec()">
-          <select name="rating"><option>全龄</option><option selected>12+</option><option>16+</option></select>
+          <select name="rating" id="pf_rating"><option>全龄</option><option selected>12+</option><option>16+</option></select>
         </div>
       </section>
 
@@ -1013,15 +1068,23 @@ function projectCreateBody(platformOpts) {
 
       <section class="form-section">
         <div class="section-head"><span class="section-no" id="section_format_no">4</span>
-          <div><h2>分集规模、时长与视觉母锁</h2><p>支持 10–20 万字长篇小说一键设定 100–500 集 × 2–4 分钟商业短剧，可手动覆盖</p></div></div>
+          <div><h2>双轴微调（视觉审美 × 叙事节奏）与分集规模</h2><p>支持独立替换视觉皮肤与剪辑节奏，并一键设定 1–500 集商业短剧规模</p></div></div>
         <div class="row2">
           <select name="platform_key" id="pf_platform" onchange="refreshFormatRec()">${platformOpts}</select>
           <select name="init_style_key" id="pf_style_key">
-            <option value="guoman_3d">视觉母锁：国漫 3D 电影 CG（抗撞脸 · 推荐）</option>
-            <option value="stylized_25d">视觉母锁：2.5D 半厚涂电影插画</option>
-            <option value="anime_cyber">视觉母锁：赛博高精二次元</option>
-            <option value="east_asian_original">视觉母锁：东亚原创实拍写实</option>
+            <option value="guoman_3d">视觉底模：国漫 3D 电影 CG（抗撞脸 · 推荐）</option>
+            <option value="stylized_25d">视觉底模：2.5D 半厚涂电影插画</option>
+            <option value="anime_cyber">视觉底模：赛博高精二次元</option>
+            <option value="east_asian_original">视觉底模：东亚原创实拍写实</option>
           </select>
+        </div>
+        <div class="grid3" style="margin-top:8px">
+          <label class="fld"><small>视觉审美宪章（皮肤层解耦）</small><select name="aesthetic_preset" id="pf_aesthetic">${aesOpts}</select></label>
+          <label class="fld"><small>叙事剪辑节奏（节奏层解耦）</small><select name="narrative_pacing" id="pf_pacing">${pacOpts}</select></label>
+          <label class="fld"><small>音画主权模式</small><select name="audio_mode" id="pf_audio_mode">
+            <option value="tts_r2v" selected>全模态音频驱动 R2V（精准童声/大叔声+口型）</option>
+            <option value="first_frame_native">首帧锁死 · 原生音画（连贯优先）</option>
+          </select></label>
         </div>
         <div class="rec-box" id="fmtbox"><span class="muted">正在获取分集建议…</span></div>
         <div style="margin:10px 0 4px;font-size:12px;color:var(--dim)">分集快捷档位（覆盖短篇单集到长篇 500 集，点选自动填入集数与建议时长）</div>
@@ -1044,6 +1107,9 @@ function projectCreateBody(platformOpts) {
         <h3 id="sum_title">未命名项目</h3>
         <div class="summary-rows">
           <div><span>来源</span><b id="sum_source">原创剧本</b></div>
+          <div><span>创作母版</span><b id="sum_recipe">自定义自由组合</b></div>
+          <div><span>审美宪章</span><b id="sum_aesthetic">—</b></div>
+          <div><span>叙事节奏</span><b id="sum_pacing">—</b></div>
           <div><span>平台</span><b id="sum_platform">—</b></div>
           <div><span>分集</span><b id="sum_format">—</b></div>
           <div><span>画幅</span><b id="sum_aspect">—</b></div>
@@ -1052,7 +1118,7 @@ function projectCreateBody(platformOpts) {
           <button class="btn" type="submit" form="pf" id="pf_submit">创建立项</button>
           <button class="btn ghost" onclick="go('projects')">取消</button>
         </div>
-        <div class="muted summary-note">创建后可继续运行流水线、调整分集与交付规格。</div>
+        <div class="muted summary-note">创建后推荐先点「🎨 先锁资产把关」确认角色颜值、场景与核心道具，再一键批量出片。</div>
       </div>
     </aside>
   </div>`;
@@ -1090,17 +1156,28 @@ function wireProjectForm(pf) {
     const sel = $("#pf_platform");
     b.platform = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : (b.platform_key || "红果漫剧");
     const initStyleKey = b.init_style_key || "";
-    delete b.init_style_key;
+    const recipeId = b.production_recipe || "";
+    const aesPreset = b.aesthetic_preset || "";
+    const pacingKey = b.narrative_pacing || "";
+    const audioMode = b.audio_mode || "";
+    delete b.init_style_key; delete b.production_recipe; delete b.aesthetic_preset;
+    delete b.narrative_pacing; delete b.audio_mode;
+    const creativeMeta = {
+      style_key: initStyleKey || "guoman_3d",
+      ...(recipeId ? { production_recipe: recipeId } : {}),
+      ...(aesPreset ? { aesthetic_preset: aesPreset } : {}),
+      ...(pacingKey ? { narrative_pacing: pacingKey } : {}),
+      ...(audioMode ? { audio_mode: audioMode } : {}),
+    };
     if (b.source_type === "novel") {
       const nv = window._NOVEL || {};
-      b.source_meta = { title: b.title, author: b.author || nv.author || "",
+      b.source_meta = { ...creativeMeta, title: b.title, author: b.author || nv.author || "",
         words_wan: Number(b.words_wan || 0) || null,
         chapters: Number(b.chapters || 0) || null, source_url: b.source_url || "",
-        novel_id: nv.novel_id || null, method: b.source_method || "link",
-        style_key: initStyleKey || "guoman_3d" };
+        novel_id: nv.novel_id || null, method: b.source_method || "link" };
       if (nv.filename) b.source_meta.filename = nv.filename;
-    } else if (initStyleKey) {
-      b.source_meta = { style_key: initStyleKey };
+    } else {
+      b.source_meta = creativeMeta;
     }
     delete b.author; delete b.words_wan; delete b.chapters; delete b.source_url;
     delete b.source_method;
@@ -1124,14 +1201,18 @@ async function viewProjectCreate() {
   setMain({
     title: "新建项目",
     top: `<div class="right"><button class="btn ghost sm" onclick="go('projects')">返回项目</button></div>`,
-    body: projectCreateBody(platformOpts),
+    body: projectCreateBody(platformOpts, fmts),
   }, true);
   const pf = $("#pf");
   wireProjectForm(pf);
   pf.addEventListener("input", updateCreateSummary);
   pf.addEventListener("change", updateCreateSummary);
   pickSource("original");
-  refreshFormatRec();
+  if ((fmts.production_recipes || []).length) {
+    pickProductionRecipe(fmts.production_recipes[0].id);
+  } else {
+    refreshFormatRec();
+  }
 }
 const PROJS = { items: [], total: 0, page: 1, pages: 1, limit: 30, q: "", sort: "id" };
 let _projListTimer = null;
