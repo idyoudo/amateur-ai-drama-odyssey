@@ -12,20 +12,20 @@ SHOT_ROUTING_TIERS = (
     {
         "id": "dialogue_closeup",
         "label": "黄金 3 秒钩子 / 近景情绪对白",
-        "recommend": "火山方舟 Seedance 2.0/2.5 或 Google Veo 3.1",
-        "desc": "第 1–2 镜开场钩子、近景/特写台词飙戏；需要端到端原生音画微表情与口型。",
+        "recommend": "火山方舟 Seedance 2.5（次选百炼 Wan 3.0）",
+        "desc": "第 1–2 镜开场钩子、近景/特写台词飙戏；高讨喜微表情与眼神戏，锁音色模式下无缝衔接 TTS 口型。",
     },
     {
         "id": "action",
-        "label": "大动作物理 / 打斗奔跑",
+        "label": "大动作物理 / 活体爆发",
         "recommend": "可灵 Kling 3.0",
-        "desc": "推搡、追逐、打斗、撞击、跟拍/环绕大运动镜头；需要强物理受力不穿模。",
+        "desc": "跃水甩尾、推搡、追逐、打斗、撞击、跟拍/环绕大运动镜头；需要强物理受力不穿模。",
     },
     {
         "id": "multi_character",
-        "label": "多人同框对手戏（≥2 人）",
-        "recommend": "火山方舟 Seedance 2.0/2.5 或生数 Vidu Q2",
-        "desc": "2–3 人同框对峙、情绪交互；需要多参考图绑定不换脸不串人。",
+        "label": "多人同框 / 道具强锁",
+        "recommend": "火山方舟 Seedance 2.5（支持 10 图多主体锚定）",
+        "desc": "2–3 人同框对峙、或角色与核心活体/道具同框；多参考图强锁不换脸、道具比例不飘。",
     },
 )
 
@@ -39,12 +39,12 @@ _ACTION_KEYWORDS = (
 )
 _ACTION_MOVES = ("跟", "环绕", "急推", "甩", "跟踪", "追踪")
 
-# 2026 四大主力视频模型按镜头原型的智能偏好顺序（已配即自动启用，缺省自动降级）
+# 2026 黄金三模型编队（Kling 3.0 + Seedance 2.5 + Wan 3.0）按镜头原型的智能偏好顺序
 _TIER_VENDOR_PRIORITY = {
-    "action": ("kling", "seedance", "wan3", "vidu"),
-    "multi_character": ("seedance", "vidu", "wan3", "kling"),
-    "dialogue_closeup": ("vidu", "seedance", "wan3", "kling"),
-    "standard": ("wan3", "seedance", "kling", "vidu"),
+    "action": ("kling", "seedance", "wan3"),
+    "multi_character": ("seedance", "kling", "wan3"),
+    "dialogue_closeup": ("seedance", "wan3", "kling"),
+    "standard": ("wan3", "seedance", "kling"),
 }
 
 
@@ -88,8 +88,8 @@ def classify_shot_tier(shot):
 
     返回 (tier_id, reason_zh)。判定优先级：
     1) action（大动作物理/打斗/活体爆发镜，如大鱼跃水狂甩）→ 首选 Kling 3.0
-    2) multi_character（≥2 角色同框 或 含核心生物/道具多资产锁）→ 首选 Seedance 2.0/2.5
-    3) dialogue_closeup（第 1–2 镜黄金钩子 或 CU/ECU/MCU 有台词近景飙戏）→ 首选 Vidu Q2/Q3
+    2) multi_character（≥2 角色同框 或 含核心生物/道具多资产锁）→ 首选 Seedance 2.5
+    3) dialogue_closeup（第 1–2 镜黄金钩子 或 CU/ECU/MCU 有台词近景飙戏）→ 首选 Seedance 2.5（次选 Wan 3.0）
     4) standard（大场景/常规跑量镜头）→ 首选 Wan 3.0
     """
     if not isinstance(shot, dict):
@@ -103,14 +103,14 @@ def classify_shot_tier(shot):
     chars = [c for c in (shot.get("characters") or []) if str(c or "").strip()]
     matched_props = [p for p in (cont.get("matched_props") or []) if str(p or "").strip()]
     if len(chars) >= 2 or (len(chars) >= 1 and len(matched_props) >= 1):
-        return "multi_character", "%d 人+%d 道具多主体强锁（推荐 Seedance 2.0 / Vidu Q2）" % (len(chars), len(matched_props))
+        return "multi_character", "%d 人+%d 道具多主体强锁（推荐 Seedance 2.5）" % (len(chars), len(matched_props))
     shot_no = int(shot.get("shot_no") or 0)
     size = str(shot.get("size") or "").upper()
     dialogue = str(shot.get("dialogue") or "").strip()
     if shot_no in (1, 2):
-        return "dialogue_closeup", "开场黄金 3 秒钩子镜（推荐 Vidu Q2 / Seedance 2.0）"
+        return "dialogue_closeup", "开场黄金 3 秒钩子镜（推荐 Seedance 2.5 / Wan 3.0）"
     if dialogue and size in ("CU", "ECU", "MCU", "OTS"):
-        return "dialogue_closeup", "近景/特写台词情绪与口型镜（推荐 Vidu Q2 / Seedance 2.0）"
+        return "dialogue_closeup", "近景/特写台词情绪与微表情镜（推荐 Seedance 2.5 / Wan 3.0）"
     return "standard", "常规叙事/大场景镜头（推荐 Wan 3.0）"
 
 
@@ -119,7 +119,7 @@ def resolve_video_route(shot, default_cfg, policy, profiles_by_id):
 
     1) 若项目/全局策略手动绑定了该档位 profile_id，优先严格执行手动绑定；
     2) 若开启智能自动发现（默认当模型中心已配置 ≥2 家有效视频供应商时即生效，除非显式设 auto_smart_route=False），
-       自动按「动作→Kling 3.0 / 多主体道具→Seedance 2.0 / 近景对白→Vidu Q2 / 常规大场景→Wan 3.0」就近派发；
+       自动按「动作→Kling 3.0 / 多主体道具与近景对白→Seedance 2.5 / 常规大场景→Wan 3.0」三模型黄金三角派发；
     3) 仅配置单模型或目标厂商缺 Key 时，无痛降级回默认主方案，零报错。
     """
     from . import config as sup_config

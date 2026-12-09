@@ -191,33 +191,30 @@ def main():
             except OSError:
                 pass
 
-    # 8) 多模型即插即用智能路由（Kling 3.0 / Seedance 2.0 / Vidu Q2 / Wan 3.0 按镜型自动分工）
+    # 8) 黄金三模型即插即用路由（Kling 3.0 + Seedance 2.5 + Wan 3.0，不含 Vidu）
     from film.suppliers import adapters as sup_adapters, route as sup_route
-    profs_4 = {
+    profs_3 = {
         1: {"id": 1, "name": "百炼·Wan3.0", "enabled": True, "vendor": "dashscope",
             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "api_key": "sk-w",
             "models": {"video": "wan3.0-video"}},
         2: {"id": 2, "name": "可灵·Kling3.0", "enabled": True, "vendor": "kling",
             "base_url": "https://api-beijing.klingai.com/v1", "api_key": "ak:sk",
             "models": {"video": "kling-v3"}},
-        3: {"id": 3, "name": "方舟·Seedance2.0", "enabled": True, "vendor": "volcengine",
+        3: {"id": 3, "name": "方舟·Seedance2.5", "enabled": True, "vendor": "volcengine",
             "base_url": "https://ark.cn-beijing.volces.com/api/v3", "api_key": "sk-s",
             "models": {"video": "doubao-seedance-2-5-260628"}},
-        4: {"id": 4, "name": "生数·ViduQ2", "enabled": True, "vendor": "vidu",
-            "base_url": "https://api.vidu.cn/ent/v2", "api_key": "sk-v",
-            "models": {"video": "viduq2-pro"}},
     }
     def_wan = {"model": "wan3.0-video", "api_url": "https://dashscope.aliyuncs.com/api/v1", "api_key": "sk-w"}
-    r_act = sup_route.resolve_video_route({"shot_no": 5, "size": "MCU", "prompt": "金红大鲤鱼破水跃出甩尾炸起水花", "continuity": {"is_kinetic": True}}, def_wan, {}, profs_4)
-    r_mul = sup_route.resolve_video_route({"shot_no": 6, "size": "MS", "characters": ["林小天", "张叔"], "prompt": "两人河边对话", "continuity": {"matched_props": ["PROP_01"]}}, def_wan, {}, profs_4)
-    r_dlg = sup_route.resolve_video_route({"shot_no": 3, "size": "CU", "characters": ["林小天"], "dialogue": "钓不着我就吹吹风呗！", "prompt": "小男孩微笑眨眼"}, def_wan, {}, profs_4)
-    r_std = sup_route.resolve_video_route({"shot_no": 10, "size": "WS", "characters": [], "prompt": "阳光洒在宽阔河面与老柳树"}, def_wan, {}, profs_4)
-    check("多模型即插即用路由: 强动势物理镜自动派发 Kling 3.0", r_act["vendor"] == "kling" and r_act["tier"] == "action", str(r_act))
-    check("多模型即插即用路由: 多主体+道具锁镜自动派发 Seedance 2.0", r_mul["vendor"] == "seedance" and r_mul["tier"] == "multi_character", str(r_mul))
-    check("多模型即插即用路由: 近景特写对白镜自动派发 Vidu Q2", r_dlg["vendor"] == "vidu" and r_dlg["tier"] == "dialogue_closeup", str(r_dlg))
-    check("多模型即插即用路由: 大场景常规镜自动派发 Wan 3.0", r_std["vendor"] == "wan3" and r_std["tier"] == "standard", str(r_std))
+    r_act = sup_route.resolve_video_route({"shot_no": 5, "size": "MCU", "prompt": "金红大鲤鱼破水跃出甩尾炸起水花", "continuity": {"is_kinetic": True}}, def_wan, {}, profs_3)
+    r_mul = sup_route.resolve_video_route({"shot_no": 6, "size": "MS", "characters": ["林小天", "张叔"], "prompt": "两人河边对话", "continuity": {"matched_props": ["PROP_01"]}}, def_wan, {}, profs_3)
+    r_dlg = sup_route.resolve_video_route({"shot_no": 3, "size": "CU", "characters": ["林小天"], "dialogue": "钓不着我就吹吹风呗！", "prompt": "小男孩微笑眨眼"}, def_wan, {}, profs_3)
+    r_std = sup_route.resolve_video_route({"shot_no": 10, "size": "WS", "characters": [], "prompt": "阳光洒在宽阔河面与老柳树"}, def_wan, {}, profs_3)
+    check("三模型路由: 强动势物理镜自动派发 Kling 3.0", r_act["vendor"] == "kling" and r_act["tier"] == "action", str(r_act))
+    check("三模型路由: 多主体+道具锁镜自动派发 Seedance 2.5", r_mul["vendor"] == "seedance" and r_mul["tier"] == "multi_character", str(r_mul))
+    check("三模型路由: 近景特写对白镜自动派发 Seedance 2.5（替代 Vidu）", r_dlg["vendor"] == "seedance" and r_dlg["tier"] == "dialogue_closeup", str(r_dlg))
+    check("三模型路由: 大场景常规镜自动派发 Wan 3.0", r_std["vendor"] == "wan3" and r_std["tier"] == "standard", str(r_std))
 
-    # 9) Kling / Seedance / Vidu 适配器静音护栏 + 负向词 + 动势参数验证
+    # 9) Kling 3.0 / Seedance 2.5 适配器：首尾帧 + 负向词 + tts_r2v 跨模型防串音静音护栏
     class _MockHttp:
         def __init__(self, body):
             self.status_code = 200
@@ -228,20 +225,35 @@ def main():
             return self._b
 
     with mock.patch("httpx.post", return_value=_MockHttp({"data": {"task_id": "kl-1"}})) as mk_kl:
-        kl = sup_adapters.KlingVideoProvider("ak:sk", "https://api.klingai.com/v1", "kling-v3")
-        kl.submit({"prompt": "大鲤鱼跃水", "negative_prompt": "字幕,乱码", "reference_images": ["https://a/1.png"], "last_frame_url": "https://a/2.png", "audio": False})
+        kl = sup_adapters.KlingVideoProvider("ak:sk", "https://api-beijing.klingai.com/v1", "kling-v3")
+        kl_res = kl.submit({
+            "prompt": "大鲤鱼跃水", "negative_prompt": "字幕,乱码",
+            "reference_images": ["https://a/1.png"], "last_frame_url": "https://a/2.png",
+            "audio_mode": "tts_r2v", "audio_url": "https://a/tts.mp3",
+        })
         kl_sent = mk_kl.call_args[1]["json"]
-        check("Kling 3.0 适配器支持 image_tail 首尾帧 + negative_prompt + 静音镜 sound=off",
-              kl_sent.get("image_tail") == "https://a/2.png" and kl_sent.get("sound") == "off" and "字幕" in kl_sent.get("negative_prompt", ""),
-              str(kl_sent))
+        check("Kling 3.0 支持 image_tail + negative_prompt 且 tts_r2v 锁音色时 sound=off / native_audio=False",
+              kl_sent.get("image_tail") == "https://a/2.png"
+              and kl_sent.get("sound") == "off"
+              and kl_res.get("native_audio") is False
+              and "字幕" in kl_sent.get("negative_prompt", ""),
+              str((kl_sent, kl_res)))
 
-    with mock.patch("httpx.post", return_value=_MockHttp({"task_id": "vd-1"})) as mk_vd:
-        vd = sup_adapters.ViduVideoProvider("sk-v", "https://api.vidu.cn/ent/v2", "viduq2-pro")
-        vd.submit({"prompt": "大鱼甩尾", "reference_images": ["https://a/1.png", "https://a/prop.png"], "is_kinetic": True, "audio": True})
-        vd_sent = mk_vd.call_args[1]["json"]
-        check("Vidu Q2 适配器支持多参考图(含PROP) + 动势 movement_amplitude=large + bgm=False",
-              len(vd_sent.get("images") or []) == 2 and vd_sent.get("movement_amplitude") == "large" and vd_sent.get("bgm") is False,
-              str(vd_sent))
+    with mock.patch("httpx.post", return_value=_MockHttp({"id": "sd-1"})) as mk_sd:
+        sd = sup_adapters.VolcengineSeedanceProvider("sk-s", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedance-2-5-260628")
+        sd_res = sd.submit({
+            "prompt": "林小天抱起金红大鲤鱼微笑",
+            "reference_images": ["https://a/1.png", "https://a/char.png", "https://a/prop.png"],
+            "last_frame_url": "https://a/end.png",
+            "audio_mode": "tts_r2v", "audio_url": "https://a/tts.mp3",
+        })
+        sd_sent = mk_sd.call_args[1]["json"]
+        roles = [c.get("role") for c in (sd_sent.get("content") or []) if c.get("type") == "image_url"]
+        check("Seedance 2.5 支持多参考图(首帧+角色+道具+尾帧) 且 tts_r2v 锁音色时 generate_audio=False",
+              roles == ["first_frame", "reference_image", "reference_image", "last_frame"]
+              and sd_sent.get("generate_audio") is False
+              and sd_res.get("native_audio") is False,
+              str((roles, sd_sent.get("generate_audio"), sd_res)))
 
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:

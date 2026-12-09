@@ -731,7 +731,11 @@ class VolcengineSeedanceProvider:
         ar_sd = payload.get("aspect_ratio") or payload.get("ratio")
         if ar_sd:
             body["ratio"] = str(ar_sd)
-        if payload.get("audio") is False:
+        # 静音镜或 tts_r2v 锁音色模式下关闭模型自带配音，防止跨模型随机音色污染锁定的角色声线
+        silent_or_tts_lock = (payload.get("audio") is False) or (
+            str(payload.get("audio_mode") or "") == "tts_r2v" and bool(payload.get("audio_url"))
+        )
+        if silent_or_tts_lock:
             body["generate_audio"] = False
         else:
             body["generate_audio"] = True
@@ -820,7 +824,10 @@ class KlingVideoProvider:
         }
         if payload.get("negative_prompt"):
             body["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
-        if payload.get("audio") is False:
+        silent_or_tts_lock = (payload.get("audio") is False) or (
+            str(payload.get("audio_mode") or "") == "tts_r2v" and bool(payload.get("audio_url"))
+        )
+        if silent_or_tts_lock:
             body["sound"] = "off"
         else:
             body["sound"] = "on"
@@ -844,7 +851,7 @@ class KlingVideoProvider:
                 raise ProviderError("可灵 Kling %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
-        native_audio_ok = bool(body.get("sound"))
+        native_audio_ok = (body.get("sound") == "on")
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:

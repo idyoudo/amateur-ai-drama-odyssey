@@ -6956,16 +6956,16 @@ async function applyResearchPlan(plan) {
   }
   if (plan === "B") {
     const missing = [];
-    if (!seedance) missing.push("火山方舟 Seedance 2.0");
+    if (!seedance) missing.push("火山方舟 Seedance 2.5");
     if (!kling) missing.push("可灵 Kling 3.0");
-    if (!seedance && !kling && !vidu) {
-      toast("方案 B 至少需要先录入 1 家专精模型 Key（推荐先填火山方舟 Seedance 或可灵 Kling）");
+    if (!seedance && !kling) {
+      toast("方案 B 至少需要先录入 1 家专精模型 Key（推荐火山方舟 Seedance 2.5 或可灵 Kling 3.0）");
       openProfileWithTemplate("volcengine");
       return;
     }
     confirmDialog(
-      "确认套用「方案 B · 国内爆款混编主力版」？",
-      "将开启按镜头混编路由：80% 常规镜头走主方案，近景对白/大动作/多人同框自动路由至已录入的顶流模型（约 ¥150–350/集）。",
+      "确认套用「方案 B · 黄金三模型混编主力版」？",
+      "将开启按镜头混编路由：常规镜头走百炼 Wan 3.0，近景对白与多人/道具强锁走 Seedance 2.5，高动势物理爆发走可灵 Kling 3.0（约 ¥150–350/集）。",
       async () => {
         try {
           await api("/api/models/routing-policy", {
@@ -6976,7 +6976,7 @@ async function applyResearchPlan(plan) {
                 standard: null,
                 dialogue_closeup: seedance ? seedance.id : null,
                 action: kling ? kling.id : null,
-                multi_character: vidu ? vidu.id : (seedance ? seedance.id : null),
+                multi_character: seedance ? seedance.id : (kling ? kling.id : null),
               },
               tier_takes: { standard: 1, dialogue_closeup: 2, action: 2, multi_character: 1 },
             }),
@@ -7111,7 +7111,7 @@ function renderModels() {
         <span>先把 1 套主方案跑通，再按想拉高的画面短板补 1–2 个专精 Key，系统自动按镜头分派并控预算</span></div></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         ${canEdit ? `<button class="btn ghost sm" onclick="applyResearchPlan('A')" title="单主方案低成本快跑">套用方案 A · 百炼快跑</button>
-        <button class="btn ghost sm" onclick="applyResearchPlan('B')" title="80% 百炼 + 20% Seedance/可灵/Vidu">套用方案 B · 国内爆款混编</button>
+        <button class="btn ghost sm" onclick="applyResearchPlan('B')" title="百炼 Wan 3.0 + 火山 Seedance 2.5 + 可灵 Kling 3.0 黄金三模型混编">套用方案 B · 黄金三模型混编</button>
         <button class="btn ghost sm" onclick="applyResearchPlan('C')" title="出海原生 48kHz 英文音画">套用方案 C · 海外 Veo 3.1</button>` : ""}
       </div>
     </div>
@@ -7132,13 +7132,12 @@ function renderModels() {
           <span class="pill ${step2Done ? "ok" : ""}" style="font-size:var(--fs-micro)">${step2Done ? `已接入 ${specialistProfs.length} 家` : "按需选配"}</span>
         </div>
         <div class="muted" style="font-size:var(--fs-meta);line-height:1.65">
-          <b>近景飙戏/表情</b>补 <b>Seedance 2.0</b>（或 <b>Veo 3.1</b>）；<b>打斗奔跑</b>补 <b>可灵 3.0</b>；<b>多人同框</b>补 <b>Vidu Q2</b>。添加时存为备用，不覆盖主方案。
+          <b>近景飙戏 / 多人道具锁</b>补 <b>Seedance 2.5</b>；<b>高动势物理 / 活体爆发</b>补 <b>可灵 Kling 3.0</b>；出海英文可选 <b>Veo 3.1</b>。添加时存为备用，自动按镜型分工。
         </div>
         ${canEdit ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px">
-          <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ Seedance</button>
-          <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵</button>
-          <button class="btn ghost sm" onclick="openProfileWithTemplate('vidu_official')">＋ Vidu</button>
-          <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Veo</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ Seedance 2.5</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 3.0</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Veo 3.1</button>
         </div>` : ""}
       </div>
       <div style="padding:12px 14px;border:1px solid ${step3Done ? "var(--ok-line)" : "var(--line)"};background:${step3Done ? "var(--ok-soft)" : "var(--surface-2)"};border-radius:var(--radius-md)">
@@ -7161,9 +7160,9 @@ function renderModels() {
           <tr><td><b>M3 定妆 / M4 关键帧</b></td><td>角色三视图定妆、每镜首帧画面</td><td>百炼 <code>wan2.7-image-pro</code></td><td>火山方舟 <code>Seedream 5.0</code></td><td>主方案自带</td></tr>
           <tr><td><b>M7 情感配音</b></td><td>8 角色独立音色 + 情绪/语速控制</td><td>百炼 <code>qwen-audio-3.0-tts-plus</code></td><td>同左（先配音再驱动口型，锁死角色声音不串音）</td><td>主方案自带</td></tr>
           <tr><td><b>M5 常规镜头（80%）</b></td><td>空镜、过场、中远景叙事</td><td>百炼 <code>wan3.0-video</code>（~¥1/秒）</td><td>继续用百炼跑量省钱</td><td>路由「常规跑量」</td></tr>
-          <tr><td><b>M5 黄金钩子 / 近景对白</b></td><td>开场 3 秒、近景飙戏微表情与口型</td><td>百炼音频驱动（68–75 分）</td><td><b>Seedance 2.0/2.5</b>（国内） / <b>Veo 3.1</b>（出海）</td><td>路由「近景情绪对白」</td></tr>
-          <tr><td><b>M5 打斗大动作镜</b></td><td>追逐、推搡、摔打、跟拍环绕</td><td>百炼常规（偶发穿模）</td><td><b>可灵 Kling 3.0</b>（物理受力最强）</td><td>路由「大动作物理」</td></tr>
-          <tr><td><b>M5 多人同框镜</b></td><td>2–3 人同框对峙不换脸</td><td>百炼常规</td><td><b>Seedance 2.0</b> / <b>生数 Vidu Q2</b>（7 参考图）</td><td>路由「多人同框」</td></tr>
+          <tr><td><b>M5 黄金钩子 / 近景对白</b></td><td>开场 3 秒、近景飙戏微表情与眼神</td><td>百炼音频驱动（Wan 3.0）</td><td><b>火山方舟 Seedance 2.5</b>（国内） / <b>Veo 3.1</b>（出海）</td><td>路由「近景情绪对白」</td></tr>
+          <tr><td><b>M5 物理大动作 / 活体爆发</b></td><td>跃水甩尾、追逐、推搡、跟拍环绕</td><td>百炼常规（偶发穿模）</td><td><b>可灵 Kling 3.0</b>（物理受力最强）</td><td>路由「大动作物理」</td></tr>
+          <tr><td><b>M5 多人同框 / 道具强锁</b></td><td>2–3 人同框对峙、角色+核心道具不飘</td><td>百炼常规</td><td><b>火山方舟 Seedance 2.5</b>（支持 10 图参考锚定）</td><td>路由「多人同框」</td></tr>
         </tbody></table></div>
     </details>
   </div>`;
@@ -7179,9 +7178,8 @@ function renderModels() {
     </div>
     ${canEdit ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0 12px">
       <span class="muted" style="font-size:var(--fs-meta)">快捷接入顶流视频模型（已内置原生适配器，填 Key 与 URL 即通）：</span>
-      <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ 火山方舟 Seedance 2.0/2.5</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ 火山方舟 Seedance 2.5</button>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 3.0</button>
-      <button class="btn ghost sm" onclick="openProfileWithTemplate('vidu_official')">＋ 生数 Vidu Q2</button>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Google Veo 3.1</button>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('gateway_302')">＋ 302.AI 聚合网关</button>
     </div>` : ""}
