@@ -64,7 +64,7 @@ def _with_retry(fn, retries=2, base_delay=1.5):
 class OpenAICompatText:
     """OpenAI 兼容文本生成（chat/completions），内置重试、JSON 模式与 token 统计。"""
 
-    def __init__(self, api_key, api_url, model, timeout=120, max_retries=2):
+    def __init__(self, api_key, api_url, model, timeout=240, max_retries=2):
         self.api_key, self.api_url, self.model = api_key, api_url, model
         self.timeout, self.max_retries = timeout, max_retries
         self._cache = {}
@@ -118,7 +118,7 @@ class OpenAICompatText:
 class OpenAICompatImage:
     """OpenAI 兼容图像生成（images/generations）。"""
 
-    def __init__(self, api_key, api_url, model, size="1024x1024", timeout=120):
+    def __init__(self, api_key, api_url, model, size="1024x1024", timeout=240):
         self.api_key, self.api_url, self.model = api_key, api_url, model
         self.size, self.timeout = size, timeout
 
@@ -310,7 +310,7 @@ def is_dashscope_native_url(api_url):
 class DashScopeImageProvider:
     """阿里云百炼 DashScope 原生多模态生图（wan2.7-image-pro / qwen-image-3.0-pro）。"""
 
-    def __init__(self, api_key, api_url, model, timeout=120):
+    def __init__(self, api_key, api_url, model, timeout=240):
         self.api_key, self.api_url, self.model, self.timeout = api_key, api_url, model, timeout
 
     def submit(self, payload):
