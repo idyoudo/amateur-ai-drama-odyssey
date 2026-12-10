@@ -3357,7 +3357,7 @@ async function renderCost() {
 
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:20px;margin-bottom:8px">
       <h2 style="font-size:var(--fs-table);margin:0">大模型接口调用日志与多维分析 <span class="hint">按起止时间、日期、项目 ID 与受控关键结果摘要自动记录</span></h2>
-      <button class="btn ghost sm" onclick="openStandaloneModelLogs(${CUR.id})">打开独立调用日志模块 →</button>
+      <button class="btn ghost sm" onclick="openStandaloneModelLogs(${CUR.id}, ${esc(JSON.stringify(CUR.title || ""))})">打开独立调用日志模块 →</button>
     </div>
     <div id="proj_model_logs_panel"><div class="muted" style="font-size:var(--fs-sm)">正在加载本项目调用日志分析…</div></div>`;
   loadModelLogsPanel("proj_model_logs_panel", { projectId: CUR.id });
@@ -3365,40 +3365,215 @@ async function renderCost() {
 
 /* ---------- 独立大模型调用日志模块（侧栏一级入口 #/model-logs） ---------- */
 let _MLOG_INITIAL_PROJECT = "";
-function openStandaloneModelLogs(projectId) {
+let _MLOG_INITIAL_PROJECT_TITLE = "";
+function openStandaloneModelLogs(projectId, projectTitle) {
   _MLOG_INITIAL_PROJECT = projectId != null && projectId !== "" ? String(projectId) : "";
+  _MLOG_INITIAL_PROJECT_TITLE = projectTitle ? String(projectTitle) : "";
   go("model-logs");
 }
 async function viewModelLogs() {
   window._CURRENT_VIEW = "model-logs";
-  let projects = [];
+  let initItems = [];
+  let initTotal = 0;
   try {
-    const res = await api("/api/dramas?fields=brief");
-    projects = Array.isArray(res) ? res : ((res && res.items) || []);
-  } catch (e) { projects = []; }
+    const res = await api("/api/dramas?fields=brief&limit=10&offset=0");
+    if (Array.isArray(res)) {
+      initItems = res.slice(0, 10);
+      initTotal = res.length;
+    } else if (res && Array.isArray(res.items)) {
+      initItems = res.items;
+      initTotal = Number(res.total || res.items.length || 0);
+    }
+  } catch (e) { initItems = []; initTotal = 0; }
   const initPid = _MLOG_INITIAL_PROJECT || "";
+  const initTitle = _MLOG_INITIAL_PROJECT_TITLE || "";
   _MLOG_INITIAL_PROJECT = "";
+  _MLOG_INITIAL_PROJECT_TITLE = "";
   setMain({
     title: "调用日志",
     top: `<div class="right">
       <button class="btn ghost sm" onclick="loadModelLogsPanel('standalone_model_logs_panel',{preserveState:true})">${ico("refresh")} 刷新</button>
       <button class="btn sm" onclick="exportModelLogsCsv('standalone_model_logs_panel')">导出 CSV</button>
     </div>`,
-    body: `<div style="margin-bottom:16px">
-      <div class="muted" style="font-size:var(--fs-sm)">全站大模型接口调用可观测中心：记录每次文本、视觉审片、出图、视频、配音、配乐与口型接口的起止时间、日期、项目归因、耗时与受控关键结果摘要（严控体积，不存音视频原文件）。</div>
-    </div>
-    <div id="standalone_model_logs_panel"><div class="card empty"><div class="muted">正在加载全站调用日志分析…</div></div></div>`,
+    body: `<div id="standalone_model_logs_panel"><div class="card empty"><div class="muted">正在加载全站调用日志分析…</div></div></div>`,
   }, true);
   loadModelLogsPanel("standalone_model_logs_panel", {
     standalone: true,
-    projects,
+    projects: initItems,
+    projectsTotal: initTotal,
     initialProjectId: initPid,
+    initialProjectTitle: initTitle,
     limit: 50,
   });
 }
 
 /* ---------- 大模型接口调用日志分析面板（独立模块 + 项目内 + 模型页共用） ---------- */
 const _MLOG_STATE = {};
+let _MLOG_PICKER_DOC_BOUND = false;
+function _mlogEnsurePickerCloseListener() {
+  if (_MLOG_PICKER_DOC_BOUND) return;
+  _MLOG_PICKER_DOC_BOUND = true;
+  document.addEventListener("click", (e) => {
+    Object.keys(_MLOG_STATE).forEach(tid => {
+      const st = _MLOG_STATE[tid];
+      if (!st || !st.picker || !st.picker.open) return;
+      const box = document.getElementById(tid);
+      const wrap = box && box.querySelector("[data-mlog-picker]");
+      if (wrap && wrap.contains(e.target)) return;
+      st.picker.open = false;
+      const pop = wrap && wrap.querySelector("[data-mlog-picker-pop]");
+      if (pop) pop.style.display = "none";
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    Object.keys(_MLOG_STATE).forEach(tid => {
+      const st = _MLOG_STATE[tid];
+      if (!st || !st.picker || !st.picker.open) return;
+      st.picker.open = false;
+      const box = document.getElementById(tid);
+      const pop = box && box.querySelector("[data-mlog-picker-pop]");
+      if (pop) pop.style.display = "none";
+    });
+  });
+}
+function _mlogProjectDisplayLabel(st) {
+  if (!st || !st.projectId) return "全部项目";
+  const pid = String(st.projectId);
+  if (st.projectTitle) return `#${pid} ${st.projectTitle}`;
+  const found = (st.picker && st.picker.items || []).find(p => String(p.id) === pid);
+  if (found && found.title) return `#${pid} ${found.title}`;
+  return `项目 #${pid}`;
+}
+function _mlogRenderPickerBody(targetId) {
+  const st = _MLOG_STATE[targetId];
+  const box = document.getElementById(targetId);
+  if (!st || !st.picker || !box) return;
+  const listEl = box.querySelector("[data-mlog-picker-list]");
+  const footEl = box.querySelector("[data-mlog-picker-foot]");
+  if (!listEl || !footEl) return;
+  const pk = st.picker;
+  if (pk.loading) {
+    listEl.innerHTML = `<div class="muted" style="font-size:var(--fs-sm);padding:12px 8px;text-align:center">正在加载项目…</div>`;
+    return;
+  }
+  const qRaw = String(pk.q || "").trim();
+  const qNum = qRaw.replace(/^#/, "");
+  const isPureId = /^\d+$/.test(qNum);
+  const rows = [];
+  if (!qRaw && pk.offset === 0) {
+    const onAll = !st.projectId;
+    rows.push(`<button type="button" onclick="selectModelLogsProject('${esc(targetId)}','','')" style="width:100%;text-align:left;padding:7px 10px;border:0;border-radius:var(--radius);cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:var(--fs-sm);background:${onAll ? "var(--accent-soft)" : "transparent"};color:${onAll ? "var(--accent)" : "var(--ink)"};font-weight:${onAll ? "600" : "400"}">
+      <span>全部项目</span>${onAll ? `<span style="font-size:var(--fs-meta)">已选</span>` : ""}</button>`);
+  }
+  if (isPureId && !(pk.items || []).some(p => String(p.id) === qNum)) {
+    const onDirect = String(st.projectId) === qNum;
+    rows.push(`<button type="button" onclick="selectModelLogsProject('${esc(targetId)}','${qNum}','')" style="width:100%;text-align:left;padding:7px 10px;border:0;border-radius:var(--radius);cursor:pointer;display:flex;align-items:center;justify-content:space-between;font-size:var(--fs-sm);background:${onDirect ? "var(--accent-soft)" : "var(--surface-2)"};color:${onDirect ? "var(--accent)" : "var(--ink)"}">
+      <span>直接按项目 ID <code>#${qNum}</code> 筛选</span></button>`);
+  }
+  (pk.items || []).forEach(p => {
+    const pid = String(p.id);
+    const title = String(p.title || "未命名项目");
+    const on = String(st.projectId) === pid;
+    rows.push(`<button type="button" onclick="selectModelLogsProject('${esc(targetId)}','${pid}',${esc(JSON.stringify(title))})" style="width:100%;text-align:left;padding:7px 10px;border:0;border-radius:var(--radius);cursor:pointer;display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);background:${on ? "var(--accent-soft)" : "transparent"};color:${on ? "var(--accent)" : "var(--ink)"};font-weight:${on ? "600" : "400"}">
+      <span class="num muted" style="font-size:var(--fs-meta);flex-shrink:0">#${pid}</span>
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${esc(title)}</span>
+      ${on ? `<span style="font-size:var(--fs-micro);flex-shrink:0">✓</span>` : ""}
+    </button>`);
+  });
+  if (!rows.length) {
+    listEl.innerHTML = `<div class="muted" style="font-size:var(--fs-sm);padding:14px 8px;text-align:center">未找到匹配项目</div>`;
+  } else {
+    listEl.innerHTML = rows.join("");
+  }
+  const lim = pk.limit || 10;
+  const tot = Number(pk.total || 0);
+  const page = Math.floor((pk.offset || 0) / lim) + 1;
+  const pages = Math.max(1, Math.ceil(tot / lim));
+  const hasPrev = (pk.offset || 0) > 0;
+  const hasNext = (pk.offset || 0) + (pk.items || []).length < tot;
+  footEl.innerHTML = `<span class="muted" style="font-size:var(--fs-micro)">第 ${page}/${pages} 页 · 共 ${tot} 个</span>
+    <div style="display:flex;gap:4px">
+      <button type="button" class="btn ghost sm" style="padding:3px 8px;font-size:var(--fs-micro)" ${hasPrev ? "" : "disabled"} onclick="pageModelLogsProjects('${esc(targetId)}', ${Math.max(0, (pk.offset || 0) - lim)})">上一页</button>
+      <button type="button" class="btn ghost sm" style="padding:3px 8px;font-size:var(--fs-micro)" ${hasNext ? "" : "disabled"} onclick="pageModelLogsProjects('${esc(targetId)}', ${(pk.offset || 0) + lim})">下一页</button>
+    </div>`;
+}
+async function _mlogFetchProjectPage(targetId, q, offset) {
+  const st = _MLOG_STATE[targetId];
+  if (!st || !st.picker) return;
+  const pk = st.picker;
+  pk.q = String(q != null ? q : (pk.q || ""));
+  pk.offset = Math.max(0, Number(offset || 0));
+  pk.reqSeq = (pk.reqSeq || 0) + 1;
+  const seq = pk.reqSeq;
+  pk.loading = true;
+  _mlogRenderPickerBody(targetId);
+  const params = new URLSearchParams({ fields: "brief", limit: String(pk.limit || 10), offset: String(pk.offset) });
+  if (pk.q.trim()) params.set("q", pk.q.trim());
+  try {
+    const res = await api("/api/dramas?" + params.toString());
+    if ((_MLOG_STATE[targetId] && _MLOG_STATE[targetId].picker && _MLOG_STATE[targetId].picker.reqSeq) !== seq) return;
+    if (Array.isArray(res)) {
+      pk.items = res.slice(0, pk.limit || 10);
+      pk.total = res.length;
+    } else {
+      pk.items = (res && res.items) || [];
+      pk.total = Number((res && res.total) || pk.items.length || 0);
+    }
+    pk.loadedOnce = true;
+  } catch (e) {
+    if ((_MLOG_STATE[targetId] && _MLOG_STATE[targetId].picker && _MLOG_STATE[targetId].picker.reqSeq) !== seq) return;
+    pk.items = [];
+    pk.total = 0;
+  } finally {
+    if ((_MLOG_STATE[targetId] && _MLOG_STATE[targetId].picker && _MLOG_STATE[targetId].picker.reqSeq) === seq) {
+      pk.loading = false;
+      _mlogRenderPickerBody(targetId);
+    }
+  }
+}
+function toggleModelLogsProjectPicker(targetId, evt) {
+  if (evt) evt.stopPropagation();
+  _mlogEnsurePickerCloseListener();
+  const st = _MLOG_STATE[targetId];
+  const box = document.getElementById(targetId);
+  if (!st || !st.picker || !box) return;
+  const pop = box.querySelector("[data-mlog-picker-pop]");
+  if (!pop) return;
+  st.picker.open = !st.picker.open;
+  pop.style.display = st.picker.open ? "block" : "none";
+  if (st.picker.open) {
+    if (!st.picker.loadedOnce && !(st.picker.items && st.picker.items.length)) {
+      _mlogFetchProjectPage(targetId, st.picker.q || "", 0);
+    } else {
+      _mlogRenderPickerBody(targetId);
+    }
+    const inp = pop.querySelector("[data-mlog-picker-q]");
+    if (inp) setTimeout(() => inp.focus(), 10);
+  }
+}
+function onModelLogsProjectSearch(targetId, val) {
+  const st = _MLOG_STATE[targetId];
+  if (!st || !st.picker) return;
+  st.picker.q = String(val || "");
+  clearTimeout(st.picker.timer);
+  st.picker.timer = setTimeout(() => _mlogFetchProjectPage(targetId, st.picker.q, 0), 180);
+}
+function pageModelLogsProjects(targetId, nextOffset) {
+  const st = _MLOG_STATE[targetId];
+  if (!st || !st.picker) return;
+  _mlogFetchProjectPage(targetId, st.picker.q || "", nextOffset);
+}
+function selectModelLogsProject(targetId, projectId, projectTitle) {
+  const st = _MLOG_STATE[targetId];
+  if (!st) return;
+  _syncModelLogsFilterInputs(targetId);
+  st.projectId = projectId != null ? String(projectId) : "";
+  st.projectTitle = projectTitle ? String(projectTitle) : "";
+  if (st.picker) st.picker.open = false;
+  st.offset = 0;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
 function _mlogLocalDateStr(offsetDays) {
   const d = new Date(Date.now() + Number(offsetDays || 0) * 86400000);
   const pad = n => String(n).padStart(2, "0");
@@ -3423,16 +3598,21 @@ function setModelLogsQuickRange(targetId, preset) {
 }
 function resetModelLogsFilter(targetId) {
   const st = _MLOG_STATE[targetId] || {};
-  if (st.fixedProjectId == null) st.projectId = "";
+  if (st.fixedProjectId == null) {
+    st.projectId = "";
+    st.projectTitle = "";
+    if (st.picker) { st.picker.q = ""; st.picker.offset = 0; st.picker.open = false; }
+  }
   st.dateFrom = ""; st.dateTo = ""; st.kind = ""; st.status = ""; st.model = "";
   st.quickRange = "all"; st.offset = 0;
   _MLOG_STATE[targetId] = st;
   loadModelLogsPanel(targetId, { preserveState: true });
 }
-function drillModelLogsProject(targetId, projectId) {
+function drillModelLogsProject(targetId, projectId, projectTitle) {
   const st = _MLOG_STATE[targetId] || {};
   if (st.fixedProjectId != null) return;
   st.projectId = projectId != null ? String(projectId) : "";
+  st.projectTitle = projectTitle ? String(projectTitle) : "";
   st.tab = "logs";
   st.offset = 0;
   _MLOG_STATE[targetId] = st;
@@ -3548,11 +3728,18 @@ async function loadModelLogsPanel(targetId, opts) {
   if (!box) return;
   if (!opts.preserveState) {
     const prevSeq = (_MLOG_STATE[targetId] && _MLOG_STATE[targetId].reqSeq) || 0;
+    const initItems = Array.isArray(opts.projects) ? opts.projects.slice(0, 10) : [];
+    const initTotal = opts.projectsTotal != null ? Number(opts.projectsTotal) : initItems.length;
     _MLOG_STATE[targetId] = {
       standalone: !!opts.standalone,
-      projects: Array.isArray(opts.projects) ? opts.projects : [],
       fixedProjectId: opts.projectId != null ? opts.projectId : null,
       projectId: opts.projectId != null ? String(opts.projectId) : String(opts.initialProjectId || ""),
+      projectTitle: String(opts.initialProjectTitle || ""),
+      picker: {
+        open: false, q: "", offset: 0, limit: 10,
+        items: initItems, total: initTotal,
+        loading: false, loadedOnce: initItems.length > 0, reqSeq: 0, timer: null,
+      },
       dateFrom: "", dateTo: "", kind: "", status: "", model: "",
       quickRange: "all", tab: "logs",
       offset: 0, limit: Number(opts.limit || 30),
@@ -3595,14 +3782,18 @@ async function loadModelLogsPanel(targetId, opts) {
   const isGlobal = st.fixedProjectId == null;
   const isStandalone = !!st.standalone;
 
-  const projectPickerHtml = !isGlobal ? "" : (
-    (st.projects && st.projects.length)
-      ? `<select data-mlf="project_id" onchange="applyModelLogsFilter('${esc(targetId)}')" style="min-width:170px;max-width:240px;padding:6px 10px;font-size:var(--fs-sm)">
-          <option value="">全部项目</option>
-          ${st.projects.map(p => `<option value="${p.id}" ${String(st.projectId) === String(p.id) ? "selected" : ""}>#${p.id} ${esc(p.title || "未命名项目")}</option>`).join("")}
-        </select>`
-      : `<input data-mlf="project_id" type="number" min="1" placeholder="项目 ID" value="${esc(st.projectId)}" style="width:96px;padding:5px 8px;font-size:var(--fs-sm)">`
-  );
+  const projectPickerHtml = !isGlobal ? "" : `<div data-mlog-picker style="position:relative;display:inline-flex;align-items:center">
+    <button type="button" onclick="toggleModelLogsProjectPicker('${esc(targetId)}', event)" style="display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-width:206px;max-width:260px;height:33px;padding:5px 10px;background:var(--surface);border:1px solid ${st.projectId ? "var(--accent-line)" : "var(--line-strong)"};border-radius:var(--radius);color:${st.projectId ? "var(--accent)" : "var(--ink)"};font-size:var(--fs-sm);cursor:pointer;text-align:left">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${esc(_mlogProjectDisplayLabel(st))}</span>
+      ${st.projectId ? `<span title="清除项目筛选" onclick="event.stopPropagation();selectModelLogsProject('${esc(targetId)}','','')" style="color:var(--dim);padding:0 2px;font-size:var(--fs-sm)">×</span>` : ""}
+      <span class="muted" style="font-size:var(--fs-micro);flex-shrink:0">▾</span>
+    </button>
+    <div data-mlog-picker-pop style="display:none;position:absolute;top:calc(100% + 4px);left:0;z-index:60;width:316px;background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius-md);box-shadow:var(--shadow-lg);padding:8px">
+      <input data-mlog-picker-q type="text" placeholder="搜索项目名称或输入 ID…" value="${esc((st.picker && st.picker.q) || "")}" oninput="onModelLogsProjectSearch('${esc(targetId)}', this.value)" style="width:100%;padding:6px 10px;font-size:var(--fs-sm);margin-bottom:6px">
+      <div data-mlog-picker-list style="max-height:300px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
+      <div data-mlog-picker-foot style="display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:6px;padding-top:6px"></div>
+    </div>
+  </div>`;
 
   const quickRangeBar = isStandalone ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
     <span class="muted" style="font-size:var(--fs-meta);margin-right:2px">快捷时间：</span>
@@ -3684,7 +3875,7 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="num">${_mlogFmtDur(p.total_duration_ms)}</td>
         <td>${p.total_tokens ? fmtTokens(p.total_tokens) + " tok " : ""}${p.image_count ? p.image_count + " 张 " : ""}${p.video_seconds ? p.video_seconds + "s " : ""}${p.audio_chars ? p.audio_chars + " 字" : ""}${(!p.total_tokens && !p.image_count && !p.video_seconds && !p.audio_chars) ? "—" : ""}</td>
         <td class="muted">${fmtTime(p.last_call_at)}</td>
-        ${isStandalone ? `<td>${p.project_id != null ? `<button class="btn ghost sm" onclick="drillModelLogsProject('${esc(targetId)}', ${p.project_id})">只看此项目</button>` : `<span class="muted" style="font-size:var(--fs-micro)">全局</span>`}</td>` : ""}
+        ${isStandalone ? `<td>${p.project_id != null ? `<button class="btn ghost sm" onclick="drillModelLogsProject('${esc(targetId)}', ${p.project_id}, ${esc(JSON.stringify(p.project_title || ""))})">只看此项目</button>` : `<span class="muted" style="font-size:var(--fs-micro)">全局</span>`}</td>` : ""}
       </tr>`).join("")}
       </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">暂无按项目维度的调用记录。</div>`;
 
@@ -3705,7 +3896,7 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="muted" style="white-space:nowrap"><b>${esc(r.call_date)}</b><div style="font-size:var(--fs-micro)">${_mlogFmtHms(r.started_at)} → ${_mlogFmtHms(r.ended_at)}</div></td>
         <td class="num" style="white-space:nowrap">${_mlogFmtDur(r.duration_ms)}</td>
         ${isGlobal ? `<td style="white-space:nowrap">${r.project_id != null
-          ? `<button type="button" class="linkbtn" style="font-size:var(--fs-sm)" onclick="drillModelLogsProject('${esc(targetId)}', ${r.project_id})">#${r.project_id}</button><div class="muted" style="font-size:var(--fs-micro);max-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.project_title || "")}</div>`
+          ? `<button type="button" class="linkbtn" style="font-size:var(--fs-sm)" onclick="drillModelLogsProject('${esc(targetId)}', ${r.project_id}, ${esc(JSON.stringify(r.project_title || ""))})">#${r.project_id}</button><div class="muted" style="font-size:var(--fs-micro);max-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.project_title || "")}</div>`
           : `<span class="muted">—</span>`}</td>` : ""}
         <td><code>${esc(r.action || r.operation)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.kind)}/${esc(r.operation)}${r.episode_id ? " · E" + r.episode_id : ""}${r.shot_id ? " · S" + r.shot_id : ""}</div></td>
         <td><code>${esc(r.model)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.vendor)}</div></td>
