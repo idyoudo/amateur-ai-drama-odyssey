@@ -914,6 +914,16 @@ function pickSource(kind) {
   refreshFormatRec();
 }
 let _recipe = "";
+let _qualityTier = "hd_flagship";
+function pickQualityTier(tid) {
+  const tiers = (window._FMTS && window._FMTS.quality_tiers) || [];
+  const t = tiers.find(x => x.id === tid);
+  _qualityTier = t ? t.id : (tid || "hd_flagship");
+  const hid = $("#pf_quality_tier");
+  if (hid) hid.value = _qualityTier;
+  $$("#pf_qtier_grid .source-card").forEach(c => c.classList.toggle("on", c.dataset.qtier === _qualityTier));
+  updateCreateSummary();
+}
 function pickProductionRecipe(rid) {
   const recs = (window._FMTS && window._FMTS.production_recipes) || [];
   const rec = recs.find(r => r.id === rid);
@@ -943,6 +953,9 @@ function updateCreateSummary() {
   const recs = (window._FMTS && window._FMTS.production_recipes) || [];
   const curRec = recs.find(r => r.id === _recipe);
   set("sum_recipe", curRec ? curRec.name.split("（")[0] : "自定义自由组合");
+  const qtiers = (window._FMTS && window._FMTS.quality_tiers) || [];
+  const curQt = qtiers.find(t => t.id === _qualityTier);
+  set("sum_quality_tier", curQt ? curQt.label.replace(/（默认）/, "") : "高清顶流流水线");
   const aesEl = $("#pf_aesthetic");
   set("sum_aesthetic", aesEl && aesEl.selectedOptions[0] ? aesEl.selectedOptions[0].textContent.replace(/^审美宪章：/, "") : "—");
   const pacEl = $("#pf_pacing");
@@ -990,6 +1003,17 @@ async function refreshFormatRec() {
 }
 function projectCreateBody(platformOpts, fmts) {
   const recipes = (fmts && fmts.production_recipes) || [];
+  const qtiers = (fmts && fmts.quality_tiers) || [
+    { id: "hd_flagship", label: "高清顶流流水线（默认）", badge: "默认 · 顶流画质", tagline: "1080P 全高清 + 旗舰生图 2抽1 + 三模型混编", cost_range_zh: "约 ¥150–350 / 集（高 Token 消耗）" },
+    { id: "standard_draft", label: "标准省钱流水线", badge: "省 65% 额度", tagline: "720P 极速成片 + 百炼 Wan 3.0 单主方案", cost_range_zh: "约 ¥50–100 / 集（经济试跑）" },
+    { id: "animatic_preview", label: "零视频费动态漫预演", badge: "0 视频 Token · ¥10/集", tagline: "1080P 精修关键帧 + 真实配音 + 电影推拉微动 + 字幕", cost_range_zh: "约 ¥5–12 / 集（省 95% 额度）" },
+  ];
+  const qtierCards = qtiers.map(t => `
+    <div class="source-card ${t.id === "hd_flagship" ? "on" : ""}" data-qtier="${esc(t.id)}" onclick="pickQualityTier('${esc(t.id)}')">
+      <b>${esc(t.label)}</b>
+      <small style="color:${t.id === "hd_flagship" ? "var(--accent)" : "var(--ok)"};font-weight:500">${esc(t.badge || "")} · ${esc(t.cost_range_zh || "")}</small>
+      <small>${esc(t.tagline || "")}</small>
+    </div>`).join("");
   const aesOpts = ((fmts && fmts.aesthetic_presets) || [
     { key: "pixar_cute_3d", label: "皮克斯/追光萌系治愈电影 3D" },
     { key: "guoman_handsome_3d", label: "追光/红果爆款高颜值国漫 3D" },
@@ -1012,6 +1036,7 @@ function projectCreateBody(platformOpts, fmts) {
       <input type="hidden" name="source_type" id="pf_source_type" value="original">
       <input type="hidden" name="source_method" id="pf_source_method" value="original">
       <input type="hidden" name="production_recipe" id="pf_recipe" value="">
+      <input type="hidden" name="quality_tier" id="pf_quality_tier" value="hd_flagship">
 
       <section class="form-section">
         <div class="section-head"><span class="section-no">1</span>
@@ -1032,6 +1057,13 @@ function projectCreateBody(platformOpts, fmts) {
           <p>选择爆款方向自动联动题材、萌系/高颜值审美宪章、剪辑节奏、配乐与音画驱动，后续仍可自由覆盖</p></div></div>
         <div class="source-cards" id="pf_recipe_grid" style="grid-template-columns:repeat(auto-fill,minmax(220px,1fr))">${recipeCards}</div>
       </section>` : ""}
+
+      <section class="form-section">
+        <div class="section-head"><span class="section-no">⚡</span>
+          <div><h2>画质与模型流水线（默认高清顶流 · 可按预算随时切换）</h2>
+          <p>高清顶流档启用 1080P + 旗舰生图 2 抽 1 + 三模型混编（Token 消耗更高）；也可随时切换省钱档或零视频费动态漫预演</p></div></div>
+        <div class="source-cards" id="pf_qtier_grid" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr))">${qtierCards}</div>
+      </section>
 
       <section class="form-section">
         <div class="section-head"><span class="section-no">2</span>
@@ -1107,6 +1139,7 @@ function projectCreateBody(platformOpts, fmts) {
         <h3 id="sum_title">未命名项目</h3>
         <div class="summary-rows">
           <div><span>来源</span><b id="sum_source">原创剧本</b></div>
+          <div><span>画质流水线</span><b id="sum_quality_tier">高清顶流流水线</b></div>
           <div><span>创作母版</span><b id="sum_recipe">自定义自由组合</b></div>
           <div><span>审美宪章</span><b id="sum_aesthetic">—</b></div>
           <div><span>叙事节奏</span><b id="sum_pacing">—</b></div>
@@ -1157,13 +1190,15 @@ function wireProjectForm(pf) {
     b.platform = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : (b.platform_key || "红果漫剧");
     const initStyleKey = b.init_style_key || "";
     const recipeId = b.production_recipe || "";
+    const qualityTier = b.quality_tier || _qualityTier || "hd_flagship";
     const aesPreset = b.aesthetic_preset || "";
     const pacingKey = b.narrative_pacing || "";
     const audioMode = b.audio_mode || "";
-    delete b.init_style_key; delete b.production_recipe; delete b.aesthetic_preset;
+    delete b.init_style_key; delete b.production_recipe; delete b.quality_tier; delete b.aesthetic_preset;
     delete b.narrative_pacing; delete b.audio_mode;
     const creativeMeta = {
       style_key: initStyleKey || "guoman_3d",
+      quality_tier: qualityTier,
       ...(recipeId ? { production_recipe: recipeId } : {}),
       ...(aesPreset ? { aesthetic_preset: aesPreset } : {}),
       ...(pacingKey ? { narrative_pacing: pacingKey } : {}),
@@ -1208,6 +1243,7 @@ async function viewProjectCreate() {
   pf.addEventListener("input", updateCreateSummary);
   pf.addEventListener("change", updateCreateSummary);
   pickSource("original");
+  pickQualityTier("hd_flagship");
   if ((fmts.production_recipes || []).length) {
     pickProductionRecipe(fmts.production_recipes[0].id);
   } else {
@@ -1546,13 +1582,20 @@ function confirmRunPipeline(id) {
   );
 }
 let _autoProduceTimer = null;
-function startEpisodeAutoProduce(pid, epNo, pauseAfterAssets = false) {
+function startEpisodeAutoProduce(pid, epNo, pauseAfterAssets = false, pauseAfterAnimatic = false) {
   const title = pauseAfterAssets
-    ? `启动第 ${epNo} 集前置资产包（5% 成本锁颜值/场景/道具）？`
-    : `启动第 ${epNo} 集一键全自动制片？`;
+    ? `启动 Gate 1：第 ${epNo} 集四资产包审核（5% 成本锁颜值+试音+场景+道具）？`
+    : (pauseAfterAnimatic
+      ? `启动 Gate 2：第 ${epNo} 集零视频费动态漫预演（0 视频模型费用）？`
+      : `启动第 ${epNo} 集一键全自动制片？`);
   const desc = pauseAfterAssets
-    ? "后台将先完成：AI 剧本/连续分镜 → 商业萌系/高颜值角色定妆（A1 颜值门禁）→ 宽阔场景定景（S1-S3 门禁）→ 核心生物/道具资产图（PROP_01），然后自动暂停等你一眼确认颜值与造型，满意后再批量出视频，绝不盲烧预算。"
-    : "后台将自动串行完成：AI 剧本/连续分镜 → 角色音色与定妆/定景/核心道具资产 → 连续性门禁 → 关键帧与强动势首尾帧 → 情感配音 → Wan 3.0 音频驱动原生视频 → R3 自愈 → 字级 ASR 对齐字幕与 4 轨 MP4 成片。";
+    ? "后台将先完成：AI 剧本/连续分镜 → 商业高颜值角色定妆 + 3 秒角色试音卡 → 场景定景母图 → 核心生物/道具资产图（PROP_01），然后自动暂停等你确认样貌、声线与环境，满意后再进入下一阶段。"
+    : (pauseAfterAnimatic
+      ? "后台将生成全集关键帧与真实角色情感配音，并合成 1080P 电影推拉微动 + 词级同步字幕 + 4 轨混音的「零视频费动态漫预演（Animatic）」，0 视频大模型消耗，审完故事节奏与声画同步后再决定是否放行视频渲染！"
+      : "后台将按当前所选画质流水线自动完成：剧本/分镜 → 角色定妆与试音/场景/道具 → 关键帧 → 情感配音 → 分级视频渲染 → 闭环自愈 → 词级字幕与 4 轨 MP4 交付。");
+  const okLabel = pauseAfterAssets
+    ? "启动 Gate 1 四资产审核"
+    : (pauseAfterAnimatic ? "启动 Gate 2 零费动态漫预演" : "立即后台全自动制作");
   confirmDialog(
     title,
     desc,
@@ -1561,20 +1604,53 @@ function startEpisodeAutoProduce(pid, epNo, pauseAfterAssets = false) {
         const r = await api(`/api/dramas/${pid}/episodes/${epNo}/auto-produce`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pause_after_assets: Boolean(pauseAfterAssets) }),
+          body: JSON.stringify({
+            pause_after_assets: Boolean(pauseAfterAssets),
+            pause_after_animatic: Boolean(pauseAfterAnimatic),
+          }),
         });
-        toast(r.already_running ? "第 " + epNo + " 集制片任务已在后台运行中" : (pauseAfterAssets ? "已启动前置资产包生成，完成后将暂停等你把关颜值" : "已启动第 " + epNo + " 集全自动制片，进度条将实时自动刷新"));
+        toast(r.already_running
+          ? "第 " + epNo + " 集制片任务已在后台运行中"
+          : (pauseAfterAssets
+            ? "已启动 Gate 1 四资产与 3 秒试音包生成"
+            : (pauseAfterAnimatic ? "已启动 Gate 2 零视频费动态漫预演" : "已启动第 " + epNo + " 集全自动制片，进度条将实时刷新")));
         loadEpisodeProgress(pid, epNo);
       } catch (e) {
         toast("启动自动制片失败：" + e.message);
       }
     },
-    pauseAfterAssets ? "先出资产把关（省 95% 预算）" : "立即后台全自动制作",
+    okLabel,
     [
-      "<b>防重保护：</b>已生成的定妆照、场景/道具图、关键帧、配音和视频会自动跳过，绝不重复扣费。",
-      "<b>实时进度：</b>页面每 4 秒自动刷新完成百分比，关闭页面后台也会继续执行。",
+      "<b>防重保护：</b>已生成的定妆照、试音卡、场景/道具图、关键帧、配音和视频会自动跳过，绝不重复扣费。",
+      "<b>前置把关：</b>推荐先走「Gate 1 锁资产+听声线」→「Gate 2 看零视频费动态漫预演」→ 最后放行高清视频渲染。",
     ]
   );
+}
+async function setProjectQualityTier(pid, tierId, epNo) {
+  try {
+    const r = await api(`/api/dramas/${pid}/quality-tier`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quality_tier: tierId }),
+    });
+    toast("已切换画质流水线：" + ((r.tier && r.tier.label) || tierId), "ok");
+    _apiCache.clear();
+    loadEpisodeProgress(pid, epNo || CUR_EP || 1);
+  } catch (e) { toast("切换画质流水线失败：" + e.message, "bad"); }
+}
+async function generateEpisodeAnimatic(pid, epNo) {
+  try {
+    toast("正在合成零视频费动态漫预演（0 视频模型 Token）…", "info");
+    const r = await api(`/api/dramas/${pid}/episodes/${epNo}/animatic`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: API_LONG_TIMEOUT_MS,
+      body: JSON.stringify({ ensure_voices: true }),
+    });
+    toast(r.url ? `动态漫预演已生成（${r.duration_sec || 0} 秒 · 0 视频费）` : "动态漫预演规划完成", "ok");
+    _apiCache.clear();
+    loadEpisodeProgress(pid, epNo);
+  } catch (e) { toast("动态漫预演生成失败：" + e.message, "bad"); }
 }
 function runProgressAction(pid, epNo, stage, trigger) {
   if (trigger === "compose") return composeEpisodeMp4();
@@ -1646,21 +1722,48 @@ async function loadEpisodeProgress(pid, epNo) {
       : (ap.step === "assets_review"
         ? `<div class="ep-todo-bar ok" style="margin-bottom:8px">
              <div class="ep-todo-item">
-               <span><b>🎨 前置资产包已就绪：</b>${esc(ap.message || "请先确认角色颜值、场景开阔度与核心道具/生物造型")}</span>
-               <span style="display:flex;gap:6px">
-                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="pickStage('M3 角色')">查看角色/资产</button>
-                 <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false)">▶ 资产已满意，继续批量出片</button>
+               <span><b>🎨 Gate 1 四资产包已就绪（定妆 + 3s试音 + 场景 + 道具）：</b>${esc(ap.message || "请先确认角色颜值、3 秒试音与场景道具造型")}</span>
+               <span style="display:flex;gap:6px;flex-wrap:wrap">
+                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="pickStage('M3 角色')">查看定妆与试音</button>
+                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)">🎬 进入 Gate 2 零费动态漫预演</button>
+                 <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">▶ 直接放行视频出片</button>
                </span>
              </div>
+             ${(ap.assets_snapshot && Array.isArray(ap.assets_snapshot.characters) && ap.assets_snapshot.characters.some(c => isMediaUrl(c.voice_sample_url)))
+               ? `<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">
+                   ${ap.assets_snapshot.characters.filter(c => isMediaUrl(c.voice_sample_url)).map(c => `
+                     <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+                       <b>${esc(c.name)}</b><span class="muted">(${esc(c.voice_key || "")})</span>
+                       <audio controls preload="none" src="${esc(c.voice_sample_url)}" style="height:26px;max-width:190px"></audio>
+                     </div>`).join("")}
+                 </div>` : ""}
            </div>`
-        : (ap.status === "failed" && ap.error
-          ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+        : (ap.step === "animatic_review" || (d.animatic && isMediaUrl(d.animatic.url))
+          ? `<div class="ep-todo-bar ok" style="margin-bottom:8px">
                <div class="ep-todo-item">
-                 <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
-                 <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false)">继续补齐</button>
+                 <span><b>🎬 Gate 2 零视频费动态漫预演已就绪（0 视频模型 Token）：</b>${esc(ap.step === "animatic_review" ? (ap.message || "请预览故事节奏、配音与字幕同步") : `已生成 ${(d.animatic && d.animatic.duration_sec) || 0} 秒有声动态漫预演`)}</span>
+                 <span style="display:flex;gap:6px;flex-wrap:wrap">
+                   <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="generateEpisodeAnimatic(${pid},${epNo})">↻ 刷新动态漫</button>
+                   ${!d.is_complete ? `<button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">🚀 预演满意，放行视频渲染</button>` : ""}
+                 </span>
                </div>
+               ${isMediaUrl(ap.animatic_url || (d.animatic && d.animatic.url))
+                 ? `<div style="margin-top:8px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                     <video controls preload="metadata" src="${esc(ap.animatic_url || d.animatic.url)}" style="max-height:240px;max-width:100%;border-radius:var(--r-sm);border:1px solid var(--line)"></video>
+                     <div class="muted" style="font-size:12px;max-width:340px">
+                       <div><b>零视频费验证：</b>本预演直接使用精修关键帧 + 平滑推拉运镜 + 真实角色配音 + 词级同步字幕，<b>消耗 0 视频模型额度</b>。</div>
+                       <div style="margin-top:6px">确认剧情、角色声线、字幕对齐和画面构图都满意后，再点「放行视频渲染」即可大幅减少返工损耗。</div>
+                     </div>
+                   </div>` : ""}
              </div>`
-          : ""));
+          : (ap.status === "failed" && ap.error
+            ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+                 <div class="ep-todo-item">
+                   <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
+                   <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">继续补齐</button>
+                 </div>
+               </div>`
+            : "")));
     const todoHtml = d.is_complete
       ? `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">
@@ -1676,6 +1779,12 @@ async function loadEpisodeProgress(pid, epNo) {
           </div>`).join("")}
         </div>`;
     const curAudioMode = d.audio_mode || "first_frame_native";
+    const curQualityTier = d.quality_tier || "hd_flagship";
+    const qualityTierOpts = [
+      ["hd_flagship", "⚡ 高清顶流（默认 · 1080P/三模型/2抽1）"],
+      ["standard_draft", "💰 标准省钱（720P/单主方案 · 省65%）"],
+      ["animatic_preview", "🎬 零视频费动态漫（0 视频 Token）"],
+    ];
     const audioModeOpts = [
       ["first_frame_native", "首帧锁死 · 原生音画（连贯优先）"],
       ["first_frame_tts", "首帧锁死 · 独立童声/角色配音（可控声线）"],
@@ -1688,12 +1797,16 @@ async function loadEpisodeProgress(pid, epNo) {
           <span class="pill ${d.is_complete ? "ok" : (d.overall_pct > 0 ? "acc" : "")}">${d.overall_pct}%${d.is_complete ? " · 已全部完工" : ` · 剩 ${todos.length} 项待办`}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <select style="height:28px;font-size:12px;padding:0 8px;max-width:250px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">
+          <select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧画质与模型流水线档位（默认高清顶流）" onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
+            ${qualityTierOpts.map(([k, lbl]) => `<option value="${k}" ${curQualityTier === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+          </select>
+          <select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">
             ${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
           </select>
           <button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
-          ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true)" title="仅花 5% 成本先生成角色/场景/核心道具资产图并暂停等你把关颜值">🎨 先锁资产把关</button>` : ""}
-          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false)" title="后台持久化 Worker 自动跑完定妆/定景/核心道具/生图/配音/视频/整集MP4">⚡ 一键自动制作本集</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true,false)" title="Gate 1：仅花 5% 成本先锁定角色定妆+3秒试音+场景+道具">🎨 Gate 1 锁资产+试音</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)" title="Gate 2：零视频费合成 1080P 关键帧推拉+真实配音+字级字幕动态漫预演">🎬 Gate 2 零费动态漫</button>` : ""}
+          ${!d.is_complete && !apRunning ? `<button class="btn sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)" title="按所选画质流水线后台全自动跑完本集">⚡ 一键自动制作本集</button>` : ""}
           ${na.label && (!apRunning || na.trigger === "scroll_composed") && na.trigger !== "auto_produce" ? `<button class="btn ${d.is_complete ? "sm" : "ghost sm"}" onclick="${onNext}">${esc(na.label)}</button>` : ""}
         </div>
       </div>
@@ -3337,11 +3450,17 @@ async function renderCast() {
             ${isPlaceholder ? `<span class="pill gold" style="margin-left:6px;font-size:11px">占位角 · 可清理</span>` : ""}
             <span class="muted" style="font-size:var(--fs-sm);margin-left:8px">音色：${esc(c.voice_key || "longanlingxin")}</span></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn ghost sm" id="cvsamp_${c.id}" onclick="genCharVoiceSample(${c.id}, this.dataset.name)" data-name="${esc(c.name)}">🎙 3 秒声线试听</button>
             <button class="btn ghost sm" onclick="editCharBible(${c.id})">编辑角色圣经</button>
             <button class="btn sm" id="cport_${c.id}" onclick="genCharPortrait(${c.id}, this.dataset.name)" data-name="${esc(c.name)}">${ico("sparkle")} 生成真实定妆照</button>
             <button class="btn ghost sm" onclick="deleteCharacter(${c.id}, this.dataset.name)" data-name="${esc(c.name)}">删除</button>
           </div>
         </div>
+        ${isMediaUrl(c.voice_sample_url) ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-sm)">
+          <span class="pill ok">Gate 1 声线试音</span>
+          <audio controls preload="none" src="${esc(c.voice_sample_url)}" style="height:28px;max-width:240px"></audio>
+          <span class="muted" style="font-size:var(--fs-sm)">试音台词：「${esc(c.voice_sample_text || "")}」</span>
+        </div>` : ""}
         <div style="display:grid;grid-template-columns:180px 1fr;gap:16px;align-items:start">
           <div class="asset"><div class="thumb" style="aspect-ratio:3/4">${hasImg ? `<img src="${esc(c.portrait_url)}" alt="${esc(c.name)}" style="width:100%;height:100%;object-fit:cover">` : ico("face")}<span class="tag">${hasImg ? "定妆基准图" : "待生成"}</span></div>
             ${hasImg ? `<div class="body" style="padding:8px"><a class="btn ghost sm" href="${esc(c.portrait_url)}" target="_blank">查看高清原图</a></div>` : ""}</div>
@@ -3362,6 +3481,26 @@ async function renderCast() {
         <div class="k">理由码</div><div>pass_with_condition</div>
         <div class="k">二元清单</div><div>三视图齐备 · 五官一致 · 无真人相似风险 · 嵌入已入库</div>
       </div></div>`;
+}
+async function genCharVoiceSample(charId, charName) {
+  if (!CUR || !CUR.id) return;
+  const btn = $("#cvsamp_" + charId);
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "生成 3 秒试音中…"; }
+  try {
+    const res = await api(`/api/dramas/${CUR.id}/characters/${charId}/voice-sample`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    toast(`角色「${charName}」3 秒试音已生成（音色 ${res.voice_key || ""}）`, "ok");
+    _apiCache.clear();
+    await renderCast();
+  } catch (e) {
+    toast("声线试听生成失败：" + (e.message || e), "bad");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 async function lockVisualConstitution() {
   if (!CUR || !CUR.id) return;

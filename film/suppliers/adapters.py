@@ -673,9 +673,137 @@ class DashScopeTTSProvider:
 
 
 def is_volcengine_ark_url(api_url, model=""):
-    """判断是否使用火山方舟 Ark（Seedance 2.0/2.5）内容生成异步协议。"""
+    """判断是否使用火山方舟 Ark（Seedance 2.0/2.5、Seedream 5.0）协议。"""
     u = (api_url or "").strip().lower()
     return ("volces.com" in u) or ("volcengine.com" in u)
+
+
+def _normalize_seedream_size(raw_size):
+    """将尺寸规格归一化为火山方舟 Seedream 4.5/5.0 支持的高清 WxH（满足 2K 像素下限并严格保持纵横比）。"""
+    s = str(raw_size or "").strip().lower().replace("*", "x")
+    if s in ("2k", "4k"):
+        return s.upper()
+    if s == "9:16":
+        return "1440x2560"
+    if s == "16:9":
+        return "2560x1440"
+    if s == "1:1":
+        return "2048x2048"
+    if "x" in s:
+        parts = s.split("x", 1)
+        try:
+            w, h = int(parts[0]), int(parts[1])
+            if w > 0 and h > 0:
+                ratio = float(w) / float(h)
+                if abs(ratio - 9.0 / 16.0) < 0.05:
+                    return "1440x2560"
+                if abs(ratio - 16.0 / 9.0) < 0.05:
+                    return "2560x1440"
+                if abs(ratio - 1.0) < 0.05:
+                    return "2048x2048"
+                if ratio > 2.1:
+                    return "2880x1208"
+                # 保证至少接近 2K 像素级（Seedream 4.5/5.0 常见最低要求 >= 3686400 像素）
+                if w * h < 3686400:
+                    scale = (3686400.0 / float(w * h)) ** 0.5
+                    nw = int(round((w * scale) / 8.0)) * 8
+                    nh = int(round((h * scale) / 8.0)) * 8
+                    return "%dx%d" % (max(1024, nw), max(1024, nh))
+                return "%dx%d" % (w, h)
+        except Exception:  # noqa: BLE001
+            pass
+    return "1440x2560"
+
+
+class VolcengineSeedreamImageProvider:
+    """火山方舟 Ark Seedream 5.0 / 4.5 旗舰生图适配器（支持单/多图参考、去水印、多抽与缺额 402 快速降级）。"""
+
+    def __init__(self, api_key, api_url, model, size="1440x2560", timeout=240):
+        self.api_key, self.api_url, self.model = api_key, api_url, model
+        self.size, self.timeout = size, timeout
+
+    def submit(self, payload):
+        import httpx
+        url = _join(self.api_url, "/images/generations")
+        n_req = max(1, min(4, int(payload.get("n") or 1)))
+        norm_size = _normalize_seedream_size(payload.get("size") or self.size)
+        refs = [str(u).strip() for u in (payload.get("reference_images") or []) if str(u).strip().startswith(("http://", "https://"))][:10]
+        base_body = {
+            "model": self.model,
+            "prompt": str(payload.get("prompt") or ""),
+            "size": norm_size,
+            "response_format": "url",
+            "watermark": False,
+        }
+        if len(refs) == 1:
+            base_body["image"] = refs[0]
+        elif len(refs) >= 2:
+            base_body["image"] = refs
+
+        def _do(req_body):
+            try:
+                r = httpx.post(url, json=req_body, timeout=self.timeout,
+                               headers={"Authorization": "Bearer " + self.api_key})
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("火山方舟 Seedream 请求失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code in (403, 429) and (_is_balance_exhausted(r.text) or "setlimitexceeded" in (r.text or "").lower()):
+                raise ProviderError("火山方舟 Seedream 402/额度受限：%s" % r.text[:160], retryable=False, status_code=402)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("火山方舟 Seedream %d：%s" % (r.status_code, r.text[:120]), retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
+            if r.status_code >= 400:
+                raise ProviderError("火山方舟 Seedream %d：%s" % (r.status_code, r.text[:200]), retryable=False, status_code=r.status_code)
+            return r.json()
+
+        t0 = time.time()
+        img_urls = []
+        last_data = {}
+        for take_idx in range(n_req):
+            try:
+                try:
+                    data = _with_retry(lambda: _do(base_body), retries=2)
+                except ProviderError as e:
+                    if e.status_code == 400 and any(k in base_body for k in ("watermark", "image")):
+                        fb = dict(base_body)
+                        fb.pop("watermark", None)
+                        if isinstance(fb.get("image"), list):
+                            fb["image"] = fb["image"][0]
+                        try:
+                            data = _with_retry(lambda: _do(fb), retries=1)
+                        except ProviderError as e2:
+                            if e2.status_code == 400 and "image" in fb:
+                                fb2 = dict(fb)
+                                fb2.pop("image", None)
+                                data = _with_retry(lambda: _do(fb2), retries=1)
+                            else:
+                                raise
+                    else:
+                        raise
+            except ProviderError:
+                if img_urls:
+                    break
+                raise
+            last_data = data or {}
+            for item in (last_data.get("data") or []):
+                if isinstance(item, dict) and item.get("url"):
+                    img_urls.append(item["url"])
+        elapsed_ms = int((time.time() - t0) * 1000)
+        usage = last_data.get("usage") or {}
+        return {
+            "task_id": last_data.get("id") or "ark-seedream-ok",
+            "status": "done",
+            "url": img_urls[0] if img_urls else None,
+            "urls": img_urls,
+            "usage": usage,
+            "image_count": len(img_urls),
+            "elapsed_ms": elapsed_ms,
+            "raw": last_data,
+        }
+
+    def query(self, task_id):
+        return {"task_id": task_id, "status": "done"}
+
+    def download(self, result):
+        return {"object_key": "image/seedream_out.png", "url": result.get("url")}
 
 
 def is_kling_url(api_url, model=""):

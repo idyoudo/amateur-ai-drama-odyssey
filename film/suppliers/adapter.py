@@ -50,7 +50,11 @@ def make_adapter(kind, kind_cfg):
     if kind == "text":
         return adapters.OpenAICompatText(key, url, model)
     if kind == "image":
-        return adapters.DashScopeImageProvider(key, url, model) if is_ds else adapters.OpenAICompatImage(key, url, model)
+        if is_ds:
+            return adapters.DashScopeImageProvider(key, url, model)
+        if adapters.is_volcengine_ark_url(url, model) or ("seedream" in str(model or "").lower()):
+            return adapters.VolcengineSeedreamImageProvider(key, url, model)
+        return adapters.OpenAICompatImage(key, url, model)
     if kind == "tts":
         return adapters.DashScopeTTSProvider(key, url, model) if is_ds else adapters.OpenAICompatTTS(key, url, model)
     if kind == "video":

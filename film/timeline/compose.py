@@ -844,6 +844,9 @@ def compose_episode_mp4(
     target_width=None,
     target_height=None,
     target_lufs=-16.0,
+    crf=17,
+    preset="medium",
+    enable_unsharp=True,
 ):
     """电影级四轨混音 + 帧/采样零漂移锁定 + 语音频带停顿字幕 + 广播响度合成单集 MP4。"""
     if not ffmpeg_available():
@@ -1015,9 +1018,10 @@ def compose_episode_mp4(
                 "fps=%d" % int(fps),
                 "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h),
                 "crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h),
-                "unsharp=3:3:0.35:3:3:0.0",
-                "setsar=1",
             ]
+            if enable_unsharp:
+                vf_parts.append("unsharp=3:3:0.35:3:3:0.0")
+            vf_parts.append("setsar=1")
             if enable_color_grade:
                 # 仅显式闪回或显式指定 grade_preset 时应用风格化调色，禁止按单镜 bgm_mood 在同场景内乱跳青绿/橙黄破坏日照一致！
                 g_key = "flashback_desat" if clip.get("is_flashback") else str(clip.get("grade_preset") or "").strip()
@@ -1102,7 +1106,7 @@ def compose_episode_mp4(
                 "-vf", vf_str,
                 "-frames:v", str(n_frames),
                 "-an",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+                "-c:v", "libx264", "-preset", str(preset or "medium"), "-crf", str(int(crf if crf is not None else 17)),
                 "-bf", "0", "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
                 seg_v,
             ]
@@ -1251,6 +1255,152 @@ def compose_episode_mp4(
         "segment_durations": [m["out_dur"] for m in segments_meta],
         "subtitle_cues": global_sub_cues,
     }
+
+
+def build_animatic_motion_filter(move, width, height, n_frames, fps=24):
+    """V3.0 零视频费动态漫（Animatic / Story Reel）平滑 Ken Burns 运镜滤镜。
+
+    采用 2x 超采样底图 + 逐帧线性 zoompan，杜绝 1 像素抖动与裁切黑边。
+    """
+    w = max(2, int(width) - (int(width) % 2))
+    h = max(2, int(height) - (int(height) % 2))
+    nf = max(2, int(n_frames))
+    denom = max(1, nf - 1)
+    fps_i = max(12, int(fps))
+    mv = str(move or "固定").strip()
+    pre = (
+        "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25"
+    ) % (w * 2, h * 2, w * 2, h * 2)
+    if any(k in mv for k in ("急推", "推", "zoom_in", "push")):
+        zp = "zoompan=z='1+0.09*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    elif any(k in mv for k in ("拉", "zoom_out", "pull")):
+        zp = "zoompan=z='1.09-0.09*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    elif any(k in mv for k in ("左摇", "pan_left")):
+        zp = "zoompan=z='1.08':x='(iw-iw/zoom)*(1-on/%d)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    elif any(k in mv for k in ("摇", "移", "跟", "pan", "track")):
+        zp = "zoompan=z='1.08':x='(iw-iw/zoom)*(on/%d)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    elif any(k in mv for k in ("上移", "仰", "tilt_up")):
+        zp = "zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/%d)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    elif any(k in mv for k in ("下移", "俯", "tilt_down")):
+        zp = "zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(on/%d)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    else:
+        zp = "zoompan=z='1+0.035*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
+    return "%s,%s,setsar=1,format=yuv420p" % (pre, zp)
+
+
+def compose_animatic_mp4(
+    clips,
+    out_path,
+    burn_subtitles=True,
+    mix_voice=True,
+    enable_bgm=True,
+    enable_ambience=True,
+    enable_sfx=True,
+    enable_color_grade=True,
+    fps=24,
+    target_width=1080,
+    target_height=1920,
+    target_lufs=-16.0,
+    crf=18,
+    preset="medium",
+    enable_unsharp=True,
+):
+    """V3.0 Gate 2 零视频费动态漫（Animatic）合成器。
+
+    不消耗任何视频大模型 Token：将静态关键帧按镜头 `move` 转为 24fps 平滑推拉微动 MP4，
+    然后复用 `compose_episode_mp4` 的全部四轨混音、词级 ASR 字幕、声画对齐与响度限幅链路。
+    """
+    if not ffmpeg_available():
+        raise RuntimeError("当前环境未安装 ffmpeg/ffprobe，无法生成动态漫预演 MP4")
+    valid = [
+        c for c in (clips or [])
+        if (c.get("image_path") and os.path.isfile(c["image_path"]))
+        or (c.get("video_path") and os.path.isfile(c["video_path"]))
+    ]
+    if not valid:
+        raise ValueError("本集没有可用的本地关键帧图片文件，无法生成动态漫预演")
+
+    w = max(2, int(target_width or 1080))
+    h = max(2, int(target_height or 1920))
+    w -= w % 2
+    h -= h % 2
+    fps_i = max(12, int(fps or 24))
+
+    with tempfile.TemporaryDirectory(prefix="aado_animatic_") as tmpdir:
+        motion_clips = []
+        for idx, clip in enumerate(valid):
+            img_path = clip.get("image_path")
+            vpath_existing = clip.get("video_path")
+            apath = clip.get("voice_path") if mix_voice else None
+            if apath and not os.path.isfile(apath):
+                apath = None
+
+            voice_dur = 0.0
+            if apath:
+                try:
+                    voice_dur = _probe_media(apath)["duration"]
+                except Exception:  # noqa: BLE001
+                    voice_dur = 0.0
+
+            target_ms = clip.get("duration_target_ms")
+            if voice_dur > 0.25:
+                clip_dur = max(2.2, min(7.8, voice_dur + 0.55))
+            elif target_ms:
+                clip_dur = max(1.8, min(5.0, float(target_ms) / 1000.0))
+            else:
+                clip_dur = 3.2 if str(clip.get("dialogue") or "").strip() else 2.4
+
+            n_frames = max(int(round(1.6 * float(fps_i))), int(round(clip_dur * float(fps_i))))
+            clip_dur_exact = round(float(n_frames) / float(fps_i), 4)
+
+            if img_path and os.path.isfile(img_path):
+                seg_mp4 = os.path.join(tmpdir, "anim_%04d.mp4" % idx)
+                vf = build_animatic_motion_filter(clip.get("move"), w, h, n_frames, fps=fps_i)
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-loop", "1", "-i", img_path,
+                    "-vf", vf,
+                    "-frames:v", str(n_frames),
+                    "-an",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+                    "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
+                    seg_mp4,
+                ]
+                pr = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if pr.returncode != 0:
+                    raise RuntimeError("动态漫镜头 %s 推拉渲染失败：%s" % (clip.get("shot_no") or (idx + 1), (pr.stderr or "")[:260]))
+                mc = dict(clip)
+                mc["video_path"] = seg_mp4
+                mc["audio_driven"] = True
+                mc["use_native_audio"] = False
+                mc["duration_target_ms"] = int(round(clip_dur_exact * 1000))
+                motion_clips.append(mc)
+            elif vpath_existing and os.path.isfile(vpath_existing):
+                motion_clips.append(dict(clip))
+
+        res = compose_episode_mp4(
+            motion_clips,
+            out_path,
+            burn_subtitles=burn_subtitles,
+            mix_voice=mix_voice,
+            enable_bgm=enable_bgm,
+            enable_ambience=enable_ambience,
+            enable_sfx=enable_sfx,
+            enable_color_grade=enable_color_grade,
+            keep_raw_audio=False,
+            fps=fps_i,
+            target_width=w,
+            target_height=h,
+            target_lufs=target_lufs,
+            crf=crf,
+            preset=preset,
+            enable_unsharp=enable_unsharp,
+        )
+        res["mode"] = "animatic_preview"
+        res["video_tokens_used"] = 0
+        res["animatic_clips"] = len(motion_clips)
+        return res
 
 
 def probe_episode_qc(mp4_path: str) -> dict:
