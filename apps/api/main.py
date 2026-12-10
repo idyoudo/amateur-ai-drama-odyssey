@@ -3357,9 +3357,11 @@ def gen_shot_video(shot_id: int, body: dict = None):
             _proj_props_v,
         )
         _prop_kinetic_hint = ""
+        _routed_vnd = str(route_res.get("vendor") or "")
         if _sh_matched_props:
             _p0 = _sh_matched_props[0]
-            if audio_mode == "tts_r2v" and (sh.dialogue or "").strip() and _p0.get("image_key") and media_cache.is_media_url(_p0["image_key"]):
+            _want_prop_ref = (_routed_vnd in ("kling", "seedance")) or (audio_mode == "tts_r2v" and bool((sh.dialogue or "").strip()))
+            if _want_prop_ref and _p0.get("image_key") and media_cache.is_media_url(_p0["image_key"]):
                 _p0_res = media_cache.resolve_for_provider(_p0["image_key"])
                 if _p0_res not in refs:
                     refs.append(_p0_res)
@@ -3404,12 +3406,18 @@ def gen_shot_video(shot_id: int, body: dict = None):
         )
         if real_mode:
             has_dlg_v = bool((sh.dialogue or "").strip())
-            is_wan3_v = str(vid_cfg.get("model") or "").lower().startswith("wan3")
-            # Wan 3.0 官方支持 duration=2..30；对白镜紧贴实测 TTS+0.5s 请求 3..8s（告别硬凑 5s 导致的 3 秒空窗串词废话！）
-            if is_wan3_v:
-                min_d = 3
-                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 3.0)
+            _vid_m_low = str(vid_cfg.get("model") or "").lower()
+            is_wan3_v = _vid_m_low.startswith("wan3")
+            is_kling4_v = ("kling-4" in _vid_m_low) or ("kling-v4" in _vid_m_low) or ("kling-video-v4" in _vid_m_low)
+            is_seedance25_v = ("seedance" in _vid_m_low)
+            # 按实测配音时长紧贴请求秒数（Wan 3.0 & Kling 4.0: 3..8s；Seedance 2.5: 4..8s；其他: 5..10s），省 Token 且消灭静音空窗
+            if is_wan3_v or is_kling4_v:
+                min_d = 3 if is_wan3_v else 4
+                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0 if is_kling4_v else 3.0)
                 dur = min(max(int(_math.ceil(tight_sec)), min_d), 8)
+            elif is_seedance25_v:
+                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0)
+                dur = min(max(int(_math.ceil(tight_sec)), 4), 8)
             else:
                 dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
             aspec_v = _project_aspect_spec(p_row)
@@ -3426,7 +3434,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 "prompt_extend": False,
                 "is_kinetic": bool(cont.get("is_kinetic")),
             }
-            # 静音/无对白镜头显式关闭模型原生音频（audio=False），彻底根除 Wan 3.0 在空镜/结尾镜自言自语乱码声！
+            # 静音/无对白镜头显式关闭模型原生音频（audio=False），彻底根除模型在空镜/结尾镜自言自语乱码声！
             if not has_dlg_v:
                 submit_payload["audio"] = False
             if body.get("last_frame_url") and media_cache.is_media_url(body.get("last_frame_url")):
@@ -3435,10 +3443,30 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 submit_payload["last_frame_url"] = media_cache.resolve_for_provider(cont.get("last_frame_key"))
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
+            _spec_fb_reason = ""
             try:
                 sub = vid_ad.submit(submit_payload)
             except Exception as e:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
+                # 仅在专精路由遇确定性 4xx 拒单（零扣费，如额度不足/参数拒收）时自动降级回主方案，网络超时绝不重复提交防双扣！
+                _emsg = str(e)
+                _is_det_reject = any(code in _emsg for code in (" 400", " 401", " 402", " 403", " 404", " 422"))
+                _base_vid_cfg = _project_model_config(sh.project_id).get("video", {})
+                if route_res.get("routed") and _is_det_reject and _base_vid_cfg.get("model") and _base_vid_cfg.get("api_key"):
+                    _fb_ad = sup_adapter.make_adapter("video", _base_vid_cfg)
+                    if not isinstance(_fb_ad, sup_adapter.MockProvider):
+                        try:
+                            sub = _fb_ad.submit(submit_payload)
+                            _spec_fb_reason = "专精方案拒单已自动降级主方案：%s" % _emsg[:120]
+                            vid_cfg = _base_vid_cfg
+                            route_res = dict(route_res, profile_id=_base_vid_cfg.get("profile_id"),
+                                             profile_name=_base_vid_cfg.get("profile_name") or "主方案降级",
+                                             fallback=True)
+                        except Exception as e2:  # noqa: BLE001
+                            raise HTTPException(status_code=502, detail="单镜视频提交失败（专精:%s；降级:%s）" % (_emsg[:120], str(e2)[:120]))
+                    else:
+                        raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
+                else:
+                    raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
             import time as _time
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
@@ -3453,7 +3481,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
             cont["audio_mode"] = audio_mode
             cont["audio_driven"] = bool(sub.get("audio_driven"))
             cont["use_native_audio"] = bool(sub.get("native_audio"))
-            cont["video_fallback_reason"] = sub.get("fallback_reason") or ""
+            cont["video_fallback_reason"] = _spec_fb_reason or sub.get("fallback_reason") or ""
             cont["usage_logged"] = False
             cont.pop("video_error", None)
             cont.pop("video_url", None)
@@ -3495,8 +3523,11 @@ def refresh_shot_video(shot_id: int):
                     "video_url": cont.get("video_url")}
         poll_cfg = _project_model_config(sh.project_id).get("video", {})
         vpid = cont.get("video_profile_id")
-        if vpid:
-            prof = _profiles_raw_map().get(vpid)
+        if vpid not in (None, "", 0):
+            try:
+                prof = _profiles_raw_map().get(int(vpid))
+            except (TypeError, ValueError):
+                prof = None
             if prof:
                 pv = sup_config.resolve_profile_config(prof).get("video")
                 if pv and sup_config.is_configured(pv):
@@ -3655,8 +3686,9 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                 sh.status = "已生成"
             s.commit()
 
-        # 第 3 步：用新关键帧与安全提示词立即重提交视频（保持 ratio/prompt_extend/audio_mode 护栏一致）
-        vid_cfg = proj_cfg.get("video", {})
+        # 第 3 步：用新关键帧与安全提示词立即重提交视频（遵循同一套混编路由与 video_profile_id 记录，防跨厂商轮询错位）
+        sr_route = _resolve_shot_video_cfg(sh, explicit_profile_id=body.get("profile_id"))
+        vid_cfg = sr_route["video_cfg"]
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_vid = not isinstance(vid_ad, sup_adapter.MockProvider)
         if regen_vid:
@@ -3667,7 +3699,7 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
             )
             if real_vid:
                 refs = [media_cache.resolve_for_provider(sh.image_key)] if media_cache.is_media_url(sh.image_key) else []
-                dur = min(max(int(body.get("duration") or sh.duration or 5), 5), 10)
+                dur = min(max(int(body.get("duration") or sh.duration or 5), 4), 10)
                 vpayload = {
                     "prompt": safe_prompt,
                     "negative_prompt": _DEFAULT_NEG_PROMPT,
@@ -3678,7 +3710,10 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                     "resolution": "720P",
                     "audio_mode": sr_audio_mode,
                     "prompt_extend": False,
+                    "is_kinetic": bool(cont.get("is_kinetic")),
                 }
+                if not (sh.dialogue or "").strip():
+                    vpayload["audio"] = False
                 if sr_audio_mode == "tts_r2v" and (sh.dialogue or "").strip():
                     drv_u = _resolve_public_audio_url(cont)
                     if drv_u:
@@ -3688,12 +3723,16 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                 except Exception as e:  # noqa: BLE001
                     emsg = str(e)
                     if "Arrearage" in emsg or "overdue" in emsg.lower():
-                        raise HTTPException(status_code=402, detail="百炼账号余额/套餐额度不足（Arrearage）。安全提示词与新关键帧已保存，充值后即可提交视频。")
+                        raise HTTPException(status_code=402, detail="供应商账号余额/套餐额度不足（Arrearage）。安全提示词与新关键帧已保存，充值后即可提交视频。")
                     raise HTTPException(status_code=502, detail="防撞脸重提交视频失败：%s" % emsg)
                 import time as _time
                 cont["video_task_id"] = vsub.get("task_id")
                 cont["video_status"] = "生成中"
                 cont["video_model"] = vid_cfg.get("model") or ""
+                cont["video_profile_id"] = sr_route.get("profile_id")
+                cont["video_profile_name"] = sr_route.get("profile_name") or ""
+                cont["routed_tier"] = sr_route.get("tier") or "standard"
+                cont["routed_reason"] = sr_route.get("reason") or ""
                 cont["video_duration_req"] = dur
                 cont["video_submitted_at"] = _time.time()
                 cont["audio_mode"] = sr_audio_mode

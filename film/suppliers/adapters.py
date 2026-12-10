@@ -716,15 +716,18 @@ class VolcengineSeedanceProvider:
         url = _join(self.api_url, "/contents/generations/tasks")
         content = [{"type": "text", "text": str(payload.get("prompt") or "")}]
         refs_sd = [r for r in (payload.get("reference_images") or []) if r][:10]
-        for idx, ref in enumerate(refs_sd):
-            item = {"type": "image_url", "image_url": {"url": ref}}
-            if idx == 0:
-                item["role"] = "first_frame"
-            else:
-                item["role"] = "reference_image"
-            content.append(item)
-        if payload.get("last_frame_url"):
-            content.append({"type": "image_url", "image_url": {"url": str(payload["last_frame_url"])}, "role": "last_frame"})
+        last_f = str(payload.get("last_frame_url") or "").strip()
+        # 火山方舟 Seedance 2.5 实测硬约束：first_frame/last_frame 严禁与 reference_image 混传（否则 400 InvalidParameter）
+        # - 多图参考（>=2 张图，如首帧+角色/核心道具）→ 全部用 role="reference_image" 走原生 r2v 模式
+        # - 单图 + 尾帧 → first_frame + last_frame 走原生 flf2v 模式
+        # - 单图无尾帧 → first_frame 走原生 i2v 模式
+        if len(refs_sd) >= 2:
+            for ref in refs_sd:
+                content.append({"type": "image_url", "image_url": {"url": ref}, "role": "reference_image"})
+        elif len(refs_sd) == 1:
+            content.append({"type": "image_url", "image_url": {"url": refs_sd[0]}, "role": "first_frame"})
+            if last_f:
+                content.append({"type": "image_url", "image_url": {"url": last_f}, "role": "last_frame"})
         body = {"model": self.model, "content": content}
         if payload.get("duration"):
             body["duration"] = max(4, min(30, int(payload["duration"])))
@@ -878,10 +881,14 @@ class KlingVideoProvider:
                 settings["sound"] = "off"
             body = {
                 "model": self.model,
-                "contents": contents,
                 "settings": settings,
                 "options": {"watermark_info": {"enabled": False}},
             }
+            # 实测 /text-to-video/kling-4.0 要求顶层 prompt 字段；/image-to-video 与 /omni-video 要求 contents 数组
+            if is_omni or is_i2v:
+                body["contents"] = contents
+            else:
+                body["prompt"] = prompt_txt
             if payload.get("negative_prompt"):
                 body["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
 

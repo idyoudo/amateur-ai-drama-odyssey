@@ -268,6 +268,17 @@ def main():
               and kl_res.get("native_audio") is False,
               str((mk_kl.call_args[0][0], kl_sent, kl_res)))
 
+    with mock.patch("httpx.post", return_value=_MockHttp({"data": {"id": "k4-t2v-1"}})) as mk_k4t:
+        k4_t = k4.submit({"prompt": "夕阳下的宽阔河面与垂柳", "duration": 5, "aspect_ratio": "9:16", "audio": False})
+        k4t_url = mk_k4t.call_args[0][0]
+        k4t_sent = mk_k4t.call_args[1]["json"]
+        check("Kling 4.0 文生视频走 /text-to-video/kling-4.0 并传顶层 prompt（非 contents）",
+              k4t_url == "https://api-beijing.klingai.com/text-to-video/kling-4.0"
+              and k4t_sent.get("prompt") == "夕阳下的宽阔河面与垂柳"
+              and "contents" not in k4t_sent
+              and k4_t.get("task_id") == "v4:k4-t2v-1",
+              str((k4t_url, k4t_sent)))
+
     with mock.patch("httpx.post", return_value=_MockHttp({"id": "sd-1"})) as mk_sd:
         sd = sup_adapters.VolcengineSeedanceProvider("sk-s", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedance-2-5-260628")
         sd_res = sd.submit({
@@ -278,13 +289,24 @@ def main():
         })
         sd_sent = mk_sd.call_args[1]["json"]
         roles = [c.get("role") for c in (sd_sent.get("content") or []) if c.get("type") == "image_url"]
-        check("Seedance 2.5 最新协议(多参考图+去水印+720p+tts_r2v防串音)",
-              roles == ["first_frame", "reference_image", "reference_image", "last_frame"]
+        check("Seedance 2.5 多图 r2v 严禁混传 first/last_frame（全为 reference_image + 去水印 + 720p + tts_r2v 静音）",
+              roles == ["reference_image", "reference_image", "reference_image"]
               and sd_sent.get("watermark") is False
               and sd_sent.get("resolution") == "720p"
               and sd_sent.get("generate_audio") is False
               and sd_res.get("native_audio") is False,
               str((roles, sd_sent, sd_res)))
+
+    with mock.patch("httpx.post", return_value=_MockHttp({"id": "sd-flf"})) as mk_sd2:
+        sd.submit({
+            "prompt": "大鲤鱼从水面跃出",
+            "reference_images": ["https://a/1.png"],
+            "last_frame_url": "https://a/end.png",
+            "audio": False,
+        })
+        roles2 = [c.get("role") for c in (mk_sd2.call_args[1]["json"].get("content") or []) if c.get("type") == "image_url"]
+        check("Seedance 2.5 单图+尾帧走原生 flf2v（first_frame + last_frame）",
+              roles2 == ["first_frame", "last_frame"], str(roles2))
 
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:
