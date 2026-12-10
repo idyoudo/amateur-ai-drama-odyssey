@@ -732,7 +732,9 @@ class VolcengineSeedanceProvider:
         if payload.get("duration"):
             body["duration"] = max(4, min(30, int(payload["duration"])))
         ar_sd = payload.get("aspect_ratio") or payload.get("ratio")
-        if ar_sd:
+        # 火山方舟 Seedance 2.5 实测约束：i2v/flf2v（单图 first_frame / 首尾帧）禁止传 ratio（自动跟随首帧画幅，传 ratio 会 400 InvalidParameter.TaskTypeConstraint）；
+        # 仅 t2v（0 图）或多图 r2v（>=2 张 reference_image）传递 ratio。
+        if ar_sd and len(refs_sd) != 1:
             body["ratio"] = str(ar_sd)
         res_sd = str(payload.get("resolution") or "720p").strip().lower()
         if res_sd in ("480p", "720p", "1080p", "4k"):
@@ -763,10 +765,11 @@ class VolcengineSeedanceProvider:
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            if "400" in str(e) and any(k in body for k in ("generate_audio", "watermark", "resolution")):
+            if "400" in str(e) and any(k in body for k in ("generate_audio", "watermark", "resolution", "ratio")):
                 fb = dict(body)
                 fb.pop("watermark", None)
                 fb.pop("resolution", None)
+                fb.pop("ratio", None)
                 if fb.get("generate_audio"):
                     fb.pop("generate_audio", None)
                     native_audio_ok = False

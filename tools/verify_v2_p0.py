@@ -318,11 +318,14 @@ def main():
             "prompt": "大鲤鱼从水面跃出",
             "reference_images": ["https://a/1.png"],
             "last_frame_url": "https://a/end.png",
+            "ratio": "16:9",
+            "aspect_ratio": "16:9",
             "audio": False,
         })
-        roles2 = [c.get("role") for c in (mk_sd2.call_args[1]["json"].get("content") or []) if c.get("type") == "image_url"]
-        check("Seedance 2.5 单图+尾帧走原生 flf2v（first_frame + last_frame）",
-              roles2 == ["first_frame", "last_frame"], str(roles2))
+        sd2_sent = mk_sd2.call_args[1]["json"]
+        roles2 = [c.get("role") for c in (sd2_sent.get("content") or []) if c.get("type") == "image_url"]
+        check("Seedance 2.5 单图+尾帧走原生 flf2v 且不传 ratio 防 400 TaskTypeConstraint",
+              roles2 == ["first_frame", "last_frame"] and ("ratio" not in sd2_sent), str((roles2, sd2_sent)))
 
     # 10) 2.39:1 宽银幕项目：生图/视频画幅口径统一为 16:9（合成再居中裁切 1280x536），防 Tier-1 画幅门禁误杀与 Kling 4.0 21:9 报错
     class _FakeScopeProj:
