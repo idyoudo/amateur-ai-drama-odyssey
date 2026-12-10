@@ -18,7 +18,7 @@ SHOT_ROUTING_TIERS = (
     {
         "id": "action",
         "label": "大动作物理 / 活体爆发",
-        "recommend": "可灵 Kling 3.0",
+        "recommend": "可灵 Kling 4.0（向下兼容 3.0）",
         "desc": "跃水甩尾、推搡、追逐、打斗、撞击、跟拍/环绕大运动镜头；需要强物理受力不穿模。",
     },
     {
@@ -99,7 +99,7 @@ def classify_shot_tier(shot):
     action_text = (prompt + " " + str(cont.get("physical_beat") or "") + " " + str(cont.get("visual_action") or "")).lower()
     move = str(shot.get("move") or "")
     if bool(cont.get("is_kinetic")) or any(kw in action_text for kw in _ACTION_KEYWORDS) or any(mv in move for mv in _ACTION_MOVES):
-        return "action", "含高动量物理/活体爆发动作（推荐 Kling 3.0）"
+        return "action", "含高动量物理/活体爆发动作（推荐 Kling 4.0）"
     chars = [c for c in (shot.get("characters") or []) if str(c or "").strip()]
     matched_props = [p for p in (cont.get("matched_props") or []) if str(p or "").strip()]
     if len(chars) >= 2 or (len(chars) >= 1 and len(matched_props) >= 1):

@@ -1106,7 +1106,14 @@ def test_model_profile(profile_id: int):
         probe_url = g_base + "/models"
         headers = {"x-goog-api-key": key}
     elif _admod.is_kling_url(base_url):
-        probe_url = base_url.rstrip("/") + "/videos/text2video?pageNum=1&pageSize=1"
+        k_vid = str(models.get("video") or "").lower()
+        k_base = base_url.rstrip("/")
+        if ("kling-4" in k_vid or "kling-v4" in k_vid or "kling-video-v4" in k_vid) or (not k_base.lower().endswith("/v1")):
+            if k_base.lower().endswith("/v1"):
+                k_base = k_base[:-3]
+            probe_url = k_base + "/tasks?task_ids=0"
+        else:
+            probe_url = k_base + "/videos/text2video?pageNum=1&pageSize=1"
         headers = {"Authorization": "Bearer " + _admod._make_kling_jwt(key)}
     elif _admod.is_vidu_url(base_url):
         probe_url = base_url.rstrip("/") + "/tasks/0/creations"
@@ -1120,8 +1127,8 @@ def test_model_profile(profile_id: int):
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "status_code": 0, "elapsed_ms": int((_time.time() - t0) * 1000),
                 "probe_url": probe_url, "detail": "网络不可达：%s" % str(e)[:180]}
-    # Vidu 无公开 /models 列表接口，404 表示鉴权已通过只是测试任务号不存在；401/403 才表示 Key 无效
-    if r.status_code == 200 or (_admod.is_vidu_url(base_url) and r.status_code == 404):
+    # Vidu / Kling 4.0 无公开 /models 列表接口，404 表示鉴权已通过只是测试任务号不存在；401/403 才表示 Key 无效
+    if r.status_code == 200 or ((_admod.is_vidu_url(base_url) or _admod.is_kling_url(base_url)) and r.status_code == 404):
         avail_ids = set()
         try:
             body = r.json()

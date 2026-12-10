@@ -727,10 +727,14 @@ class VolcengineSeedanceProvider:
             content.append({"type": "image_url", "image_url": {"url": str(payload["last_frame_url"])}, "role": "last_frame"})
         body = {"model": self.model, "content": content}
         if payload.get("duration"):
-            body["duration"] = max(4, min(12, int(payload["duration"])))
+            body["duration"] = max(4, min(30, int(payload["duration"])))
         ar_sd = payload.get("aspect_ratio") or payload.get("ratio")
         if ar_sd:
             body["ratio"] = str(ar_sd)
+        res_sd = str(payload.get("resolution") or "720p").strip().lower()
+        if res_sd in ("480p", "720p", "1080p", "4k"):
+            body["resolution"] = res_sd
+        body["watermark"] = False
         # 静音镜或 tts_r2v 锁音色模式下关闭模型自带配音，防止跨模型随机音色污染锁定的角色声线
         silent_or_tts_lock = (payload.get("audio") is False) or (
             str(payload.get("audio_mode") or "") == "tts_r2v" and bool(payload.get("audio_url"))
@@ -756,11 +760,14 @@ class VolcengineSeedanceProvider:
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            if "400" in str(e) and body.get("generate_audio"):
+            if "400" in str(e) and any(k in body for k in ("generate_audio", "watermark", "resolution")):
                 fb = dict(body)
-                fb.pop("generate_audio", None)
+                fb.pop("watermark", None)
+                fb.pop("resolution", None)
+                if fb.get("generate_audio"):
+                    fb.pop("generate_audio", None)
+                    native_audio_ok = False
                 data = _with_retry(lambda: _do(fb), retries=1)
-                native_audio_ok = False
             else:
                 raise
         tid = data.get("id") or data.get("task_id")
@@ -800,7 +807,7 @@ class VolcengineSeedanceProvider:
 
 
 class KlingVideoProvider:
-    """可灵 Kling 3.0 官方异步视频生成（支持图生/文生、AK:SK 自动签 JWT 或 Bearer Token）。"""
+    """可灵 Kling 4.0 / 3.0 官方异步视频生成（双协议自适应：Kling 4.0 新版 contents+omni/i2v 协议 & Kling 3.0 v1 协议；AK:SK 自动签 JWT 或 Bearer Token）。"""
 
     def __init__(self, api_key, api_url, model, poll_sec=10, max_polls=90, timeout=60):
         self.api_key, self.api_url, self.model = api_key, api_url, model
@@ -809,13 +816,113 @@ class KlingVideoProvider:
     def _auth_header(self):
         return {"Authorization": "Bearer " + _make_kling_jwt(self.api_key)}
 
+    def _is_kling4(self):
+        m = str(self.model or "").strip().lower()
+        return ("kling-4" in m) or ("kling-v4" in m) or ("kling-video-v4" in m)
+
+    def _v4_root(self):
+        u = str(self.api_url or "").strip().rstrip("/")
+        if u.lower().endswith("/v1"):
+            u = u[:-3]
+        return u
+
+    def _v1_root(self):
+        u = str(self.api_url or "").strip().rstrip("/")
+        if not u.lower().endswith("/v1"):
+            u = u + "/v1"
+        return u
+
     def submit(self, payload):
         import httpx
         refs = [r for r in (payload.get("reference_images") or []) if r]
+        dur = int(payload.get("duration") or 5)
+        silent_or_tts_lock = (payload.get("audio") is False) or (
+            str(payload.get("audio_mode") or "") == "tts_r2v" and bool(payload.get("audio_url"))
+        )
+
+        # ---- 1) Kling 4.0 新协议（POST /omni-video/kling-4.0 或 /image-to-video/kling-4.0，轮询 GET /tasks?task_ids=） ----
+        if self._is_kling4():
+            is_omni = len(refs) >= 2
+            is_i2v = len(refs) == 1
+            model_slug = "kling-4.0-flash" if "flash" in str(self.model or "").lower() else "kling-4.0"
+            if is_omni:
+                path = "/omni-video/%s" % model_slug
+            elif is_i2v:
+                path = "/image-to-video/%s" % model_slug
+            else:
+                path = "/text-to-video/%s" % model_slug
+            url = _join(self._v4_root(), path)
+            contents = []
+            if refs:
+                contents.append({"type": "first_frame", "url": refs[0], "id": "frame_1"})
+                for idx, ref_u in enumerate(refs[1:8], start=1):
+                    contents.append({"type": "refer_image", "url": ref_u, "id": "image_%d" % idx})
+            if payload.get("last_frame_url"):
+                contents.append({"type": "last_frame", "url": str(payload["last_frame_url"]), "id": "frame_end"})
+            prompt_txt = str(payload.get("prompt") or "")
+            if is_omni and "@image_1" not in prompt_txt:
+                ref_tags = " ".join("@image_%d" % i for i in range(1, len(refs[:8])))
+                prompt_txt = ("保持 @frame_1 首帧构图与 %s 主体道具一致，" % ref_tags) + prompt_txt
+            contents.append({"type": "prompt", "text": prompt_txt})
+            ar_kl = str(payload.get("aspect_ratio") or payload.get("ratio") or "adaptive")
+            res_kl = str(payload.get("resolution") or "1080p").strip().lower()
+            if res_kl not in ("720p", "1080p", "4k"):
+                res_kl = "1080p"
+            settings = {
+                "resolution": res_kl,
+                "aspect_ratio": ar_kl,
+                "duration": max(3, min(30, dur)),
+                "hdr": "sdr",
+            }
+            if silent_or_tts_lock:
+                settings["sound"] = "off"
+            body = {
+                "model": self.model,
+                "contents": contents,
+                "settings": settings,
+                "options": {"watermark_info": {"enabled": False}},
+            }
+            if payload.get("negative_prompt"):
+                body["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
+
+            def _do_v4(req_body):
+                try:
+                    r = httpx.post(url, json=req_body, timeout=self.timeout, headers=self._auth_header())
+                except Exception as e:  # noqa: BLE001
+                    raise ProviderError("可灵 Kling 4.0 提交失败：%s" % e, retryable=_is_connect_only_exc(e))
+                if r.status_code >= 500 or r.status_code == 429:
+                    raise ProviderError("可灵 Kling 4.0 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+                if r.status_code >= 400:
+                    raise ProviderError("可灵 Kling 4.0 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
+                return r.json()
+
+            try:
+                data = _with_retry(lambda: _do_v4(body), retries=2)
+            except ProviderError as e:
+                if "400" in str(e) and (body.get("negative_prompt") or "sound" in settings):
+                    fb = dict(body)
+                    fb.pop("negative_prompt", None)
+                    fb_s = dict(settings)
+                    fb_s.pop("sound", None)
+                    fb["settings"] = fb_s
+                    data = _with_retry(lambda: _do_v4(fb), retries=1)
+                else:
+                    raise
+            inner = data.get("data") or {}
+            raw_id = inner.get("id") or inner.get("task_id") or data.get("id") or data.get("task_id")
+            if not raw_id:
+                raise ProviderError("可灵 Kling 4.0 未返回 task_id", retryable=False)
+            return {
+                "task_id": "v4:" + str(raw_id),
+                "status": "submitted",
+                "audio_driven": False,
+                "native_audio": (not silent_or_tts_lock),
+            }
+
+        # ---- 2) Kling 3.0 兼容协议（POST /v1/videos/image2video 或 /v1/videos/text2video） ----
         is_i2v = bool(refs)
         path = "/videos/image2video" if is_i2v else "/videos/text2video"
-        url = _join(self.api_url, path)
-        dur = int(payload.get("duration") or 5)
+        url = _join(self._v1_root(), path)
         body = {
             "model_name": self.model,
             "prompt": str(payload.get("prompt") or ""),
@@ -824,9 +931,6 @@ class KlingVideoProvider:
         }
         if payload.get("negative_prompt"):
             body["negative_prompt"] = str(payload["negative_prompt"]).strip()[:400]
-        silent_or_tts_lock = (payload.get("audio") is False) or (
-            str(payload.get("audio_mode") or "") == "tts_r2v" and bool(payload.get("audio_url"))
-        )
         if silent_or_tts_lock:
             body["sound"] = "off"
         else:
@@ -863,7 +967,7 @@ class KlingVideoProvider:
             else:
                 raise
         inner = data.get("data") or {}
-        raw_id = inner.get("task_id") or data.get("task_id")
+        raw_id = inner.get("task_id") or inner.get("id") or data.get("task_id")
         if not raw_id:
             raise ProviderError("可灵 Kling 未返回 task_id", retryable=False)
         prefix = "i2v:" if is_i2v else "t2v:"
@@ -872,13 +976,15 @@ class KlingVideoProvider:
     def query(self, task_id):
         import httpx
         tid = str(task_id or "")
-        if tid.startswith("i2v:"):
-            path, raw_id = "/videos/image2video/%s", tid[4:]
+        if tid.startswith("v4:"):
+            raw_id = tid[3:]
+            url = _join(self._v4_root(), "/tasks?task_ids=%s" % raw_id)
+        elif tid.startswith("i2v:"):
+            url = _join(self._v1_root(), "/videos/image2video/%s" % tid[4:])
         elif tid.startswith("t2v:"):
-            path, raw_id = "/videos/text2video/%s", tid[4:]
+            url = _join(self._v1_root(), "/videos/text2video/%s" % tid[4:])
         else:
-            path, raw_id = "/videos/image2video/%s", tid
-        url = _join(self.api_url, path % raw_id)
+            url = _join(self._v1_root(), "/videos/image2video/%s" % tid)
 
         def _do():
             try:
@@ -892,16 +998,26 @@ class KlingVideoProvider:
             return r.json()
 
         data = _with_retry(_do, retries=2)
-        inner = data.get("data") or {}
-        st = str(inner.get("task_status") or "processing").lower()
-        if st in ("succeed", "succeeded", "done"):
+        raw_data = data.get("data")
+        if isinstance(raw_data, list):
+            inner = raw_data[0] if (raw_data and isinstance(raw_data[0], dict)) else {}
+        elif isinstance(raw_data, dict):
+            inner = raw_data
+        else:
+            inner = {}
+        st = str(inner.get("task_status") or inner.get("status") or "processing").lower()
+        if st in ("succeed", "succeeded", "done", "completed"):
             status = "done"
         elif st in ("failed", "canceled", "cancelled"):
             status = "failed"
         else:
             status = "running"
         videos = ((inner.get("task_result") or {}).get("videos") or [])
-        video_url = videos[0].get("url") if videos and isinstance(videos[0], dict) else None
+        video_url = (
+            (videos[0].get("url") if videos and isinstance(videos[0], dict) else None)
+            or (inner.get("output") or {}).get("video_url")
+            or inner.get("video_url")
+        )
         return {"task_id": task_id, "status": status, "url": video_url, "usage": {}, "raw": inner}
 
     def download(self, result):

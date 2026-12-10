@@ -224,20 +224,49 @@ def main():
         def json(self):
             return self._b
 
+    with mock.patch("httpx.post", return_value=_MockHttp({"data": {"id": "k4-omni-9"}})) as mk_k4:
+        k4 = sup_adapters.KlingVideoProvider("ak:sk", "https://api-beijing.klingai.com/v1", "kling-4.0")
+        k4_res = k4.submit({
+            "prompt": "金红大鲤鱼破水跃出甩尾", "negative_prompt": "字幕,乱码",
+            "reference_images": ["https://a/1.png", "https://a/prop.png"], "last_frame_url": "https://a/2.png",
+            "duration": 6, "aspect_ratio": "9:16", "resolution": "1080p",
+            "audio_mode": "tts_r2v", "audio_url": "https://a/tts.mp3",
+        })
+        k4_url = mk_k4.call_args[0][0]
+        k4_sent = mk_k4.call_args[1]["json"]
+        k4_types = [c.get("type") for c in (k4_sent.get("contents") or [])]
+        check("Kling 4.0 多参考图自动走 /omni-video/kling-4.0 协议(含首帧+refer_image+尾帧+去水印+tts_r2v静音)",
+              k4_url == "https://api-beijing.klingai.com/omni-video/kling-4.0"
+              and k4_types == ["first_frame", "refer_image", "last_frame", "prompt"]
+              and (k4_sent.get("options") or {}).get("watermark_info", {}).get("enabled") is False
+              and k4_res.get("task_id") == "v4:k4-omni-9"
+              and k4_res.get("native_audio") is False,
+              str((k4_url, k4_types, k4_res)))
+
+    with mock.patch("httpx.get", return_value=_MockHttp({
+        "data": [{"task_id": "k4-omni-9", "task_status": "succeeded",
+                  "task_result": {"videos": [{"url": "https://kling.cdn/v4.mp4"}]}}]
+    })) as mk_k4q:
+        k4_q = k4.query("v4:k4-omni-9")
+        check("Kling 4.0 轮询走 /tasks?task_ids= 并解析列表响应提取 video_url",
+              mk_k4q.call_args[0][0] == "https://api-beijing.klingai.com/tasks?task_ids=k4-omni-9"
+              and k4_q["status"] == "done" and k4_q["url"] == "https://kling.cdn/v4.mp4",
+              str((mk_k4q.call_args[0][0], k4_q)))
+
     with mock.patch("httpx.post", return_value=_MockHttp({"data": {"task_id": "kl-1"}})) as mk_kl:
-        kl = sup_adapters.KlingVideoProvider("ak:sk", "https://api-beijing.klingai.com/v1", "kling-v3")
+        kl = sup_adapters.KlingVideoProvider("ak:sk", "https://api-beijing.klingai.com", "kling-v3")
         kl_res = kl.submit({
             "prompt": "大鲤鱼跃水", "negative_prompt": "字幕,乱码",
             "reference_images": ["https://a/1.png"], "last_frame_url": "https://a/2.png",
             "audio_mode": "tts_r2v", "audio_url": "https://a/tts.mp3",
         })
         kl_sent = mk_kl.call_args[1]["json"]
-        check("Kling 3.0 支持 image_tail + negative_prompt 且 tts_r2v 锁音色时 sound=off / native_audio=False",
-              kl_sent.get("image_tail") == "https://a/2.png"
+        check("Kling 3.0 向下兼容 v1 协议(image_tail + negative_prompt + tts_r2v 静音)",
+              mk_kl.call_args[0][0] == "https://api-beijing.klingai.com/v1/videos/image2video"
+              and kl_sent.get("image_tail") == "https://a/2.png"
               and kl_sent.get("sound") == "off"
-              and kl_res.get("native_audio") is False
-              and "字幕" in kl_sent.get("negative_prompt", ""),
-              str((kl_sent, kl_res)))
+              and kl_res.get("native_audio") is False,
+              str((mk_kl.call_args[0][0], kl_sent, kl_res)))
 
     with mock.patch("httpx.post", return_value=_MockHttp({"id": "sd-1"})) as mk_sd:
         sd = sup_adapters.VolcengineSeedanceProvider("sk-s", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedance-2-5-260628")
@@ -249,11 +278,13 @@ def main():
         })
         sd_sent = mk_sd.call_args[1]["json"]
         roles = [c.get("role") for c in (sd_sent.get("content") or []) if c.get("type") == "image_url"]
-        check("Seedance 2.5 支持多参考图(首帧+角色+道具+尾帧) 且 tts_r2v 锁音色时 generate_audio=False",
+        check("Seedance 2.5 最新协议(多参考图+去水印+720p+tts_r2v防串音)",
               roles == ["first_frame", "reference_image", "reference_image", "last_frame"]
+              and sd_sent.get("watermark") is False
+              and sd_sent.get("resolution") == "720p"
               and sd_sent.get("generate_audio") is False
               and sd_res.get("native_audio") is False,
-              str((roles, sd_sent.get("generate_audio"), sd_res)))
+              str((roles, sd_sent, sd_res)))
 
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:

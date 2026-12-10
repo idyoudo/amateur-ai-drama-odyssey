@@ -6596,7 +6596,8 @@ function profileDerivePreview(baseUrl) {
     return `火山方舟 Ark（Seedance 2.0/2.5 原生异步协议）：视频 → ${u}/contents/generations/tasks（支持多参考图 + 原生音画）`;
   }
   if (low.includes("klingai.com")) {
-    return `可灵 Kling 官方协议：视频 → ${u}/videos/image2video（支持 Bearer Token 或 AccessKey:SecretKey 自动签 JWT）`;
+    const root = low.endsWith("/v1") ? u.slice(0, -3) : u;
+    return `可灵 Kling 4.0/3.0 官方协议：4.0 → ${root}/omni-video/kling-4.0 & /image-to-video/kling-4.0（兼容 3.0 /v1/videos/image2video，支持 Bearer Token 或 AK:SK 自动签 JWT）`;
   }
   if (low.includes("vidu.cn") || low.includes("vidu.com") || low.includes("shengshu")) {
     return `生数 Vidu Q2 官方协议：视频 → ${u}/reference2video（支持最多 7 张角色参考图，Token 鉴权）`;
@@ -6631,14 +6632,14 @@ const PROFILE_STAGE_GUIDES = {
     next: "建议存为「备用方案」，正式批量跑剧切按量通用，交互调试时一键切换。",
   },
   volcengine: {
-    stage: "M5 黄金 3 秒钩子 / 近景飙戏对白 / 2–3 人同框对手戏（红果爆款主力底座）",
-    how: "在火山方舟控制台开通 Seedance 2.0/2.5 接入点，粘贴 API Key，模型名填推理接入点 ID 或 doubao-seedance-2-0-pro。",
-    next: "建议「不勾选立即生效」（保留百炼做主方案），保存后在下方混编路由把「近景情绪对白」和「多人同框」指向本方案即可。",
+    stage: "M5 黄金 3 秒钩子 / 近景飙戏对白 / 2–3 人同框与道具强锁（Seedance 2.5 主力）",
+    how: "在火山方舟控制台开通 Seedance 2.5，粘贴 API Key，模型名填 doubao-seedance-2-5-260628 或自定义推理接入点 ID（ep-...）。",
+    next: "建议「不勾选立即生效」（保留百炼做主方案），保存后系统自动把近景对白与多人/道具锁镜派给 Seedance 2.5。",
   },
   kling_official: {
-    stage: "M5 打斗、奔跑、推搡、追逐等大动作物理镜（肢体受力最稳、不易穿模）",
-    how: "填可灵开放平台 API Key（支持直接填 Bearer Token，或按 AccessKey:SecretKey 格式填，系统自动签 JWT）。",
-    next: "建议「不勾选立即生效」，保存后在下方混编路由把「大动作物理 / 打斗奔跑」指向本方案即可。",
+    stage: "M5 跃水甩尾、打斗、奔跑、推搡等大动作物理爆发镜（可灵 Kling 4.0 最新协议，向下兼容 3.0）",
+    how: "填可灵开放平台 API Key（Bearer Token 或 AccessKey:SecretKey 自动签 JWT），Base URL 为 https://api-beijing.klingai.com，模型名默认 kling-4.0（也可填 kling-4.0-flash 或 kling-v3）。",
+    next: "建议「不勾选立即生效」，保存后系统自动把高动势物理爆发镜派给可灵 Kling 4.0。",
   },
   vidu_official: {
     stage: "M5 多人同框对手戏（最多 7 张参考图绑定，2–3 人同框不换脸不串人）",
@@ -6957,15 +6958,15 @@ async function applyResearchPlan(plan) {
   if (plan === "B") {
     const missing = [];
     if (!seedance) missing.push("火山方舟 Seedance 2.5");
-    if (!kling) missing.push("可灵 Kling 3.0");
+    if (!kling) missing.push("可灵 Kling 4.0");
     if (!seedance && !kling) {
-      toast("方案 B 至少需要先录入 1 家专精模型 Key（推荐火山方舟 Seedance 2.5 或可灵 Kling 3.0）");
+      toast("方案 B 至少需要先录入 1 家专精模型 Key（推荐火山方舟 Seedance 2.5 或可灵 Kling 4.0）");
       openProfileWithTemplate("volcengine");
       return;
     }
     confirmDialog(
       "确认套用「方案 B · 黄金三模型混编主力版」？",
-      "将开启按镜头混编路由：常规镜头走百炼 Wan 3.0，近景对白与多人/道具强锁走 Seedance 2.5，高动势物理爆发走可灵 Kling 3.0（约 ¥150–350/集）。",
+      "将开启按镜头混编路由：常规镜头走百炼 Wan 3.0，近景对白与多人/道具强锁走 Seedance 2.5，高动势物理爆发走可灵 Kling 4.0（约 ¥150–350/集）。",
       async () => {
         try {
           await api("/api/models/routing-policy", {
@@ -7111,7 +7112,7 @@ function renderModels() {
         <span>先把 1 套主方案跑通，再按想拉高的画面短板补 1–2 个专精 Key，系统自动按镜头分派并控预算</span></div></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         ${canEdit ? `<button class="btn ghost sm" onclick="applyResearchPlan('A')" title="单主方案低成本快跑">套用方案 A · 百炼快跑</button>
-        <button class="btn ghost sm" onclick="applyResearchPlan('B')" title="百炼 Wan 3.0 + 火山 Seedance 2.5 + 可灵 Kling 3.0 黄金三模型混编">套用方案 B · 黄金三模型混编</button>
+        <button class="btn ghost sm" onclick="applyResearchPlan('B')" title="百炼 Wan 3.0 + 火山 Seedance 2.5 + 可灵 Kling 4.0 黄金三模型混编">套用方案 B · 黄金三模型混编</button>
         <button class="btn ghost sm" onclick="applyResearchPlan('C')" title="出海原生 48kHz 英文音画">套用方案 C · 海外 Veo 3.1</button>` : ""}
       </div>
     </div>
@@ -7132,11 +7133,11 @@ function renderModels() {
           <span class="pill ${step2Done ? "ok" : ""}" style="font-size:var(--fs-micro)">${step2Done ? `已接入 ${specialistProfs.length} 家` : "按需选配"}</span>
         </div>
         <div class="muted" style="font-size:var(--fs-meta);line-height:1.65">
-          <b>近景飙戏 / 多人道具锁</b>补 <b>Seedance 2.5</b>；<b>高动势物理 / 活体爆发</b>补 <b>可灵 Kling 3.0</b>；出海英文可选 <b>Veo 3.1</b>。添加时存为备用，自动按镜型分工。
+          <b>近景飙戏 / 多人道具锁</b>补 <b>Seedance 2.5</b>；<b>高动势物理 / 活体爆发</b>补 <b>可灵 Kling 4.0</b>；出海英文可选 <b>Veo 3.1</b>。添加时存为备用，自动按镜型分工。
         </div>
         ${canEdit ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:8px">
           <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ Seedance 2.5</button>
-          <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 3.0</button>
+          <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 4.0</button>
           <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Veo 3.1</button>
         </div>` : ""}
       </div>
@@ -7161,7 +7162,7 @@ function renderModels() {
           <tr><td><b>M7 情感配音</b></td><td>8 角色独立音色 + 情绪/语速控制</td><td>百炼 <code>qwen-audio-3.0-tts-plus</code></td><td>同左（先配音再驱动口型，锁死角色声音不串音）</td><td>主方案自带</td></tr>
           <tr><td><b>M5 常规镜头（80%）</b></td><td>空镜、过场、中远景叙事</td><td>百炼 <code>wan3.0-video</code>（~¥1/秒）</td><td>继续用百炼跑量省钱</td><td>路由「常规跑量」</td></tr>
           <tr><td><b>M5 黄金钩子 / 近景对白</b></td><td>开场 3 秒、近景飙戏微表情与眼神</td><td>百炼音频驱动（Wan 3.0）</td><td><b>火山方舟 Seedance 2.5</b>（国内） / <b>Veo 3.1</b>（出海）</td><td>路由「近景情绪对白」</td></tr>
-          <tr><td><b>M5 物理大动作 / 活体爆发</b></td><td>跃水甩尾、追逐、推搡、跟拍环绕</td><td>百炼常规（偶发穿模）</td><td><b>可灵 Kling 3.0</b>（物理受力最强）</td><td>路由「大动作物理」</td></tr>
+          <tr><td><b>M5 物理大动作 / 活体爆发</b></td><td>跃水甩尾、追逐、推搡、跟拍环绕</td><td>百炼常规（偶发穿模）</td><td><b>可灵 Kling 4.0</b>（多关键帧 + Omni 多参考）</td><td>路由「大动作物理」</td></tr>
           <tr><td><b>M5 多人同框 / 道具强锁</b></td><td>2–3 人同框对峙、角色+核心道具不飘</td><td>百炼常规</td><td><b>火山方舟 Seedance 2.5</b>（支持 10 图参考锚定）</td><td>路由「多人同框」</td></tr>
         </tbody></table></div>
     </details>
@@ -7179,7 +7180,7 @@ function renderModels() {
     ${canEdit ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0 12px">
       <span class="muted" style="font-size:var(--fs-meta)">快捷接入顶流视频模型（已内置原生适配器，填 Key 与 URL 即通）：</span>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('volcengine')">＋ 火山方舟 Seedance 2.5</button>
-      <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 3.0</button>
+      <button class="btn ghost sm" onclick="openProfileWithTemplate('kling_official')">＋ 可灵 Kling 4.0</button>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('google_gemini')">＋ Google Veo 3.1</button>
       <button class="btn ghost sm" onclick="openProfileWithTemplate('gateway_302')">＋ 302.AI 聚合网关</button>
     </div>` : ""}
