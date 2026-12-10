@@ -348,6 +348,22 @@ def main():
         ar_sent = (mk_k4ar.call_args[1]["json"].get("settings") or {}).get("aspect_ratio")
         check("Kling 4.0 非标准 21:9 自动归一化为 adaptive 防 400", ar_sent == "adaptive", str(ar_sent))
 
+    class _MockHttp429Bal:
+        status_code = 429
+        headers = {}
+        text = '{"code":1102,"message":"Account balance not enough"}'
+        def json(self):
+            return json.loads(self.text)
+    with mock.patch("httpx.post", return_value=_MockHttp429Bal()):
+        bal_caught = None
+        try:
+            k4.submit({"prompt": "test", "reference_images": ["https://a/1.png"]})
+        except sup_adapters.ProviderError as _pe:
+            bal_caught = _pe
+        check("Kling 4.0 HTTP 429 code=1102(余额不足) 立即转非重试 402 触发自动降级，绝不死循环限流冷却",
+              bal_caught is not None and bal_caught.retryable is False and bal_caught.status_code == 402 and "402" in str(bal_caught),
+              str(bal_caught))
+
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:
         for f in failed:

@@ -7112,6 +7112,8 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
 
     def _is_rl_err(exc_obj):
         msg_l = str(exc_obj).lower()
+        if any(k in msg_l for k in ("402", "余额不足", "balance not enough", "insufficient", "1102")):
+            return False
         return ("429" in msg_l) or ("throttl" in msg_l) or ("rate limit" in msg_l) or ("too many requests" in msg_l)
 
     while pending_vid or running_vid:

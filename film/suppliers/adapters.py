@@ -32,6 +32,16 @@ def _parse_retry_after(resp):
         return None
 
 
+def _is_balance_exhausted(text):
+    """识别厂商在 429/403 中返回的确定性余额不足/欠费/资源包耗尽（绝不可重试或死等限流冷却，应转 402 降级）。"""
+    t = str(text or "").lower()
+    return any(k in t for k in (
+        "balance not enough", "insufficient", "arrears", "overdue",
+        "account balance", "quota exceeded", "\"code\":1102", "\"code\": 1102",
+        "余额不足", "欠费", "额度不足",
+    ))
+
+
 def _is_connect_only_exc(exc):
     """仅建连阶段异常可安全重试；ReadTimeout 可能服务端已执行，付费提交绝不盲目双发。"""
     name = type(exc).__name__
@@ -755,8 +765,10 @@ class VolcengineSeedanceProvider:
                                headers={"Authorization": "Bearer " + self.api_key})
             except Exception as e:  # noqa: BLE001
                 raise ProviderError("火山方舟 Seedance 提交失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code == 429 and _is_balance_exhausted(r.text):
+                raise ProviderError("火山方舟 Seedance 402/余额不足：%s" % r.text[:160], retryable=False, status_code=402)
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("火山方舟 Seedance %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+                raise ProviderError("火山方舟 Seedance %d：%s" % (r.status_code, r.text[:120]), retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
             if r.status_code >= 400:
                 raise ProviderError("火山方舟 Seedance %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
@@ -902,8 +914,10 @@ class KlingVideoProvider:
                     r = httpx.post(url, json=req_body, timeout=self.timeout, headers=self._auth_header())
                 except Exception as e:  # noqa: BLE001
                     raise ProviderError("可灵 Kling 4.0 提交失败：%s" % e, retryable=_is_connect_only_exc(e))
+                if r.status_code == 429 and _is_balance_exhausted(r.text):
+                    raise ProviderError("可灵 Kling 4.0 402/余额不足：%s" % r.text[:160], retryable=False, status_code=402)
                 if r.status_code >= 500 or r.status_code == 429:
-                    raise ProviderError("可灵 Kling 4.0 %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+                    raise ProviderError("可灵 Kling 4.0 %d：%s" % (r.status_code, r.text[:120]), retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
                 if r.status_code >= 400:
                     raise ProviderError("可灵 Kling 4.0 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
                 return r.json()
@@ -961,8 +975,10 @@ class KlingVideoProvider:
                 r = httpx.post(url, json=req_body, timeout=self.timeout, headers=self._auth_header())
             except Exception as e:  # noqa: BLE001
                 raise ProviderError("可灵 Kling 提交失败：%s" % e, retryable=_is_connect_only_exc(e))
+            if r.status_code == 429 and _is_balance_exhausted(r.text):
+                raise ProviderError("可灵 Kling 402/余额不足：%s" % r.text[:160], retryable=False, status_code=402)
             if r.status_code >= 500 or r.status_code == 429:
-                raise ProviderError("可灵 Kling %d" % r.status_code, retryable=True, retry_after=_parse_retry_after(r))
+                raise ProviderError("可灵 Kling %d：%s" % (r.status_code, r.text[:120]), retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
             if r.status_code >= 400:
                 raise ProviderError("可灵 Kling %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
