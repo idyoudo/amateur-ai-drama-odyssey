@@ -928,6 +928,14 @@ r_prog0 = client.get("/api/dramas/%d/episodes/1/progress" % _empty_pid, headers=
 dp0 = r_prog0.json()
 check("未运行项目progress带run_pipeline触发器", r_prog0.status_code == 200
       and (dp0.get("next_action") or {}).get("trigger") == "run_pipeline")
+check("单集progress步骤按真实执行顺序(配音在视频前)且输出6态flow_state与export_ready",
+      [st.get("key") for st in (dp0.get("steps") or [])] == ["script", "storyboard", "keyframes", "voice", "video", "compose"]
+      and dp0.get("flow_state") == "idle"
+      and dp0.get("export_ready") is False)
+client.put("/api/dramas/%d/quality-tier" % _empty_pid, headers=H, json={"quality_tier": "animatic_preview"})
+dp0_anim = client.get("/api/dramas/%d/episodes/1/progress" % _empty_pid, headers=H).json()
+check("零视频费动态漫档步骤5动态标为动态漫运镜而非动态视频",
+      any(st.get("key") == "video" and "动态漫" in (st.get("label") or "") for st in (dp0_anim.get("steps") or [])))
 r_upd_ok = client.put("/api/dramas/%d" % _empty_pid, headers=H, json={"episodes": 1, "minutes": 2})
 check("编辑项目可改分集数", r_upd_ok.status_code == 200
       and r_upd_ok.json().get("episodes") == 1 and r_upd_ok.json().get("episode_seconds") == 120)
