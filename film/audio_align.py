@@ -281,11 +281,13 @@ def map_clauses_to_asr_words(
     fallback_start: float,
     fallback_end: float,
     gap: float = 0.04,
+    max_end: Optional[float] = None,
 ) -> List[Tuple[float, float, str]]:
-    """将剧本分句精确映射到 ASR 字级时间戳（±30ms 对齐），彻底告别水花/呼吸干扰导致的早出与错切。"""
+    """将剧本分句精确映射到 ASR 字级时间戳（±30ms 对齐），并严格限幅在 max_end（out_dur-0.04s）内彻底杜绝跨镜越界重叠。"""
     cls_list = [str(c).strip() for c in (clauses or []) if str(c).strip()]
     if not cls_list:
         return []
+    cap_end = float(max_end) if (max_end is not None and float(max_end) > 0.2) else max(float(fallback_end), float(fallback_start) + 0.35)
     # 把 word 列表按单字符线性展开，给每个实际说出的字精确时间区间
     char_spans: List[Tuple[float, float]] = []
     for w in (words or []):
@@ -300,8 +302,8 @@ def map_clauses_to_asr_words(
 
     if len(char_spans) < 2:
         # 词级太少时均匀分配在 [fallback_start, fallback_end]
-        st_f = max(0.01, float(fallback_start))
-        ed_f = max(st_f + 0.35, float(fallback_end))
+        st_f = max(0.01, min(cap_end - 0.20, float(fallback_start)))
+        ed_f = min(cap_end, max(st_f + 0.35, float(fallback_end)))
         weights = [max(1, len(normalize_zh_text(c))) for c in cls_list]
         w_sum = float(sum(weights) or 1)
         out = []
@@ -310,7 +312,8 @@ def map_clauses_to_asr_words(
             c_st = st_f + (ed_f - st_f) * (acc / w_sum) + (gap * 0.5 if i > 0 else 0.0)
             acc += weights[i]
             c_ed = st_f + (ed_f - st_f) * (acc / w_sum) - (gap * 0.5 if i < len(cls_list) - 1 else 0.0)
-            out.append((round(c_st, 3), round(max(c_st + 0.12, c_ed), 3), cl))
+            c_ed = min(cap_end, max(c_st + 0.12, c_ed))
+            out.append((round(c_st, 3), round(c_ed, 3), cl))
         return out
 
     # 按每句净汉字占比切分真实语音的 char_spans，精确对齐每个分句的真实起止发声时刻
@@ -328,13 +331,19 @@ def map_clauses_to_asr_words(
         i1 = max(i0 + 1, min(total_asr, i1))
         c_st = char_spans[i0][0]
         c_ed = char_spans[i1 - 1][1]
+        if i == 0 and total_asr < total_exp * 0.70:
+            # 仅当 Whisper 明显漏听（听写字数 < 预期 70%）时才防首句迟到；听写完整时严格信任真实开口时间戳（绝不被水花提前触发）
+            c_st = min(c_st, float(fallback_start) + 0.18)
         if i > 0:
             c_st = max(c_st, prev_ed + gap)
         if i == len(cls_list) - 1:
-            # 最后一句保留 >=0.22s 阅读驻留且绝不早于 fallback_end（由调用方限幅在 out_dur-0.04s 内），彻底杜绝尾帧字幕提前消失
-            c_ed = max(c_ed + 0.22, float(fallback_end))
-        if c_ed <= c_st + 0.12:
-            c_ed = c_st + 0.12
-        out_spans.append((round(max(0.01, c_st), 3), round(c_ed, 3), cl))
+            # 最后一句保留 >=0.22s 阅读驻留且严格限幅 <= cap_end（绝不捅穿下一镜！）
+            c_ed = min(cap_end, max(c_ed + 0.22, float(fallback_end)))
+        else:
+            c_ed = min(cap_end - gap - 0.12, c_ed)
+        c_st = max(0.01, min(cap_end - 0.12, c_st))
+        if c_ed <= c_st + 0.10:
+            c_ed = min(cap_end, c_st + 0.12)
+        out_spans.append((round(c_st, 3), round(c_ed, 3), cl))
         prev_ed = c_ed
     return out_spans

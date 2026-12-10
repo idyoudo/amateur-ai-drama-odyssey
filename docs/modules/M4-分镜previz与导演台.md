@@ -54,3 +54,4 @@
 | 2026-12-08 | Agent | 线上实看闭环加固：`generate_location_anchors` 为水域/户外/室内定景母图强制广角大景深开阔构图（并附加狭窄水沟负向词），`director_storyboard.py` 第 1 场首镜统一使用 `WS` 全景建立空间避免人物裁边与窄景 |
 | 2026-12-08 | Agent | 第一性原理根治“62% 哑巴空镜无字幕”：`director_storyboard.py` 同地点多场不再机械插入多余无台词 WS 与占位词「结果」CU，将对白与字幕覆盖率从 37% 提升至 ≥65% 并消除开场 8 秒静音空白 |
 | 2026-12-10 | Agent | 完成 M4-T08：`director_storyboard.py` 接入 `narrative_pacing` 与 `props`，为红果 `fast_hook` 压紧单镜台词 ≤16 字/目标 ≤3600ms（治 R4 超 4.3s）并自动插入 ≥3 个 2s 静音 `ECU` 道具极特写（打破双人舞台感且自然派给 Kling 4.0）；定景提示词严禁墙面汉字牌匾，新增 `POST /api/dramas/{id}/locations/recheck-qc` 刷新 `anchor_qc` 缓存 |
+| 2026-12-10 | Agent | V2.2 对标番茄漫剧 OTS 纵深与单口型根治：`director_storyboard.py` 对双人说话中近景强制过肩 `over_shoulder` 构图（前景虚化对手背影不露嘴、中景焦点与高光全给说话人正脸），从画面物理层根治双人并排导致视频模型张错嘴错位 |

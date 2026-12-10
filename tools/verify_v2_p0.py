@@ -359,10 +359,10 @@ def main():
         delivery_spec = {"master": "2.39:1"}
     import apps.api.main as _api_m
     sp_scope = _api_m._project_aspect_spec(_FakeScopeProj())
-    check("2.39:1 项目 img_aspect/vid_ratio 与 1920*1080 一致(16:9)，成片目标仍为 1280x536",
+    check("2.39:1 项目 img_aspect/vid_ratio 与 1920*1080 一致(16:9)，成片升级为全高清 1920x804",
           sp_scope["img_size"] == "1920*1080" and sp_scope["img_aspect"] == "16:9"
           and sp_scope["vid_ratio"] == "16:9"
-          and sp_scope["target_w"] == 1280 and sp_scope["target_h"] == 536,
+          and sp_scope["target_w"] == 1920 and sp_scope["target_h"] == 804,
           str(sp_scope))
     with mock.patch("httpx.post", return_value=_MockHttp({"data": {"id": "k4-ar-1"}})) as mk_k4ar:
         k4.submit({"prompt": "大鲤鱼破水", "reference_images": ["https://a/1.png"], "aspect_ratio": "21:9"})
@@ -441,6 +441,37 @@ def main():
     check("V2.1 红果 fast_hook 导演分镜: 自动插满 >=3 个 2s 静音 ECU 道具极特写且对白镜目标时长 <=3600ms",
           len(ecu_inserts) >= 3 and all(d <= 3600 for d in dlg_durs_fh) and all(s["characters"] == [] for s in ecu_inserts),
           str({"ecu": len(ecu_inserts), "max_dlg_ms": max(dlg_durs_fh or [0])}))
+
+    # 12) V2.2 第一性原理 5 项根因回归测试（母系角色音色防男声 / 双人说话 OTS 单口型锁 / 字幕跨镜不越界 / 抖音竖屏 1080x1920）
+    from film import acting as acting_mod
+    mom_v = acting_mod.pick_distinct_voice({
+        "name": "林秀兰", "archetype": "护犊辣妈/隐藏硬骨头",
+        "appearance": "32岁，瘦削瓜子脸颧骨微高，马尾扎得利落露出额头碎发",
+    }, used_voices=["longjielidou", "longanlufeng"])
+    check("V2.2 角色性别音色零错配: 护犊辣妈「林秀兰」必配女声（绝不再配东北大叔 longlaotie）",
+          mom_v in ("longxiaochun", "longanlingxin"), mom_v)
+
+    vp_ots = acting_mod.compile_performance_video_prompt(
+        "河岸老柳树下两人对峙", dialogue="这鱼是我钓的！", speaker="林小天",
+        characters=["林小天", "赵德贵"], audio_driven=True,
+    )
+    check("V2.2 防双人张错嘴: 视频提示词锁定仅说话人开口、其余对手严禁张嘴抢口型",
+          ("仅林小天面向镜头" in vp_ots) and ("绝不张嘴抢口型" in vp_ots), vp_ots)
+
+    ov_map = audio_align.map_clauses_to_asr_words(
+        ["赵德贵你敢碰我儿子试试！"],
+        [{"start": 1.20, "end": 3.85, "word": "碰我儿子试试"}],
+        fallback_start=0.10, fallback_end=3.80, max_end=3.87,
+    )
+    check("V2.2 字幕硬边界+漏字防迟到: 严禁超出 max_end 捅穿下一镜且漏听前字时首句不被拖迟",
+          len(ov_map) == 1 and ov_map[0][1] <= 3.87 and ov_map[0][0] <= 0.30, str(ov_map))
+
+    class _FakeVertProj:
+        episode_seconds = 60
+        delivery_spec = {"master": "9:16"}
+    sp_vert = _api_m._project_aspect_spec(_FakeVertProj())
+    check("V2.2 全高清 1080P 母版: 竖屏 9:16 成片目标升级为 1080x1920（非 720x1280）",
+          sp_vert["target_w"] == 1080 and sp_vert["target_h"] == 1920, str(sp_vert))
 
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:

@@ -165,14 +165,19 @@ def pick_distinct_voice(char_info: Dict[str, Any], used_voices: Optional[List[st
 
     is_female = (
         explicit_gender in ("female", "f", "女", "女性")
-        or any(w in self_probe for w in ("女性", "女童", "小女孩", "女孩", "少女", "女主", "女强人", "阿姨", "母亲", "妈妈", "小姐", "女士", "姑姑", "奶奶", "姐妹", "双马尾", "长发女"))
+        or any(w in self_probe for w in (
+            "女性", "女童", "小女孩", "女孩", "少女", "女主", "女强人", "阿姨",
+            "母亲", "妈妈", "辣妈", "宝妈", "老妈", "生母", "养母", "继母", "后妈", "娘亲", "大娘", "大妈",
+            "小姐", "女士", "姑姑", "奶奶", "婆婆", "婶婶", "嫂子", "姐姐", "妹妹", "姐妹", "姨妈", "妻子", "媳妇", "闺女", "闺蜜",
+            "美人", "佳人", "瓜子脸", "柳叶眉", "红唇", "双马尾", "高马尾", "马尾", "长发女", "旗袍", "连衣裙", "高跟鞋",
+        ))
     )
     is_male_explicit = (
         explicit_gender in ("male", "m", "男", "男性")
-        or any(w in self_probe for w in ("男性", "男童", "小男孩", "男孩", "少年", "男主", "大叔", "叔叔", "大汉", "糙汉", "父亲", "爸爸", "爷爷", "老板", "中年男人", "胡茬"))
+        or any(w in self_probe for w in ("男性", "男童", "小男孩", "男孩", "少年", "男主", "大叔", "叔叔", "大汉", "糙汉", "父亲", "爸爸", "爷爷", "老板", "中年男人", "胡茬", "少爷", "公子", "先生"))
     )
     is_adult = (
-        any(w in self_probe for w in ("中年", "大叔", "叔叔", "老炮", "胡茬", "长者", "父亲", "爸爸", "爷爷", "母亲", "妈妈", "阿姨", "老板", "总裁", "教授", "导师", "青年", "成年"))
+        any(w in self_probe for w in ("中年", "大叔", "叔叔", "老炮", "胡茬", "长者", "父亲", "爸爸", "爷爷", "母亲", "妈妈", "辣妈", "宝妈", "老妈", "阿姨", "老板", "总裁", "教授", "导师", "青年", "成年", "少爷", "小姐", "女士"))
         or bool(re.search(r"(?:[2-8]\d|二十|三十|四十|五十|六十|七十)\s*(?:多)?岁", self_probe))
     )
     is_child_age = (not is_adult) and any(w in self_probe for w in ("7岁", "8岁", "9岁", "10岁", "11岁", "12岁", "13岁", "七岁", "八岁", "九岁", "十岁", "儿童", "小孩", "孩子", "小学生", "顽童"))
@@ -362,10 +367,11 @@ def compile_performance_video_prompt(
     if is_locked_cam:
         perf_parts.append("固定机位稳拍")
     if audio_driven:
-        # 零串词第一性原理：tts_r2v 禁用【】中文括号与冗长桥接语，避免 Wan 3.0 音频头把提示词当台词念出！
+        # 零串词 + 单口型锁定第一性原理：明确仅说话人张嘴，双人镜头对手背对或全程闭嘴，杜绝张错嘴！
+        speaker_lock = ("画面中仅%s面向镜头精准对口型" % spk_label) if has_listener else "说话人面向镜头精准对口型"
         perf_parts.append(
-            "保持图1人物外貌服装与场景光影不变，音频驱动精准对口型，说话人跟随音频1（Audio 1）只说这一句：“%s”，说完立刻闭口做表情，绝不念其他任何字词"
-            % dl[:48]
+            "保持图1人物外貌服装与场景光影不变，%s，跟随音频1（Audio 1）只说这一句：“%s”，说完立刻闭口做表情，绝不念其他任何字词"
+            % (speaker_lock, dl[:48])
         )
     elif native_speech:
         if ps and "开场建立" not in ps:
@@ -373,19 +379,19 @@ def compile_performance_video_prompt(
         if es:
             perf_parts.append("收尾定格%s" % es[:36])
         perf_parts.append(
-            "原生声画同步表演：%s%s只说这一句：“%s”，唇部张合自然，说完立刻闭口，绝不念多余字词"
+            "原生声画同步表演：仅%s%s面向镜头只说这一句：“%s”，唇部张合自然，说完立刻闭口，绝不念多余字词"
             % (spk_label, timbre_txt, dl[:48])
         )
     else:
         perf_parts.append(
-            "说话表演镜头：%s情绪饱满地开口说话，唇部自然张合"
+            "说话表演镜头：仅%s面向镜头情绪饱满地开口说话，唇部自然张合"
             % spk_label
         )
     perf_parts.append(acting["visual_acting_cue"])
     if pb:
         perf_parts.append("肢体动作：%s" % pb[:48])
     if has_listener:
-        perf_parts.append("对手角色自然产生眼神或表情互动反应")
+        perf_parts.append("其余对手角色背对镜头或全程严格闭嘴静听、绝不张嘴抢口型")
     perf_parts.append("严禁人物闭嘴发呆")
     perf_parts.append(no_text_guard)
 

@@ -272,8 +272,8 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
     return st, ed
 
 
-def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False, asr_words=None):
-    """生成广播级竖屏安全区真同步分句字幕：优先字级 ASR 强制对齐（±30ms），否则语音频带停顿对齐；严格 >=40ms 零重叠。"""
+def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False, asr_words=None, max_end=None):
+    """生成广播级竖屏安全区真同步分句字幕：优先字级 ASR 强制对齐（±30ms），否则语音频带停顿对齐；严格 >=40ms 零重叠且不越界。"""
     font_name = _detect_cjk_font()
     font_size = max(34, int(min(width, height) * 0.068))
     margin_v = max(130, int(height * 0.21)) if height >= width else max(48, int(height * 0.10))
@@ -282,6 +282,8 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
     clauses = _split_dialogue_clauses(dialogue, max_chars=max_chars)
     st_f = max(0.01, float(start_sec))
     ed_f = max(st_f + 0.35, float(end_sec))
+    cap_f = float(max_end) if (max_end is not None and float(max_end) > 0.2) else ed_f
+    ed_f = min(cap_f, ed_f)
     total_span = ed_f - st_f
     gap = 0.04
     while len(clauses) > 1 and total_span < len(clauses) * 0.38 + (len(clauses) - 1) * gap:
@@ -291,7 +293,7 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
     events = []
     if asr_words and len(asr_words) >= 2:
         from film import audio_align as _aalign
-        mapped = _aalign.map_clauses_to_asr_words(clauses, asr_words, st_f, ed_f, gap=gap)
+        mapped = _aalign.map_clauses_to_asr_words(clauses, asr_words, st_f, ed_f, gap=gap, max_end=cap_f)
         for c_st, c_ed, cl in mapped:
             wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
             events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
@@ -1011,8 +1013,9 @@ def compose_episode_mp4(
                 "trim=start=%.6f:duration=%.6f" % (trim_head, src_trim_dur),
                 "setpts=%s" % pts_expr,
                 "fps=%d" % int(fps),
-                "scale=%d:%d:force_original_aspect_ratio=increase" % (w, h),
+                "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h),
                 "crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h),
+                "unsharp=3:3:0.35:3:3:0.0",
                 "setsar=1",
             ]
             if enable_color_grade:
@@ -1029,29 +1032,31 @@ def compose_episode_mp4(
                 pauses = []
                 asr_words = None
                 if eff_use_native or (apath and dialogue):
-                    # V2.0 字级 ASR 强制对齐优先（±30ms 精准贴合真实开口与停顿，彻底免受水花/呼吸音干扰）
+                    vad_st, vad_ed, vad_pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
+                    # V2.2 字级 ASR 与真实音频包络双锚校验：ASR 召回率 >= 0.55 时用字级对齐（并防首词漏听迟到），否则平稳回退 VAD 停顿切分
                     try:
                         from film import audio_align as _aalign_c
                         if _aalign_c.is_asr_available():
                             asr_res = _aalign_c.align_dialogue_audio(seg_dlg, dialogue, total_dur=out_dur)
-                            if asr_res.get("available") and asr_res.get("words"):
+                            asr_recall = float(((asr_res.get("metrics") or {}).get("recall")) or 0.0)
+                            if asr_res.get("available") and asr_res.get("words") and asr_recall >= 0.55:
                                 asr_words = asr_res["words"]
-                                sub_start = max(0.01, float(asr_res["speech_start"]))
-                                # M1 尾段阅读驻留：不早于实测语音尾段 fb_end+0.18s 且不早于 ASR 尾词+0.30s，严格限幅在切镜前 0.04s 内
-                                sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.30, fb_end + 0.18, sub_start + 0.55))
+                                asr_st = float(asr_res["speech_start"])
+                                sub_start = max(0.01, asr_st if asr_recall >= 0.70 else min(asr_st, vad_st + 0.15))
+                                # M1 尾段阅读驻留：不早于实测语音尾段 fb_end+0.18s 且严格限幅在切镜前 0.04s 内
+                                sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.30, fb_end + 0.18, vad_ed + 0.18, sub_start + 0.55))
                                 asr_aligned_clips += 1
                     except Exception:  # noqa: BLE001
                         asr_words = None
                     if not asr_words:
-                        sub_start, sub_end, pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
-                        # 广电/短剧阅读驻留（reading hold）：尾音落定后多保留 0.35s 直至切镜前 0.04s，彻底杜绝「说着说着字幕提前没了」
-                        sub_end = min(out_dur - 0.04, max(sub_end + 0.35, fb_end + 0.12, sub_start + 0.65))
+                        sub_start, sub_end, pauses = vad_st, vad_ed, vad_pauses
+                        sub_end = min(out_dur - 0.04, max(sub_end + 0.35, fb_end + 0.18, sub_start + 0.65))
                 else:
                     sub_start, sub_end = fb_start, min(out_dur - 0.04, fb_end + 0.25)
                 ass_txt = _write_clip_ass(
                     ass_file, dialogue, sub_start, sub_end, w, h,
                     pauses=pauses, is_voice_over=bool(clip.get("voice_over")),
-                    asr_words=asr_words,
+                    asr_words=asr_words, max_end=max(0.25, out_dur - 0.04),
                 )
                 from film.qc import clip_qc as _cqc
                 if not _cqc.check_ass_non_overlap(ass_txt, min_gap_sec=0.04)["ok"]:
@@ -1097,7 +1102,7 @@ def compose_episode_mp4(
                 "-vf", vf_str,
                 "-frames:v", str(n_frames),
                 "-an",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "17",
                 "-bf", "0", "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
                 seg_v,
             ]

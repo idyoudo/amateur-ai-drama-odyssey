@@ -202,8 +202,9 @@ def _compile_clean_prompt(
     anti_celebrity: bool = True,
     props_state: Optional[Dict[str, Any]] = None,
     eyeline: str = "",
+    speaker: str = "",
 ) -> str:
-    """编译干净、纯视觉、全剧画风锁定的生图提示词（注入道具状态、180°视线方位与精准人数约束）。"""
+    """编译干净、纯视觉、全剧画风锁定的生图提示词（注入道具状态、180°视线方位与精准单口型 OTS 纵深构图）。"""
     action_clean = str(visual_action or "").strip()
     if anti_celebrity:
         action_clean = safety_mod.scrub_ip_names(action_clean, characters=characters, character_bibles=bibles)
@@ -219,6 +220,9 @@ def _compile_clean_prompt(
         parts.append(env_txt)
     if char_txt:
         parts.append("人物：" + char_txt)
+    # 番茄漫剧/电影级正反打纵深与防张错嘴铁律：双人说话中近景强制过肩 OTS，听者背对前景仅露虚化肩背（不露嘴），焦点与高光全给说话人正脸
+    if speaker and len(characters or []) >= 2 and size in ("MCU", "CU", "ECU", "MS"):
+        parts.append("电影级过肩纵深构图：前景一侧仅露对手虚化背影与肩部轮廓（背对镜头不露脸不露嘴），中景主光与清晰焦平面完全对准说话人正脸与眼神光")
     if characters and eyeline in ("left", "right"):
         eye_txt = "视线朝向画面右侧（遵循180度轴线）" if eyeline == "right" else "视线朝向画面左侧（遵循180度轴线）"
         parts.append(eye_txt)
@@ -642,12 +646,14 @@ def _llm_scene_shots(
             elif beat_role == "reversal_1" and bi == len(capped_shots) - 1:
                 shot_sfx = "riser_drop"
 
+            if dialogue and speaker and len(sh_chars) >= 2 and size in ("MCU", "CU", "MS"):
+                angle = "over_shoulder"
             eyeline = "right" if bi % 2 == 0 else "left"
             prompt = _compile_clean_prompt(
                 visual_action, size, angle, move,
                 loc_name, loc_anchor, lighting, tod, weather,
                 sh_chars, bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
-                props_state=props_st, eyeline=eyeline,
+                props_state=props_st, eyeline=eyeline, speaker=speaker,
             )
             matched_turn = {}
             if dialogue:

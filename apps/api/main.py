@@ -1452,6 +1452,10 @@ def create_project(body: CreateProject):
     p = proj_mod.make_project(body.title, body.logline, body.platform,
                               body.rating, body.genre, body.episodes, minutes)
     optional = (p.get("delivery_spec") or {}).get("optional", [])
+    # 竖屏微短剧（<=5 分钟，且为抖音短剧/红果漫剧/快手短剧/番茄漫剧等）未显式指定画幅时，默认锁定 9:16 竖屏，严禁误用 2.39:1 扁条；长剧（>5 分钟）维持 PRD D1 的 2.39:1 电影母版
+    _short_vert_plats = ("抖音", "红果", "快手", "番茄", "视频号", "短剧", "漫剧")
+    if not aspect and minutes <= 5 and any(k in str(body.platform or "") for k in _short_vert_plats):
+        aspect = "9:16"
     if aspect == "9:16":
         p["delivery_spec"] = {"master": "9:16", "platform": "9:16",
                               "derived": "16:9", "optional": optional}
@@ -1462,8 +1466,9 @@ def create_project(body: CreateProject):
     if violations:
         raise HTTPException(status_code=422, detail=violations)
     source_meta = {}
-    if body.source_type == "novel":
-        raw = body.source_meta or {}
+    raw_in_sm = body.source_meta or {}
+    if body.source_type == "novel" or raw_in_sm.get("novel_id") not in (None, ""):
+        raw = raw_in_sm
         for k in ("title", "author", "words_wan", "chapters", "source_url", "novel_id"):
             if raw.get(k) not in (None, ""):
                 source_meta[k] = raw.get(k)
@@ -2336,7 +2341,8 @@ def _project_aspect_spec(p):
     # 商用视频三模型（Wan 3.0 / Seedance 2.5 / Kling 4.0）承接 1920x1080(16:9) 首帧时统一输出 16:9 原始素材（防 21:9 触发 400 或拉伸变形），
     # 最终合成阶段由 FFmpeg 居中裁切/缩放至 target_w x target_h（2.39:1 -> 1280x536）达成影院宽银幕母版！
     vid_ratio = "9:16" if is_vert else "16:9"
-    target_w, target_h = (720, 1280) if is_vert else ((1280, 536) if is_scope else (1280, 720))
+    # V2.2 全高清 1080P 商业成片母版（像素量较旧 720p/536p 提升 2.25×，配合 Lanczos + crf 17 逼近番茄漫剧锐度）
+    target_w, target_h = (1080, 1920) if is_vert else ((1920, 804) if is_scope else (1920, 1080))
     target_lufs = -16.0 if is_short else -23.0
     return {
         "is_short": is_short,
