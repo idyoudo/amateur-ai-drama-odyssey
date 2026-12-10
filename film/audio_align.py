@@ -94,6 +94,43 @@ def _get_whisper_model(model_size: str = "base"):
     return model
 
 
+def _load_audio_16k_float32(audio_path: str):
+    """解码任意音频为 16kHz 单声道 float32 一维数组，彻底绕过 faster-whisper 1.2 + PyAV 的 metadata_errors 兼容缺陷。"""
+    import shutil
+    import subprocess
+    import wave
+    import numpy as np
+
+    if str(audio_path).lower().endswith(".wav"):
+        try:
+            with wave.open(audio_path, "rb") as wf:
+                sr = wf.getframerate()
+                ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                raw = wf.readframes(wf.getnframes())
+            if sw == 2 and sr > 0:
+                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                if ch > 1 and len(arr) >= ch:
+                    arr = arr.reshape(-1, ch).mean(axis=1)
+                if sr != 16000 and len(arr) > 1:
+                    n_out = max(1, int(round(len(arr) * 16000.0 / float(sr))))
+                    x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+                    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+                    arr = np.interp(x_new, x_old, arr).astype(np.float32)
+                return arr
+        except Exception:  # noqa: BLE001
+            pass
+    if shutil.which("ffmpeg"):
+        ex = subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", audio_path,
+             "-vn", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"],
+            capture_output=True, timeout=20,
+        )
+        if ex.returncode == 0 and ex.stdout:
+            return np.frombuffer(ex.stdout, dtype="<i2").astype(np.float32) / 32768.0
+    return audio_path
+
+
 def align_dialogue_audio(
     audio_path: str,
     expected_dialogue: str,
@@ -108,8 +145,9 @@ def align_dialogue_audio(
     sz = str(model_size or os.environ.get("AADO_ASR_MODEL") or "base").strip()
     try:
         model = _get_whisper_model(sz)
+        audio_input = _load_audio_16k_float32(audio_path)
         segments, _info = model.transcribe(
-            audio_path,
+            audio_input,
             language="zh",
             word_timestamps=True,
             vad_filter=True,

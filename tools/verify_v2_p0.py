@@ -96,6 +96,25 @@ def main():
     check("CER 精准抓出 Wan 3.0 尾部串词多念 7 字", cer_leak["extra_chars"] >= 6 and cer_leak["cer"] > 0.5, str(cer_leak))
     check("audio_align 导入期自动注入 HF_ENDPOINT 镜像（防 huggingface_hub 冻结不可达端点）",
           bool(os.environ.get("HF_ENDPOINT")), str(os.environ.get("HF_ENDPOINT")))
+    # 回归：_load_audio_16k_float32 将 48kHz WAV 无损重采样为 16kHz float32 ndarray（绕过 PyAV metadata_errors 坑）
+    import wave as _w_test
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _tfw:
+        _w_path = _tfw.name
+    try:
+        with _w_test.open(_w_path, "wb") as _wf:
+            _wf.setnchannels(1)
+            _wf.setsampwidth(2)
+            _wf.setframerate(48000)
+            _wf.writeframes((np.zeros(4800, dtype="<i2")).tobytes())
+        _arr16 = audio_align._load_audio_16k_float32(_w_path)
+        check("_load_audio_16k_float32 将 48kHz WAV 转为 16kHz float32 数组绕过 PyAV",
+              isinstance(_arr16, np.ndarray) and _arr16.dtype == np.float32 and len(_arr16) == 1600,
+              str((type(_arr16), getattr(_arr16, "dtype", None), len(_arr16) if hasattr(_arr16, "__len__") else None)))
+    finally:
+        try:
+            os.unlink(_w_path)
+        except OSError:
+            pass
 
     asr_words = [
         {"start": 0.62, "end": 0.90, "word": "救命"},
