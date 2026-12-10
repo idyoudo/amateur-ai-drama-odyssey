@@ -199,6 +199,48 @@ class UsageLog(Base):
     created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
 
+class ModelCallLog(Base):
+    """全量大模型接口调用日志表（M14/M17：起止时间、日期、耗时、项目ID、受控关键结果摘要）。"""
+    __tablename__ = "model_call_logs"
+    __table_args__ = (
+        Index("ix_model_call_logs_project_date", "project_id", "call_date"),
+        Index("ix_model_call_logs_date_kind", "call_date", "kind"),
+        Index("ix_model_call_logs_model_status", "model", "status"),
+        Index("ix_model_call_logs_started_at", "started_at"),
+        Index("ix_model_call_logs_task_id", "provider_task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    episode_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    shot_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    call_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=False, default=_now)
+    ended_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=False, default=_now)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    operation: Mapped[str] = mapped_column(String(24), nullable=False, default="submit")
+    action: Mapped[str] = mapped_column(String(64), nullable=True)
+    vendor: Mapped[str] = mapped_column(String(48), nullable=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=True)
+    endpoint: Mapped[str] = mapped_column(String(256), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="success")
+    http_status: Mapped[int] = mapped_column(Integer, nullable=True)
+    provider_task_id: Mapped[str] = mapped_column(String(128), nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    image_count: Mapped[int] = mapped_column(Integer, default=0)
+    video_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    audio_chars: Mapped[int] = mapped_column(Integer, default=0)
+    error_code: Mapped[str] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str] = mapped_column(String(512), nullable=True)
+    request_summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    result_summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+
+
 class ModuleParams(Base):
     """项目级模块参数（每个模块的关键输入，未填用推荐默认值）。"""
     __tablename__ = "module_params"
@@ -571,6 +613,11 @@ def ensure_schema_upgrades(engine):
             "CREATE INDEX IF NOT EXISTS ix_usage_logs_project_ep ON usage_logs (project_id, episode_id)",
             "CREATE INDEX IF NOT EXISTS ix_episode_plans_proj_arc ON episode_plans (project_id, arc_no, episode_no)",
             "CREATE INDEX IF NOT EXISTS ix_batch_runs_project ON batch_runs (project_id)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_project_date ON model_call_logs (project_id, call_date)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_date_kind ON model_call_logs (call_date, kind)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_model_status ON model_call_logs (model, status)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_started_at ON model_call_logs (started_at)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_task_id ON model_call_logs (provider_task_id)",
         ]
         for stmt in ddl_indexes:
             try:

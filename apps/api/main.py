@@ -21,9 +21,11 @@ from film import marketing as marketing_mod
 from film import novels as novel_parser
 from film import safety as safety_mod
 from film import subtitles as subtitle_mod
+from film.jobs import call_logs as jobs_call_logs
 from film.jobs import db as jobs_db
 from film.projects import project as proj_mod
 from film.storage import media_cache
+from film.suppliers import call_logger as sup_call_logger
 from film.suppliers import config as sup_config
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///:memory:")
@@ -33,6 +35,9 @@ if DATABASE_URL in ("sqlite://", "sqlite:///:memory:"):
     # 内存库默认每线程一个空库；静态池让线程池共享同一连接
     from sqlalchemy.pool import StaticPool
     _engine_kwargs["poolclass"] = StaticPool
+elif not DATABASE_URL.startswith("sqlite"):
+    # 线上 PostgreSQL 开启 pool_pre_ping 与合理连接池上限，避免长耗时任务后断链与并发争池
+    _engine_kwargs.update(pool_pre_ping=True, pool_size=10, max_overflow=20, pool_recycle=1800)
 engine = create_engine(DATABASE_URL, **_engine_kwargs)
 jobs_db.configure_sqlite_pragmas(engine)
 jobs_db.ensure_schema_upgrades(engine)
@@ -94,6 +99,8 @@ try:
 except Exception:  # noqa: BLE001
     pass
 Session = sessionmaker(bind=engine, expire_on_commit=False)
+if sup_call_logger.get_log_sink() is None:
+    sup_call_logger.set_log_sink(jobs_call_logs.make_db_log_sink(Session, db_url=DATABASE_URL))
 
 
 def _seed_model_providers_from_legacy():
@@ -251,6 +258,44 @@ async def auth_middleware(request, call_next):
             if path.startswith("/api/models") and role != "admin":
                 return JSONResponse({"detail": "仅管理员可修改模型配置"}, status_code=403)
     return await call_next(request)
+
+
+_CTX_PROJECT_RE = None
+_CTX_EPISODE_RE = None
+_CTX_SHOT_RE = None
+
+
+def _derive_route_action(path: str) -> str:
+    p = str(path or "").strip("/")
+    if not p.startswith("api/"):
+        return ""
+    segs = [s for s in p.split("/")[1:] if not s.isdigit()]
+    if not segs:
+        return "api"
+    return "_".join(segs[-2:])[:64]
+
+
+@app.middleware("http")
+async def model_call_context_middleware(request, call_next):
+    """自动从 API 路径提取 project_id/episode_id/shot_id 注入调用日志上下文（兜底防漏打标）。"""
+    import re as _re
+    global _CTX_PROJECT_RE, _CTX_EPISODE_RE, _CTX_SHOT_RE
+    if _CTX_PROJECT_RE is None:
+        _CTX_PROJECT_RE = _re.compile(r"/api/(?:dramas|projects)/(\d+)\b")
+        _CTX_EPISODE_RE = _re.compile(r"/episodes/(\d+)\b")
+        _CTX_SHOT_RE = _re.compile(r"/shots/(\d+)\b")
+    path = request.url.path or ""
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    m_p = _CTX_PROJECT_RE.search(path)
+    m_e = _CTX_EPISODE_RE.search(path)
+    m_s = _CTX_SHOT_RE.search(path)
+    pid = int(m_p.group(1)) if m_p else None
+    eid = int(m_e.group(1)) if m_e else None
+    sid = int(m_s.group(1)) if m_s else None
+    act = _derive_route_action(path)
+    with sup_call_logger.call_context(project_id=pid, episode_id=eid, shot_id=sid, default_action=act, replace=True):
+        return await call_next(request)
 
 
 class CreateJob(BaseModel):
@@ -2009,6 +2054,140 @@ def get_usage_summary(project_id: Optional[int] = None):
         return _usage_summary(s, project_id=project_id)
 
 
+@app.get("/api/model-logs")
+def list_model_call_logs(
+    project_id: Optional[int] = None,
+    episode_id: Optional[int] = None,
+    shot_id: Optional[int] = None,
+    kind: Optional[str] = None,
+    vendor: Optional[str] = None,
+    model: Optional[str] = None,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    operation: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """查询大模型接口调用日志明细（支持按项目/日期/类型/模型/状态过滤与分页）。"""
+    with Session() as s:
+        return jobs_call_logs.query_model_call_logs(
+            s,
+            project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            kind=kind, vendor=vendor, model=model, action=action,
+            status=status, operation=operation, date_from=date_from, date_to=date_to,
+            limit=limit, offset=offset,
+        )
+
+
+@app.get("/api/model-logs/analytics")
+def get_model_call_logs_analytics(
+    project_id: Optional[int] = None,
+    episode_id: Optional[int] = None,
+    shot_id: Optional[int] = None,
+    kind: Optional[str] = None,
+    vendor: Optional[str] = None,
+    model: Optional[str] = None,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    operation: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
+    """多维分析大模型接口调用日志（总览/按日趋势/按模型/按环节/按项目/最近异常）。"""
+    with Session() as s:
+        return jobs_call_logs.analyze_model_call_logs(
+            s,
+            project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            kind=kind, vendor=vendor, model=model, action=action,
+            status=status, operation=operation, date_from=date_from, date_to=date_to,
+        )
+
+
+@app.get("/api/model-logs/export")
+def export_model_call_logs_csv_api(
+    project_id: Optional[int] = None,
+    episode_id: Optional[int] = None,
+    shot_id: Optional[int] = None,
+    kind: Optional[str] = None,
+    vendor: Optional[str] = None,
+    model: Optional[str] = None,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    operation: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    max_rows: int = 5000,
+):
+    """导出大模型调用日志 CSV（UTF-8 BOM，Excel/Pandas 直接打开分析）。"""
+    with Session() as s:
+        csv_text = jobs_call_logs.export_model_call_logs_csv(
+            s,
+            project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            kind=kind, vendor=vendor, model=model, action=action,
+            status=status, operation=operation, date_from=date_from, date_to=date_to,
+            max_rows=max_rows,
+        )
+    fname = "model_call_logs%s.csv" % (("_p%d" % int(project_id)) if project_id is not None else "")
+    return Response(
+        content=csv_text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % fname},
+    )
+
+
+@app.get("/api/dramas/{project_id}/model-logs")
+def list_project_model_call_logs(
+    project_id: int,
+    episode_id: Optional[int] = None,
+    shot_id: Optional[int] = None,
+    kind: Optional[str] = None,
+    vendor: Optional[str] = None,
+    model: Optional[str] = None,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    operation: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """按项目查询大模型接口调用日志明细。"""
+    with Session() as s:
+        return jobs_call_logs.query_model_call_logs(
+            s,
+            project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            kind=kind, vendor=vendor, model=model, action=action,
+            status=status, operation=operation, date_from=date_from, date_to=date_to,
+            limit=limit, offset=offset,
+        )
+
+
+@app.get("/api/dramas/{project_id}/model-logs/analytics")
+def get_project_model_call_logs_analytics(
+    project_id: int,
+    episode_id: Optional[int] = None,
+    shot_id: Optional[int] = None,
+    kind: Optional[str] = None,
+    vendor: Optional[str] = None,
+    model: Optional[str] = None,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    operation: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
+    """按项目多维分析大模型接口调用日志。"""
+    with Session() as s:
+        return jobs_call_logs.analyze_model_call_logs(
+            s,
+            project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            kind=kind, vendor=vendor, model=model, action=action,
+            status=status, operation=operation, date_from=date_from, date_to=date_to,
+        )
+
+
 @app.get("/api/dramas")
 def list_projects(q: Optional[str] = None, limit: Optional[int] = None, offset: int = 0,
                   sort: str = "id", fields: Optional[str] = None):
@@ -2621,11 +2800,12 @@ def run_project(project_id: int, reset_shots: bool = False):
             if _ep == 1:
                 excerpt = _novel_excerpt_for_episode(s, p, 1)
                 try:
-                    ol, cp1 = m2gen.generate_outline(
-                        p.logline, real_text_ad, episode=1, mode=script_mode,
-                        genre=p.genre or "", formula=formula_name,
-                        characters=char_names, memory_context=excerpt,
-                        existing_locations=(p.source_meta or {}).get("locations") or [])
+                    with sup_call_logger.call_context(project_id=project_id, episode_id=1, action="script_ep1"):
+                        ol, cp1 = m2gen.generate_outline(
+                            p.logline, real_text_ad, episode=1, mode=script_mode,
+                            genre=p.genre or "", formula=formula_name,
+                            characters=char_names, memory_context=excerpt,
+                            existing_locations=(p.source_meta or {}).get("locations") or [])
                     ep1_meta = {"real_llm": bool(cp1.get("real_llm")),
                                 "usage": cp1.get("usage") or {},
                                 "elapsed_ms": cp1.get("elapsed_ms") or 0}
@@ -2725,11 +2905,12 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         mem_parts = [x for x in (roll_ctx, excerpt, ("导演补充要求：" + extra_note if extra_note else "")) if x]
         mem = "\n\n".join(mem_parts).strip()
         try:
-            ol, cp = m2gen.generate_outline(
-                p.logline, text_ad, episode=ep, mode=script_mode,
-                genre=p.genre or "", formula=formula_name,
-                characters=char_names, memory_context=mem,
-                existing_locations=(p.source_meta or {}).get("locations") or [])
+            with sup_call_logger.call_context(project_id=project_id, episode_id=ep, action="script_rewrite"):
+                ol, cp = m2gen.generate_outline(
+                    p.logline, text_ad, episode=ep, mode=script_mode,
+                    genre=p.genre or "", formula=formula_name,
+                    characters=char_names, memory_context=mem,
+                    existing_locations=(p.source_meta or {}).get("locations") or [])
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="AI 精写剧本失败：%s" % e)
         if ol.get("extracted_characters"):
@@ -2750,13 +2931,14 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         table_read_report = None
         if ol.get("form") == "short_drama" and bool(body.get("enable_table_read", True)):
             from film.script import table_read as tr_mod
-            polished_scenes, table_read_report = tr_mod.run_table_read_polish(
-                title=p.title or "",
-                genre=p.genre or "",
-                scenes=ol.get("scenes") or [],
-                narrative_pacing=narrative_pacing,
-                text_adapter=(text_ad if (real_mode and bool(cp.get("real_llm"))) else None),
-            )
+            with sup_call_logger.call_context(project_id=project_id, episode_id=ep, action="script_table_read"):
+                polished_scenes, table_read_report = tr_mod.run_table_read_polish(
+                    title=p.title or "",
+                    genre=p.genre or "",
+                    scenes=ol.get("scenes") or [],
+                    narrative_pacing=narrative_pacing,
+                    text_adapter=(text_ad if (real_mode and bool(cp.get("real_llm"))) else None),
+                )
             ol["scenes"] = polished_scenes
             if table_read_report and table_read_report.get("usage"):
                 _record_usage(s, "text", "script_table_read", (proj_cfg.get("text") or {}).get("model", ""),
@@ -2767,7 +2949,8 @@ def rewrite_episode_script(project_id: int, body: dict = None):
         from film import props as props_mod
         sm_prop_pre = dict(p.source_meta or {})
         existing_props_pre = [x for x in (sm_prop_pre.get("props") or []) if isinstance(x, dict)]
-        extracted_props_pre = props_mod.extract_hero_props_with_llm(
+        with sup_call_logger.call_context(project_id=project_id, episode_id=ep, action="prop_extract"):
+            extracted_props_pre = props_mod.extract_hero_props_with_llm(
             title=p.title or "",
             logline=p.logline or "",
             novel_text=excerpt or "",
@@ -2841,14 +3024,15 @@ def rewrite_episode_script(project_id: int, body: dict = None):
                     vc["aesthetic_preset"] = (p.source_meta or {}).get("aesthetic_preset")
                 # V4.0 默认开启真实 AI 导演分镜（use_director_llm=True），并透传 narrative_pacing + props
                 use_dir_llm = bool(body.get("use_director_llm", True))
-                new_shots, dir_meta = dir_sb.generate_continuous_storyboard(
-                    ol["scenes"], vc, char_names, bibles,
-                    locations=(p.source_meta or {}).get("locations") or [],
-                    text_adapter=(text_ad if (use_dir_llm and real_mode) else None),
-                    aspect=aspect,
-                    narrative_pacing=narrative_pacing,
-                    props=merged_props_pre,
-                )
+                with sup_call_logger.call_context(project_id=project_id, episode_id=ep, action="director_storyboard"):
+                    new_shots, dir_meta = dir_sb.generate_continuous_storyboard(
+                        ol["scenes"], vc, char_names, bibles,
+                        locations=(p.source_meta or {}).get("locations") or [],
+                        text_adapter=(text_ad if (use_dir_llm and real_mode) else None),
+                        aspect=aspect,
+                        narrative_pacing=narrative_pacing,
+                        props=merged_props_pre,
+                    )
                 if isinstance(dir_meta, dict) and (dir_meta.get("usage") or {}).get("total_tokens"):
                     _record_usage(s, "text", "director_storyboard", (proj_cfg.get("text") or {}).get("model", ""),
                                   project_id=project_id, episode_id=ep,
@@ -3191,13 +3375,14 @@ def batch_shots(project_id: int, body: dict):
                     vlm_fail_reasons = []
                     for _kf_att in range(2):
                         req_n = shot_best_of_n if _kf_att == 0 else 1
-                        sub, used_img_cfg, fb_img_reason = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
-                            "prompt": cur_prompt,
-                            "negative_prompt": neg_kf,
-                            "reference_images": refs,
-                            "n": req_n,
-                            "size": img_size,
-                        })
+                        with sup_call_logger.call_context(project_id=project_id, episode_id=r.episode_id, shot_id=r.id, action="shot_batch"):
+                            sub, used_img_cfg, fb_img_reason = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                                "prompt": cur_prompt,
+                                "negative_prompt": neg_kf,
+                                "reference_images": refs,
+                                "n": req_n,
+                                "size": img_size,
+                            })
                         if fb_img_reason:
                             cont["image_fallback_reason"] = fb_img_reason
                         cont["image_model"] = used_img_cfg.get("model", "")
@@ -3220,14 +3405,15 @@ def batch_shots(project_id: int, body: dict):
                         if len(persisted_urls) >= 2:
                             cand_local_paths = [media_cache.local_media_path(pu_c) for pu_c in persisted_urls]
                             if enable_vlm_gate and text_cfg_kf and all(cand_local_paths[:2]):
-                                pairwise_vlm_res = _vlm_j.judge_keyframe_pairwise(
-                                    cand_local_paths[:2],
-                                    loc_img_path=local_loc_anchor or "",
-                                    portrait_paths=local_portraits,
-                                    prop_img_path=local_prop_anchor or "",
-                                    shot_meta=shot_meta_vlm,
-                                    text_cfg=text_cfg_kf,
-                                )
+                                with sup_call_logger.call_context(project_id=project_id, episode_id=r.episode_id, shot_id=r.id, action="vlm_gate_pairwise"):
+                                    pairwise_vlm_res = _vlm_j.judge_keyframe_pairwise(
+                                        cand_local_paths[:2],
+                                        loc_img_path=local_loc_anchor or "",
+                                        portrait_paths=local_portraits,
+                                        prop_img_path=local_prop_anchor or "",
+                                        shot_meta=shot_meta_vlm,
+                                        text_cfg=text_cfg_kf,
+                                    )
                                 if pairwise_vlm_res.get("usage"):
                                     _record_usage(s, "text", "vlm_gate_pairwise", text_cfg_kf.get("model", ""),
                                                   project_id=project_id, episode_id=r.episode_id,
@@ -3288,14 +3474,15 @@ def batch_shots(project_id: int, body: dict):
                             vlm_qc = pairwise_vlm_res
                             cont["keyframe_vlm_qc"] = vlm_qc
                         elif enable_vlm_gate and text_cfg_kf and not (retry_hints and _kf_att == 0):
-                            vlm_qc = _vlm_j.judge_keyframe_continuity(
-                                local_kf,
-                                loc_img_path=local_loc_anchor or "",
-                                portrait_paths=local_portraits,
-                                prop_img_path=local_prop_anchor or "",
-                                shot_meta=shot_meta_vlm,
-                                text_cfg=text_cfg_kf,
-                            )
+                            with sup_call_logger.call_context(project_id=project_id, episode_id=r.episode_id, shot_id=r.id, action="vlm_gate_keyframe"):
+                                vlm_qc = _vlm_j.judge_keyframe_continuity(
+                                    local_kf,
+                                    loc_img_path=local_loc_anchor or "",
+                                    portrait_paths=local_portraits,
+                                    prop_img_path=local_prop_anchor or "",
+                                    shot_meta=shot_meta_vlm,
+                                    text_cfg=text_cfg_kf,
+                                )
                             cont["keyframe_vlm_qc"] = vlm_qc
                             if vlm_qc.get("usage"):
                                 _record_usage(s, "text", "vlm_gate_keyframe", text_cfg_kf.get("model", ""),
@@ -3336,13 +3523,14 @@ def batch_shots(project_id: int, body: dict):
                             for _bp_u in bound_prop_imgs[:1]:
                                 lf_refs.append(media_cache.resolve_for_provider(_bp_u))
                             lf_prompt = _props_b.compile_kinetic_end_frame_prompt(base_safe, matched_props=matched_props)
-                            lf_sub = img_ad.submit({
-                                "prompt": lf_prompt,
-                                "negative_prompt": neg_kf,
-                                "reference_images": lf_refs,
-                                "n": 1,
-                                "size": img_size,
-                            })
+                            with sup_call_logger.call_context(project_id=project_id, episode_id=r.episode_id, shot_id=r.id, action="shot_kinetic_last_frame"):
+                                lf_sub = img_ad.submit({
+                                    "prompt": lf_prompt,
+                                    "negative_prompt": neg_kf,
+                                    "reference_images": lf_refs,
+                                    "n": 1,
+                                    "size": img_size,
+                                })
                             lf_raw = str(lf_sub.get("url") or "").strip()
                             if lf_raw:
                                 lf_url = media_cache.persist_remote_media(lf_raw, kind="image", default_ext=".png", strict=True)
@@ -3464,12 +3652,13 @@ def _synthesize_shot_voice_in_session(s, sh, body=None):
         voice_key=voice,
     )
     if real_mode:
-        sub = tts_ad.submit({
-            "prompt": tts_text,
-            "voice": voice or "longanlufeng",
-            "instruction": acting_spec["instruction"],
-            "rate": acting_spec["rate"],
-        })
+        with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_voice"):
+            sub = tts_ad.submit({
+                "prompt": tts_text,
+                "voice": voice or "longanlufeng",
+                "instruction": acting_spec["instruction"],
+                "rate": acting_spec["rate"],
+            })
         raw_voice_url = str(sub.get("url") or "").strip()
         audio_bytes = sub.get("audio_bytes")
         cont["source_voice_url"] = raw_voice_url
@@ -3765,29 +3954,31 @@ def gen_shot_video(shot_id: int, body: dict = None):
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
             _spec_fb_reason = _forced_fb_reason
-            try:
-                sub = vid_ad.submit(submit_payload)
-            except Exception as e:  # noqa: BLE001
-                # 仅在专精路由遇确定性 4xx 拒单（零扣费，如额度不足/参数拒收）时自动降级回主方案，网络超时绝不重复提交防双扣！
-                _emsg = str(e)
-                _is_det_reject = any(code in _emsg for code in (" 400", " 401", " 402", " 403", " 404", " 422"))
-                _base_vid_cfg = _project_model_config(sh.project_id).get("video", {})
-                if route_res.get("routed") and _is_det_reject and _base_vid_cfg.get("model") and _base_vid_cfg.get("api_key"):
-                    _fb_ad = sup_adapter.make_adapter("video", _base_vid_cfg)
-                    if not isinstance(_fb_ad, sup_adapter.MockProvider):
-                        try:
-                            sub = _fb_ad.submit(submit_payload)
-                            _spec_fb_reason = "专精方案拒单已自动降级主方案：%s" % _emsg[:120]
-                            vid_cfg = _base_vid_cfg
-                            route_res = dict(route_res, profile_id=_base_vid_cfg.get("profile_id"),
-                                             profile_name=_base_vid_cfg.get("profile_name") or "主方案降级",
-                                             fallback=True)
-                        except Exception as e2:  # noqa: BLE001
-                            raise HTTPException(status_code=502, detail="单镜视频提交失败（专精:%s；降级:%s）" % (_emsg[:120], str(e2)[:120]))
+            with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_video"):
+                try:
+                    sub = vid_ad.submit(submit_payload)
+                except Exception as e:  # noqa: BLE001
+                    # 仅在专精路由遇确定性 4xx 拒单（零扣费，如额度不足/参数拒收）时自动降级回主方案，网络超时绝不重复提交防双扣！
+                    _emsg = str(e)
+                    _is_det_reject = any(code in _emsg for code in (" 400", " 401", " 402", " 403", " 404", " 422"))
+                    _base_vid_cfg = _project_model_config(sh.project_id).get("video", {})
+                    if route_res.get("routed") and _is_det_reject and _base_vid_cfg.get("model") and _base_vid_cfg.get("api_key"):
+                        _fb_ad = sup_adapter.make_adapter("video", _base_vid_cfg)
+                        if not isinstance(_fb_ad, sup_adapter.MockProvider):
+                            try:
+                                with sup_call_logger.call_context(action="shot_video_fallback"):
+                                    sub = _fb_ad.submit(submit_payload)
+                                _spec_fb_reason = "专精方案拒单已自动降级主方案：%s" % _emsg[:120]
+                                vid_cfg = _base_vid_cfg
+                                route_res = dict(route_res, profile_id=_base_vid_cfg.get("profile_id"),
+                                                 profile_name=_base_vid_cfg.get("profile_name") or "主方案降级",
+                                                 fallback=True)
+                            except Exception as e2:  # noqa: BLE001
+                                raise HTTPException(status_code=502, detail="单镜视频提交失败（专精:%s；降级:%s）" % (_emsg[:120], str(e2)[:120]))
+                        else:
+                            raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
                     else:
                         raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
-                else:
-                    raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
             import time as _time
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
@@ -3858,7 +4049,8 @@ def refresh_shot_video(shot_id: int):
             return {"shot_id": shot_id, "status": cont.get("video_status") or "已完成",
                     "video_url": cont.get("video_url")}
         try:
-            q = vid_ad.query(tid)
+            with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_video_poll"):
+                q = vid_ad.query(tid)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="查询单镜视频状态失败：%s" % e)
         if q.get("status") == "done":
@@ -3960,14 +4152,15 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
         bibles, _ = _project_character_maps(s, sh.project_id)
 
         text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {})) if use_ai_rewrite else None
-        safe_prompt, ai_rewritten, rw_usage, rw_ms = safety_mod.de_celebrity_prompt(
-            sh.prompt or ("镜头 %d" % sh.shot_no),
-            characters=sh.characters or [],
-            character_bibles=bibles,
-            style_key=preset["key"],
-            custom_hint=custom_hint,
-            text_adapter=text_ad,
-        )
+        with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="safe_prompt_rewrite"):
+            safe_prompt, ai_rewritten, rw_usage, rw_ms = safety_mod.de_celebrity_prompt(
+                sh.prompt or ("镜头 %d" % sh.shot_no),
+                characters=sh.characters or [],
+                character_bibles=bibles,
+                style_key=preset["key"],
+                custom_hint=custom_hint,
+                text_adapter=text_ad,
+            )
         sh.prompt = safe_prompt
         cont = dict(sh.continuity or {})
         cont["safe_style"] = preset["key"]
@@ -3987,13 +4180,14 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
         if regen_img:
             if real_img:
                 try:
-                    sub = img_ad.submit({
-                        "prompt": safe_prompt,
-                        "negative_prompt": _DEFAULT_NEG_PROMPT,
-                        "reference_images": [],
-                        "n": 1,
-                        "size": aspec_sr["img_size"],
-                    })
+                    with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="safe_regen_image"):
+                        sub = img_ad.submit({
+                            "prompt": safe_prompt,
+                            "negative_prompt": _DEFAULT_NEG_PROMPT,
+                            "reference_images": [],
+                            "n": 1,
+                            "size": aspec_sr["img_size"],
+                        })
                 except Exception as e:  # noqa: BLE001
                     emsg = str(e)
                     if "Arrearage" in emsg or "overdue" in emsg.lower():
@@ -4047,7 +4241,8 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
                     if drv_u:
                         vpayload["audio_url"] = drv_u
                 try:
-                    vsub = vid_ad.submit(vpayload)
+                    with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="safe_regen_video"):
+                        vsub = vid_ad.submit(vpayload)
                 except Exception as e:  # noqa: BLE001
                     emsg = str(e)
                     if "Arrearage" in emsg or "overdue" in emsg.lower():
@@ -4140,11 +4335,12 @@ def surgical_shot_lipsync(shot_id: int, body: dict = None):
             pub_vid = media_cache.resolve_for_provider(vid_u)
             pub_aud = _resolve_public_audio_url({"voice_url": aud_u}) or media_cache.resolve_for_provider(aud_u)
             try:
-                sub = ls_ad.submit({
-                    "video_url": pub_vid,
-                    "audio_url": pub_aud,
-                    "prompt": str(sh.dialogue or sh.prompt or "")[:120],
-                })
+                with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_surgical_lipsync"):
+                    sub = ls_ad.submit({
+                        "video_url": pub_vid,
+                        "audio_url": pub_aud,
+                        "prompt": str(sh.dialogue or sh.prompt or "")[:120],
+                    })
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜口型修复失败：%s" % e)
             raw_v = str(sub.get("url") or "").strip()
@@ -4206,13 +4402,14 @@ def gen_candidates(shot_id: int):
             refs = [media_cache.resolve_for_provider(portraits[cn])
                     for cn in (sh.characters or []) if portraits.get(cn)]
             try:
-                sub = img_ad.submit({
-                    "prompt": _apply_safety_prompt(sh.prompt or ("镜头 %d" % sh.shot_no)),
-                    "negative_prompt": _DEFAULT_NEG_PROMPT,
-                    "reference_images": refs,
-                    "n": 2,
-                    "size": aspec_c["img_size"],
-                })
+                with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_candidates"):
+                    sub = img_ad.submit({
+                        "prompt": _apply_safety_prompt(sh.prompt or ("镜头 %d" % sh.shot_no)),
+                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "reference_images": refs,
+                        "n": 2,
+                        "size": aspec_c["img_size"],
+                    })
                 raw_urls = [u for u in (sub.get("urls") or ([sub.get("url")] if sub.get("url") else [])) if u]
                 urls = [media_cache.persist_remote_media(u, kind="image", default_ext=".png", strict=True) for u in raw_urls]
                 _record_usage(s, "image", "shot_candidates", img_cfg.get("model", ""),
@@ -4350,7 +4547,8 @@ def playground_generate(body: dict):
             payload = {"prompt": prompt, "reference_images": refs}
             if body.get("voice"):
                 payload["voice"] = body["voice"]
-            sub = ad.submit(payload)
+            with sup_call_logger.call_context(action="playground_" + sup_kind):
+                sub = ad.submit(payload)
             if sub.get("status") == "done" and sub.get("url"):
                 _mk = "audio" if sup_kind == "tts" else ("video" if sup_kind == "video" else "image")
                 _ext = ".mp3" if _mk == "audio" else (".mp4" if _mk == "video" else ".png")
@@ -4397,7 +4595,8 @@ def playground_refresh(task_id: int):
             s.commit()
             return {"id": t.id, "status": t.status, "result_key": rk}
         try:
-            q = ad.query(remote_id)
+            with sup_call_logger.call_context(action="playground_" + sup_kind + "_poll"):
+                q = ad.query(remote_id)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="查询任务状态失败：%s" % e)
         if q.get("status") == "done":
@@ -6359,12 +6558,13 @@ def gen_character_voice_sample(project_id: int, char_id: int, body: dict = None)
         pitch_ratio = acting_mod.get_voice_pitch_ratio(voice, tts_cfg.get("model", ""))
         if real_mode:
             try:
-                sub = tts_ad.submit({
-                    "prompt": tts_text,
-                    "voice": voice,
-                    "instruction": acting_spec["instruction"],
-                    "rate": acting_spec["rate"],
-                })
+                with sup_call_logger.call_context(project_id=project_id, action="char_voice_sample"):
+                    sub = tts_ad.submit({
+                        "prompt": tts_text,
+                        "voice": voice,
+                        "instruction": acting_spec["instruction"],
+                        "rate": acting_spec["rate"],
+                    })
                 raw_voice_url = str(sub.get("url") or "").strip()
                 audio_bytes = sub.get("audio_bytes")
                 if audio_bytes:
@@ -6484,13 +6684,14 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
             raw_url = ""
             for _att_p in range(2):
                 try:
-                    sub, used_img_p, _fb_r = _submit_image_with_fallback(img_ad, img_cfg_p, fb_img_cfg_p, {
-                        "prompt": cur_p,
-                        "negative_prompt": neg_p,
-                        "reference_images": pack_refs,
-                        "n": 1,
-                        "size": aspec_cp["img_size"],
-                    })
+                    with sup_call_logger.call_context(project_id=project_id, action="character_portrait"):
+                        sub, used_img_p, _fb_r = _submit_image_with_fallback(img_ad, img_cfg_p, fb_img_cfg_p, {
+                            "prompt": cur_p,
+                            "negative_prompt": neg_p,
+                            "reference_images": pack_refs,
+                            "n": 1,
+                            "size": aspec_cp["img_size"],
+                        })
                 except Exception as e:  # noqa: BLE001
                     raise HTTPException(status_code=502, detail="生成定妆照失败：%s" % e)
                 raw_url = str(sub.get("url") or "").strip()
@@ -6505,12 +6706,13 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                 local_cp = media_cache.local_media_path(url)
                 if local_cp and text_cfg_p and norm_pack_view == "front_neutral":
                     vis_c = (bib.get("visual") or {})
-                    appeal_qc = _vlm_p.judge_character_appeal(
-                        local_cp,
-                        char_meta={"name": c.name, "expect": str(vis_c.get("appearance") or "")[:48]},
-                        aesthetic_label=aesthetic_preset["label"],
-                        text_cfg=text_cfg_p,
-                    )
+                    with sup_call_logger.call_context(project_id=project_id, action="vlm_gate_character_appeal"):
+                        appeal_qc = _vlm_p.judge_character_appeal(
+                            local_cp,
+                            char_meta={"name": c.name, "expect": str(vis_c.get("appearance") or "")[:48]},
+                            aesthetic_label=aesthetic_preset["label"],
+                            text_cfg=text_cfg_p,
+                        )
                     if appeal_qc.get("usage"):
                         _record_usage(s, "text", "vlm_gate_character_appeal", text_cfg_p.get("model", ""),
                                       project_id=project_id, usage=appeal_qc.get("usage"))
@@ -6574,11 +6776,12 @@ def generate_prop_anchors(project_id: int, body: dict = None):
         sc = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.id.desc())).first()
         existing_props = [x for x in (sm.get("props") or []) if isinstance(x, dict)]
         text_ad_pr = sup_adapter.make_adapter("text", _project_model_config(project_id).get("text", {}))
-        extracted = props_mod.extract_hero_props_with_llm(
-            title=p.title or "", logline=p.logline or "", novel_text=nov_txt,
-            scenes=(sc.scenes if sc else None),
-            text_adapter=text_ad_pr,
-        )
+        with sup_call_logger.call_context(project_id=project_id, action="prop_extract"):
+            extracted = props_mod.extract_hero_props_with_llm(
+                title=p.title or "", logline=p.logline or "", novel_text=nov_txt,
+                scenes=(sc.scenes if sc else None),
+                text_adapter=text_ad_pr,
+            )
         # 保留既有已生成的资产图，同时补充新提取的核心道具/生物
         by_name = {str(x.get("name") or ""): dict(x) for x in existing_props}
         merged_props = []
@@ -6617,12 +6820,13 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                 url_pr = ""
                 vlm_pr = None
                 for _att_pr in range(2):
-                    sub, used_img_pr, _fb_pr = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
-                        "prompt": cur_pr,
-                        "negative_prompt": neg_pr,
-                        "n": 1,
-                        "size": aspec_pr["img_size"],
-                    })
+                    with sup_call_logger.call_context(project_id=project_id, action="prop_anchor"):
+                        sub, used_img_pr, _fb_pr = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                            "prompt": cur_pr,
+                            "negative_prompt": neg_pr,
+                            "n": 1,
+                            "size": aspec_pr["img_size"],
+                        })
                     raw_u = str(sub.get("url") or "").strip()
                     if not raw_u:
                         continue
@@ -6633,7 +6837,8 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                                   elapsed_ms=sub.get("elapsed_ms") or 0)
                     lp_pr = media_cache.local_media_path(url_pr)
                     if lp_pr and text_cfg_pr:
-                        vlm_pr = _vlm_pr.judge_prop_anchor(lp_pr, prop_meta=prop, text_cfg=text_cfg_pr)
+                        with sup_call_logger.call_context(project_id=project_id, action="vlm_gate_prop_anchor"):
+                            vlm_pr = _vlm_pr.judge_prop_anchor(lp_pr, prop_meta=prop, text_cfg=text_cfg_pr)
                         if vlm_pr.get("usage"):
                             _record_usage(s, "text", "vlm_gate_prop_anchor", text_cfg_pr.get("model", ""),
                                           project_id=project_id, usage=vlm_pr.get("usage"))
@@ -7160,24 +7365,25 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
                 item["image_path"] = media_cache.local_media_path(loc.get("image_key") or "") or ""
                 locs_data.append(item)
         text_cfg = _project_model_config(project_id).get("text", {}) if run_vlm else None
-        report = _rg_api.run_episode_release_gate(
-            mp4_path=mp4_path,
-            shots_data=shots_data,
-            locations_data=locs_data,
-            episode_meta={
-                "title": p.title,
-                "episode": int(episode_no),
-                "genre": p.genre or "",
-                "style": p.style or "",
-                "audio_mode": eff_audio_mode,
-                "cast_summary": cast_summary,
-            },
-            expected_aspect=aspec["raw_aspect"],
-            target_lufs=aspec["target_lufs"],
-            text_cfg=text_cfg,
-            run_vlm=run_vlm,
-            audio_mode=eff_audio_mode,
-        )
+        with sup_call_logger.call_context(project_id=project_id, episode_id=int(episode_no), action="release_gate"):
+            report = _rg_api.run_episode_release_gate(
+                mp4_path=mp4_path,
+                shots_data=shots_data,
+                locations_data=locs_data,
+                episode_meta={
+                    "title": p.title,
+                    "episode": int(episode_no),
+                    "genre": p.genre or "",
+                    "style": p.style or "",
+                    "audio_mode": eff_audio_mode,
+                    "cast_summary": cast_summary,
+                },
+                expected_aspect=aspec["raw_aspect"],
+                target_lufs=aspec["target_lufs"],
+                text_cfg=text_cfg,
+                run_vlm=run_vlm,
+                audio_mode=eff_audio_mode,
+            )
         for _g_key in ("R3_raw_video_clip_vlm", "M4_episode_director_vlm"):
             _g_usage = ((report.get("gates") or {}).get(_g_key) or {}).get("usage")
             if _g_usage and text_cfg:
@@ -7572,7 +7778,13 @@ def _is_auto_produce_cancelled(project_id: int, episode_no: int, job_id: int = N
 
 
 def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int = None, lease_epoch: int = 0) -> dict:
-    """持久化单集全自动制片执行器（供独立 worker 进程与本地内联队列共用）：
+    """持久化单集全自动制片执行器（供独立 worker 进程与本地内联队列共用；自动绑定项目/分集调用日志上下文）。"""
+    with sup_call_logger.call_context(project_id=int(project_id), episode_id=int(episode_no), default_action="auto_produce", replace=True):
+        return _execute_persisted_auto_produce_impl(project_id, episode_no, job_id=job_id, lease_epoch=lease_epoch)
+
+
+def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_id: int = None, lease_epoch: int = 0) -> dict:
+    """持久化单集全自动制片执行器实现：
     单集剧本/分镜 → 选角定妆/定景 → 7 项门禁 → 关键帧 → 按音频主权模式配音 → 同场串行/跨场并发视频 → 4轨MP4合成。
     """
     import time as _t
@@ -8051,7 +8263,8 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
                 "genre": (_p_r3.genre or "") if _p_r3 else "",
                 "cast_summary": _cast_sum_r3,
             }
-        r3_res = _rg_pipe.audit_raw_video_clips(_r3_inputs, episode_meta=_ep_meta_r3, text_cfg=_text_cfg_r3)
+        with sup_call_logger.call_context(project_id=project_id, episode_id=episode_no, action="vlm_gate_r3_raw_video"):
+            r3_res = _rg_pipe.audit_raw_video_clips(_r3_inputs, episode_meta=_ep_meta_r3, text_cfg=_text_cfg_r3)
         if r3_res.get("usage") and _text_cfg_r3:
             with Session() as s:
                 _record_usage(s, "text", "vlm_gate_r3_raw_video", _text_cfg_r3.get("model", ""),
@@ -8561,13 +8774,14 @@ def generate_location_anchors(project_id: int, body: dict = None):
                     url = ""
                     for _loc_att in range(2):
                         try:
-                            sub, used_img_loc, _fb_loc = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
-                                "prompt": cur_loc_prompt,
-                                "negative_prompt": loc_neg,
-                                "reference_images": [],
-                                "n": 1,
-                                "size": loc_size,
-                            })
+                            with sup_call_logger.call_context(project_id=project_id, action="location_anchor"):
+                                sub, used_img_loc, _fb_loc = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                                    "prompt": cur_loc_prompt,
+                                    "negative_prompt": loc_neg,
+                                    "reference_images": [],
+                                    "n": 1,
+                                    "size": loc_size,
+                                })
                         except Exception as e:  # noqa: BLE001
                             raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
                         raw_loc_url = str(sub.get("url") or "").strip()
@@ -8583,7 +8797,8 @@ def generate_location_anchors(project_id: int, body: dict = None):
                             break
                         loc_expected_aspect = "9:16" if is_vert_loc else "16:9"
                         t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
-                        vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
+                        with sup_call_logger.call_context(project_id=project_id, action="vlm_gate_location"):
+                            vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
                         if isinstance(vlm_loc_res, dict) and vlm_loc_res.get("usage") and text_cfg_loc:
                             _record_usage(s, "text", "vlm_gate_location", text_cfg_loc.get("model", ""),
                                           project_id=project_id, usage=vlm_loc_res.get("usage"))
@@ -8609,13 +8824,14 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 if real_mode:
                     try:
                         rev_refs = [media_cache.resolve_for_provider(loc["image_key"])] if media_cache.is_media_url(loc["image_key"]) else []
-                        sub_r, used_img_r, _fb_r = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
-                            "prompt": rev_prompt,
-                            "negative_prompt": loc_neg,
-                            "reference_images": rev_refs,
-                            "n": 1,
-                            "size": loc_size,
-                        })
+                        with sup_call_logger.call_context(project_id=project_id, action="location_reverse_anchor"):
+                            sub_r, used_img_r, _fb_r = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                                "prompt": rev_prompt,
+                                "negative_prompt": loc_neg,
+                                "reference_images": rev_refs,
+                                "n": 1,
+                                "size": loc_size,
+                            })
                         raw_ru = str(sub_r.get("url") or "").strip()
                         if raw_ru:
                             loc["reverse_image_key"] = media_cache.persist_remote_media(raw_ru, kind="image", default_ext=".png", strict=True)
@@ -8659,7 +8875,8 @@ def recheck_location_anchors_qc(project_id: int, body: dict = None):
             if not lp_loc:
                 continue
             t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
-            vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if run_vlm else {"verdict": "not_verified"}
+            with sup_call_logger.call_context(project_id=project_id, action="vlm_gate_location_recheck"):
+                vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if run_vlm else {"verdict": "not_verified"}
             loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
             checked += 1
         sm["locations"] = locs
@@ -8699,11 +8916,12 @@ def generate_director_storyboard_ep(project_id: int, episode_no: int, body: dict
         is_short = (p.episode_seconds or 1800) <= 300
         aspect = (p.delivery_spec or {}).get("master") or ("9:16" if is_short else "16:9")
 
-        new_shots, meta = dir_sb.generate_continuous_storyboard(
-            sc.scenes, vc, char_names, bibles, locs,
-            text_adapter=text_ad, aspect=aspect,
-            narrative_pacing=proj_pacing, props=proj_props,
-        )
+        with sup_call_logger.call_context(project_id=project_id, episode_id=int(episode_no), action="director_storyboard"):
+            new_shots, meta = dir_sb.generate_continuous_storyboard(
+                sc.scenes, vc, char_names, bibles, locs,
+                text_adapter=text_ad, aspect=aspect,
+                narrative_pacing=proj_pacing, props=proj_props,
+            )
         if meta.get("usage", {}).get("total_tokens"):
             _record_usage(s, "text", "director_storyboard", (proj_cfg.get("text") or {}).get("model", ""),
                           project_id=project_id, episode_id=int(episode_no),

@@ -1366,3 +1366,24 @@ class GoogleVeoProvider:
 
     def download(self, result):
         return {"object_key": "video/veo_out.mp4", "url": result.get("url")}
+
+
+# 全量供应商适配器透明接入调用日志埋点（不改变类身份与返回/异常语义；无 sink 时零开销）
+from . import call_logger as _call_logger  # noqa: E402
+
+for _cls, _kind, _async_q in (
+    (OpenAICompatText, "text", False),
+    (OpenAICompatImage, "image", False),
+    (OpenAICompatTTS, "tts", False),
+    (AsyncVideoProvider, "video", True),
+    (AsyncTaskProvider, "music", True),
+    (DashScopeImageProvider, "image", False),
+    (DashScopeVideoProvider, "video", True),
+    (DashScopeTTSProvider, "tts", False),
+    (VolcengineSeedreamImageProvider, "image", False),
+    (VolcengineSeedanceProvider, "video", True),
+    (KlingVideoProvider, "video", True),
+    (ViduVideoProvider, "video", True),
+    (GoogleVeoProvider, "video", True),
+):
+    _call_logger.instrument_adapter_class(_cls, _kind, async_query=_async_q)

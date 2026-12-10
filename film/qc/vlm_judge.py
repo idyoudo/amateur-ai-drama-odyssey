@@ -144,11 +144,16 @@ def _call_vlm_json(
     max_tokens: int = 380,
     max_side: int = 576,
     timeout: int = 45,
+    gate_name: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, Dict[str, Any]]:
     """调用多模态视觉模型（降分辨率 + 极简提示 + 关闭 thinking，将视觉 Token 压降 ~70%），返回 (parsed, err, usage)。"""
     if not _is_vlm_configured(text_cfg):
         return None, "未配置真实多模态模型（诚实标 not_verified）", {}
+    import datetime as _dt
+    import time as _t
     import httpx
+    from film.suppliers import call_logger as _call_logger
+
     base_url = str(text_cfg.get("api_url") or "").strip().rstrip("/")
     url = base_url if base_url.endswith("/chat/completions") else (base_url + "/chat/completions")
     model = str(text_cfg.get("model") or "qwen4-max").strip()
@@ -170,14 +175,39 @@ def _call_vlm_json(
     payload["enable_thinking"] = False
     payload["response_format"] = {"type": "json_object"}
     headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
+
+    started_at = _dt.datetime.utcnow()
+    t0 = _t.monotonic()
+
+    def _emit(parsed_v, err_v, usage_v, http_st=None):
+        _call_logger.log_vlm_call(
+            started_at=started_at,
+            ended_at=_dt.datetime.utcnow(),
+            duration_ms=int((_t.monotonic() - t0) * 1000),
+            api_url=url,
+            model=model,
+            gate_name=gate_name,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+            max_side=max_side,
+            parsed=parsed_v,
+            err=err_v,
+            usage=usage_v,
+            http_status=http_st,
+        )
+
     try:
         r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
         if r.status_code == 400:
             r = httpx.post(url, headers=headers, json=base_payload, timeout=timeout)
     except Exception as e:  # noqa: BLE001
-        return None, "VLM 请求异常：%s" % str(e)[:120], {}
+        err_s = "VLM 请求异常：%s" % str(e)[:120]
+        _emit(None, err_s, {}, http_st=None)
+        return None, err_s, {}
     if r.status_code >= 400:
-        return None, "VLM HTTP %d：%s" % (r.status_code, (r.text or "")[:120]), {}
+        err_s = "VLM HTTP %d：%s" % (r.status_code, (r.text or "")[:120])
+        _emit(None, err_s, {}, http_st=int(r.status_code))
+        return None, err_s, {}
     usage = {}
     try:
         data = r.json()
@@ -189,10 +219,15 @@ def _call_vlm_json(
         if not str(content).strip() and msg.get("reasoning_content"):
             content = str(msg.get("reasoning_content"))
     except Exception as e:  # noqa: BLE001
-        return None, "VLM 响应解析异常：%s" % str(e)[:120], usage
+        err_s = "VLM 响应解析异常：%s" % str(e)[:120]
+        _emit(None, err_s, usage, http_st=int(r.status_code))
+        return None, err_s, usage
     parsed = _extract_json_obj(str(content))
     if parsed is None:
-        return None, "VLM 返回非 JSON：%s" % str(content)[:160], usage
+        err_s = "VLM 返回非 JSON：%s" % str(content)[:160]
+        _emit(None, err_s, usage, http_st=int(r.status_code))
+        return None, err_s, usage
+    _emit(parsed, "", usage, http_st=int(r.status_code))
     return parsed, "", usage
 
 
@@ -273,7 +308,9 @@ def judge_location_anchor(
         str(loc.get("weather") or "晴"),
         str(loc.get("visual_anchor") or "")[:64],
     )
-    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    parsed, err, usage = _call_vlm_json(
+        im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512, gate_name="S1-S3:location_anchor"
+    )
     return _normalize_vlm_verdict(parsed, err, "S1-S3:location_anchor", usage=usage)
 
 
@@ -323,7 +360,9 @@ def judge_keyframe_continuity(
         action_txt or "自然演戏",
         len(exp_chars),
     )
-    parsed, err, usage = _call_vlm_json(strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=640)
+    parsed, err, usage = _call_vlm_json(
+        strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=640, gate_name="K2-K5:keyframe_vlm"
+    )
     return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm", usage=usage)
 
 
@@ -402,7 +441,9 @@ def judge_keyframe_pairwise(
         str(sm.get("time_of_day") or "日"),
         action_txt or "自然演戏",
     )
-    parsed, err, usage = _call_vlm_json(strip, sys_p, user_p, text_cfg, max_tokens=420, max_side=800)
+    parsed, err, usage = _call_vlm_json(
+        strip, sys_p, user_p, text_cfg, max_tokens=420, max_side=800, gate_name="K2-K5:pairwise_vlm"
+    )
     if parsed is None:
         return {
             "gate": "K2-K5:pairwise_vlm",
@@ -468,7 +509,9 @@ def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, bat
         if grid is None:
             last_err = "网格图拼接失败"
             continue
-        parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=max_side, timeout=60)
+        parsed, err, usage = _call_vlm_json(
+            grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=max_side, timeout=60, gate_name=gate_name
+        )
         res = _normalize_vlm_verdict(parsed, err, gate_name, usage=usage)
         if usage and isinstance(usage, dict):
             for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -597,7 +640,9 @@ def judge_character_appeal(
         str(cm.get("expect") or "")[:48],
         str(aesthetic_label or "")[:24],
     )
-    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    parsed, err, usage = _call_vlm_json(
+        im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512, gate_name="A1:character_appeal_vlm"
+    )
     res = _normalize_vlm_verdict(parsed, err, "A1:character_appeal_vlm", usage=usage)
     if res.get("verdict") == "pass" and isinstance(res.get("score"), int) and res["score"] < 78:
         res["verdict"] = "fail"
@@ -635,5 +680,7 @@ def judge_prop_anchor(
         str(pm.get("category") or "hero_prop"),
         str(pm.get("visual_anchor") or "")[:56],
     )
-    parsed, err, usage = _call_vlm_json(im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512)
+    parsed, err, usage = _call_vlm_json(
+        im, sys_p, user_p, text_cfg, max_tokens=360, max_side=512, gate_name="P1:prop_anchor_vlm"
+    )
     return _normalize_vlm_verdict(parsed, err, "P1:prop_anchor_vlm", usage=usage)

@@ -3351,7 +3351,275 @@ async function renderCost() {
           ${bar(x.value)}</div>`).join("")}</div>
       </div>
       <div id="costprev"><button class="btn ghost sm" onclick="costPreview()">预估本项目生成成本（C6 确认闸）</button></div>
-    </details>`;
+    </details>
+
+    <h2 style="font-size:var(--fs-table);margin-top:20px">大模型接口调用日志与多维分析 <span class="hint">按起止时间、日期、项目 ID 与受控关键结果摘要自动记录</span></h2>
+    <div id="proj_model_logs_panel"><div class="muted" style="font-size:var(--fs-sm)">正在加载本项目调用日志分析…</div></div>`;
+  loadModelLogsPanel("proj_model_logs_panel", { projectId: CUR.id });
+}
+
+/* ---------- 大模型接口调用日志分析面板（项目内 + 全站复用） ---------- */
+const _MLOG_STATE = {};
+function _mlogStatusPill(st) {
+  const s = String(st || "");
+  if (s === "success") return `<span class="pill ok">成功</span>`;
+  if (s === "submitted") return `<span class="pill">已提交</span>`;
+  if (s === "timeout") return `<span class="pill bad">超时</span>`;
+  if (s === "failed") return `<span class="pill bad">失败</span>`;
+  return `<span class="pill">${esc(s || "—")}</span>`;
+}
+function _mlogFmtHms(iso) {
+  if (!iso) return "—";
+  const s = String(iso);
+  const d = new Date(/[zZ]|[+-]\d{2}:\d{2}$/.test(s) ? s : s + "Z");
+  if (isNaN(d.getTime())) return s.slice(11, 19);
+  const pad = n => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function _mlogFmtDur(ms) {
+  const v = Number(ms || 0);
+  if (v < 1000) return v + "ms";
+  return (v / 1000).toFixed(2) + "s";
+}
+function _mlogBriefResult(r) {
+  if (r.status === "failed" || r.status === "timeout") {
+    return `<span style="color:var(--bad)">${esc((r.error_code ? "[" + r.error_code + "] " : "") + (r.error_message || "调用异常"))}</span>`;
+  }
+  const rs = r.result_summary || {};
+  const parts = [];
+  if (r.total_tokens) parts.push(`${fmtTokens(r.total_tokens)} tok`);
+  if (r.image_count) parts.push(`${r.image_count} 张图`);
+  if (r.video_seconds) parts.push(`${r.video_seconds}s 视频`);
+  if (r.audio_chars) parts.push(`${r.audio_chars} 字配音`);
+  if (rs.verdict) parts.push(`审片:${rs.verdict}${rs.score != null ? "(" + rs.score + ")" : ""}`);
+  if (rs.finish_reason) parts.push(`finish:${rs.finish_reason}`);
+  if (rs.text_chars) parts.push(`${rs.text_chars}字输出`);
+  if (rs.task_id && r.kind === "video") parts.push(`task:${String(rs.task_id).slice(0, 14)}`);
+  if (rs.has_url != null && r.kind === "video") parts.push(rs.has_url ? "已返回URL" : "无URL");
+  return parts.length ? esc(parts.join(" · ")) : `<span class="muted">—</span>`;
+}
+function _mlogQueryParams(targetId, extra) {
+  const st = _MLOG_STATE[targetId] || {};
+  const q = new URLSearchParams();
+  const pid = st.fixedProjectId != null ? st.fixedProjectId : (st.projectId || "");
+  if (pid !== "" && pid != null) q.set("project_id", String(pid));
+  if (st.dateFrom) q.set("date_from", st.dateFrom);
+  if (st.dateTo) q.set("date_to", st.dateTo);
+  if (st.kind) q.set("kind", st.kind);
+  if (st.status) q.set("status", st.status);
+  if (st.model) q.set("model", st.model);
+  if (extra) Object.entries(extra).forEach(([k, v]) => { if (v != null && v !== "") q.set(k, String(v)); });
+  return q.toString();
+}
+function _syncModelLogsFilterInputs(targetId) {
+  const box = document.getElementById(targetId);
+  if (!box) return;
+  const st = _MLOG_STATE[targetId] || {};
+  const g = (s) => { const el = box.querySelector(s); return el ? el.value.trim() : ""; };
+  if (st.fixedProjectId == null && box.querySelector("[data-mlf='project_id']")) st.projectId = g("[data-mlf='project_id']");
+  if (box.querySelector("[data-mlf='date_from']")) st.dateFrom = g("[data-mlf='date_from']");
+  if (box.querySelector("[data-mlf='date_to']")) st.dateTo = g("[data-mlf='date_to']");
+  if (box.querySelector("[data-mlf='kind']")) st.kind = g("[data-mlf='kind']");
+  if (box.querySelector("[data-mlf='status']")) st.status = g("[data-mlf='status']");
+  if (box.querySelector("[data-mlf='model']")) st.model = g("[data-mlf='model']");
+  _MLOG_STATE[targetId] = st;
+}
+function applyModelLogsFilter(targetId) {
+  _syncModelLogsFilterInputs(targetId);
+  const st = _MLOG_STATE[targetId] || {};
+  st.offset = 0;
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
+function pageModelLogs(targetId, nextOffset) {
+  const st = _MLOG_STATE[targetId] || {};
+  st.offset = Math.max(0, Number(nextOffset || 0));
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
+async function exportModelLogsCsv(targetId) {
+  try {
+    _syncModelLogsFilterInputs(targetId);
+    const qs = _mlogQueryParams(targetId);
+    const url = "/api/model-logs/export" + (qs ? "?" + qs : "");
+    const headers = hasToken() ? { Authorization: "Bearer " + localStorage.getItem(TK) } : {};
+    const r = await fetch(url, { headers });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    const st = _MLOG_STATE[targetId] || {};
+    const pid = st.fixedProjectId != null ? st.fixedProjectId : st.projectId;
+    a.download = `model_call_logs${pid ? "_p" + pid : ""}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast("已导出模型调用日志 CSV");
+  } catch (e) { toast("导出失败：" + e.message); }
+}
+async function loadModelLogsPanel(targetId, opts) {
+  opts = opts || {};
+  const box = document.getElementById(targetId);
+  if (!box) return;
+  if (!opts.preserveState) {
+    const prevSeq = (_MLOG_STATE[targetId] && _MLOG_STATE[targetId].reqSeq) || 0;
+    _MLOG_STATE[targetId] = {
+      fixedProjectId: opts.projectId != null ? opts.projectId : null,
+      projectId: opts.projectId != null ? String(opts.projectId) : "",
+      dateFrom: "", dateTo: "", kind: "", status: "", model: "", offset: 0, limit: 30,
+      reqSeq: prevSeq,
+    };
+  }
+  const st = _MLOG_STATE[targetId];
+  st.reqSeq = (st.reqSeq || 0) + 1;
+  const mySeq = st.reqSeq;
+  const qsAn = _mlogQueryParams(targetId);
+  const qsLs = _mlogQueryParams(targetId, { limit: st.limit || 30, offset: st.offset || 0 });
+  const anUrl = "/api/model-logs/analytics" + (qsAn ? "?" + qsAn : "");
+  const lsUrl = "/api/model-logs" + (qsLs ? "?" + qsLs : "");
+  let an, ls;
+  try {
+    _apiCache.delete(anUrl);
+    _apiCache.delete(lsUrl);
+    [an, ls] = await Promise.all([api(anUrl), api(lsUrl)]);
+  } catch (e) {
+    if ((_MLOG_STATE[targetId] || {}).reqSeq !== mySeq) return;
+    box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">调用日志加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+  if ((_MLOG_STATE[targetId] || {}).reqSeq !== mySeq) return;
+  const ov = (an && an.overview) || {};
+  const byDate = (an && an.by_date) || [];
+  const byModel = (an && an.by_model) || [];
+  const byAction = (an && an.by_action) || [];
+  const byProject = (an && an.by_project) || [];
+  const errs = (an && an.recent_errors) || [];
+  const items = (ls && ls.items) || [];
+  const total = Number((ls && ls.total) || 0);
+  const off = Number(st.offset || 0);
+  const lim = Number(st.limit || 30);
+  const isGlobal = st.fixedProjectId == null;
+
+  const filterBar = `<div class="card" style="padding:12px 14px;margin-bottom:12px">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${isGlobal ? `<input data-mlf="project_id" type="number" min="1" placeholder="项目 ID" value="${esc(st.projectId)}" style="width:96px;padding:5px 8px;font-size:var(--fs-sm)">` : ""}
+      <input data-mlf="date_from" type="date" value="${esc(st.dateFrom)}" title="开始日期" style="width:136px;padding:5px 8px;font-size:var(--fs-sm)">
+      <span class="muted" style="font-size:var(--fs-meta)">至</span>
+      <input data-mlf="date_to" type="date" value="${esc(st.dateTo)}" title="结束日期" style="width:136px;padding:5px 8px;font-size:var(--fs-sm)">
+      <select data-mlf="kind" style="width:110px;padding:5px 8px;font-size:var(--fs-sm)">
+        <option value="">全部类型</option>
+        ${["text","vlm","image","video","tts","music","lipsync"].map(k => `<option value="${k}" ${st.kind === k ? "selected" : ""}>${k}</option>`).join("")}
+      </select>
+      <select data-mlf="status" style="width:104px;padding:5px 8px;font-size:var(--fs-sm)">
+        <option value="">全部结果</option>
+        ${[["success","成功"],["submitted","已提交"],["failed","失败"],["timeout","超时"]].map(([k, lbl]) => `<option value="${k}" ${st.status === k ? "selected" : ""}>${lbl}</option>`).join("")}
+      </select>
+      <input data-mlf="model" type="text" placeholder="按模型名筛选…" value="${esc(st.model)}" style="width:160px;padding:5px 8px;font-size:var(--fs-sm)">
+      <button class="btn sm" onclick="applyModelLogsFilter('${esc(targetId)}')">查询分析</button>
+      <button class="btn ghost sm" style="margin-left:auto" onclick="exportModelLogsCsv('${esc(targetId)}')">导出 CSV</button>
+    </div>
+  </div>`;
+
+  const ovStrip = `<div class="stats" style="margin-bottom:12px">
+    <div class="stat"><div class="k">${ov.total_calls || 0}</div><div class="l">总调用次数（成功 ${ov.success_calls || 0} · 提交 ${ov.submitted_calls || 0} · 异常 ${ov.error_calls || 0}）</div></div>
+    <div class="stat"><div class="k">${ov.success_rate_pct != null ? ov.success_rate_pct : 0}%</div><div class="l">接口成功率（失败 ${ov.failed_calls || 0} · 超时 ${ov.timeout_calls || 0}）</div></div>
+    <div class="stat"><div class="k">${_mlogFmtDur(ov.avg_duration_ms || 0)}</div><div class="l">平均耗时（P95 ${_mlogFmtDur(ov.p95_duration_ms || 0)} · 最长 ${_mlogFmtDur(ov.max_duration_ms || 0)}）</div></div>
+    <div class="stat"><div class="k">${fmtTokens(ov.total_tokens || 0)}</div><div class="l">Token（缓命中 ${ov.cache_hit_rate_pct || 0}%）· ${ov.image_count || 0} 图 · ${ov.video_seconds || 0}s 视频${ov.audio_chars ? ` · ${ov.audio_chars} 字配音` : ""}</div></div>
+  </div>`;
+
+  const byModelHtml = byModel.length ? `<details class="meta-fold" open style="margin-bottom:10px">
+    <summary><b>按模型 / 厂商维度分析</b><span>${byModel.length} 个模型</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    <div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>模型</th><th>厂商 / 类型</th><th>调用数</th><th>成功率</th><th>平均 / 最长耗时</th><th>Token / 媒体产出</th></tr></thead><tbody>
+      ${byModel.map(m => `<tr>
+        <td><code>${esc(m.model)}</code></td>
+        <td><span class="pill" style="font-size:var(--fs-micro)">${esc(m.vendor)}</span> <span class="pill" style="font-size:var(--fs-micro)">${esc(m.kind)}</span></td>
+        <td class="num">${m.calls}${m.error_calls ? ` <span style="color:var(--bad)">(${m.error_calls}错)</span>` : ""}</td>
+        <td class="num">${m.success_rate_pct}%</td>
+        <td class="num">${_mlogFmtDur(m.avg_duration_ms)} / ${_mlogFmtDur(m.max_duration_ms)}</td>
+        <td>${m.total_tokens ? fmtTokens(m.total_tokens) + " tok " : ""}${m.image_count ? m.image_count + " 张 " : ""}${m.video_seconds ? m.video_seconds + "s " : ""}${m.audio_chars ? m.audio_chars + " 字" : ""}${(!m.total_tokens && !m.image_count && !m.video_seconds && !m.audio_chars) ? "—" : ""}</td>
+      </tr>`).join("")}
+      </tbody></table></div></details>` : "";
+
+  const byDateHtml = byDate.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b>按日期趋势分析</b><span>${byDate.length} 天</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>日期</th><th>调用次数</th><th>成功率</th><th>异常数</th><th>平均耗时</th><th>Token / 媒体</th></tr></thead><tbody>
+      ${byDate.map(d => `<tr>
+        <td><b>${esc(d.call_date)}</b></td><td class="num">${d.calls}</td><td class="num">${d.success_rate_pct}%</td>
+        <td class="num" style="${d.error_calls ? "color:var(--bad)" : ""}">${d.error_calls}</td>
+        <td class="num">${_mlogFmtDur(d.avg_duration_ms)}</td>
+        <td>${d.total_tokens ? fmtTokens(d.total_tokens) + " tok " : ""}${d.image_count ? d.image_count + " 张 " : ""}${d.video_seconds ? d.video_seconds + "s " : ""}${d.audio_chars ? d.audio_chars + " 字" : ""}${(!d.total_tokens && !d.image_count && !d.video_seconds && !d.audio_chars) ? "—" : ""}</td>
+      </tr>`).join("")}
+      </tbody></table></div></details>` : "";
+
+  const byActionHtml = byAction.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b>按业务环节分析</b><span>${byAction.length} 个环节</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>业务环节</th><th>类型</th><th>调用次数</th><th>异常数</th><th>平均 / 最长耗时</th><th>产出 / Token</th></tr></thead><tbody>
+      ${byAction.map(a => `<tr>
+        <td><code>${esc(a.action)}</code></td><td><span class="pill" style="font-size:var(--fs-micro)">${esc(a.kind)}</span></td>
+        <td class="num">${a.calls}</td><td class="num" style="${a.error_calls ? "color:var(--bad)" : ""}">${a.error_calls}</td>
+        <td class="num">${_mlogFmtDur(a.avg_duration_ms)} / ${_mlogFmtDur(a.max_duration_ms)}</td>
+        <td>${a.total_tokens ? fmtTokens(a.total_tokens) + " tok " : ""}${a.image_count ? a.image_count + " 张 " : ""}${a.video_seconds ? a.video_seconds + "s" : ""}${(!a.total_tokens && !a.image_count && !a.video_seconds) ? "—" : ""}</td>
+      </tr>`).join("")}
+      </tbody></table></div></details>` : "";
+
+  const byProjectHtml = (isGlobal && byProject.length) ? `<details class="meta-fold" open style="margin-bottom:10px">
+    <summary><b>按项目分布分析</b><span>${byProject.length} 个项目</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    <div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>项目 ID</th><th>项目名称</th><th>调用次数</th><th>成功率</th><th>累计耗时</th><th>Token / 媒体</th><th>最近调用</th></tr></thead><tbody>
+      ${byProject.map(p => `<tr>
+        <td class="num">${p.project_id != null ? "#" + p.project_id : "—"}</td>
+        <td><b>${esc(p.project_title)}</b></td>
+        <td class="num">${p.calls}${p.error_calls ? ` <span style="color:var(--bad)">(${p.error_calls}错)</span>` : ""}</td>
+        <td class="num">${p.success_rate_pct}%</td>
+        <td class="num">${_mlogFmtDur(p.total_duration_ms)}</td>
+        <td>${p.total_tokens ? fmtTokens(p.total_tokens) + " tok " : ""}${p.image_count ? p.image_count + " 张 " : ""}${p.video_seconds ? p.video_seconds + "s " : ""}${p.audio_chars ? p.audio_chars + " 字" : ""}${(!p.total_tokens && !p.image_count && !p.video_seconds && !p.audio_chars) ? "—" : ""}</td>
+        <td class="muted">${fmtTime(p.last_call_at)}</td>
+      </tr>`).join("")}
+      </tbody></table></div></details>` : "";
+
+  const errsHtml = errs.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b style="color:var(--bad)">最近失败与超时记录</b><span>${errs.length} 条</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>日期 / 时间</th>${isGlobal ? "<th>项目</th>" : ""}<th>模型 / 环节</th><th>状态</th><th>错误码与摘要</th></tr></thead><tbody>
+      ${errs.map(e => `<tr>
+        <td class="muted">${esc(e.call_date)} ${_mlogFmtHms(e.started_at)}</td>
+        ${isGlobal ? `<td class="num">${e.project_id != null ? "#" + e.project_id : "—"}</td>` : ""}
+        <td><code>${esc(e.model)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(e.action)} · ${_mlogFmtDur(e.duration_ms)}</div></td>
+        <td>${_mlogStatusPill(e.status)}${e.http_status ? ` <span class="muted" style="font-size:var(--fs-micro)">${e.http_status}</span>` : ""}</td>
+        <td style="color:var(--bad);font-size:var(--fs-sm)">${esc((e.error_code ? "[" + e.error_code + "] " : "") + (e.error_message || ""))}</td>
+      </tr>`).join("")}
+      </tbody></table></div></details>` : "";
+
+  const listHtml = `<details class="meta-fold" ${items.length ? "open" : ""}>
+    <summary><b>调用日志明细</b><span>共 ${total} 条（当前 ${items.length ? (off + 1) + "-" + (off + items.length) : 0}）</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    ${items.length ? `<div class="table-scroll" style="margin-top:8px"><table>
+      <thead><tr><th>日期 / 起止时间</th><th>耗时</th>${isGlobal ? "<th>项目 ID</th>" : ""}<th>环节 / 类型</th><th>模型 / 厂商</th><th>结果</th><th>关键信息摘要</th></tr></thead><tbody>
+      ${items.map(r => `<tr>
+        <td class="muted" style="white-space:nowrap"><b>${esc(r.call_date)}</b><div style="font-size:var(--fs-micro)">${_mlogFmtHms(r.started_at)} → ${_mlogFmtHms(r.ended_at)}</div></td>
+        <td class="num" style="white-space:nowrap">${_mlogFmtDur(r.duration_ms)}</td>
+        ${isGlobal ? `<td class="num">${r.project_id != null ? "#" + r.project_id : "—"}</td>` : ""}
+        <td><code>${esc(r.action || r.operation)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.kind)}/${esc(r.operation)}${r.episode_id ? " · E" + r.episode_id : ""}${r.shot_id ? " · S" + r.shot_id : ""}</div></td>
+        <td><code>${esc(r.model)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.vendor)}</div></td>
+        <td>${_mlogStatusPill(r.status)}</td>
+        <td style="font-size:var(--fs-sm);max-width:340px">
+          <div>${_mlogBriefResult(r)}</div>
+          <details style="margin-top:4px"><summary class="muted" style="font-size:var(--fs-micro);cursor:pointer">查看结构化摘要 JSON</summary>
+            <pre style="margin:4px 0 0;padding:6px 8px;background:var(--surface-2);border-radius:var(--radius);font-size:var(--fs-micro);white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto">${esc(JSON.stringify({ request: r.request_summary || {}, result: r.result_summary || {} }, null, 2))}</pre>
+          </details>
+        </td>
+      </tr>`).join("")}
+      </tbody></table></div>
+      <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px">
+        ${off > 0 ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${Math.max(0, off - lim)})">上一页</button>` : ""}
+        ${off + items.length < total ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${off + lim})">下一页</button>` : ""}
+      </div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:10px 0">暂无符合条件的大模型调用日志（触发真实文本/出图/视频/配音/VLM 审片接口后将自动落库）。</div>`}
+  </details>`;
+
+  box.innerHTML = `${filterBar}${ovStrip}${byProjectHtml}${byModelHtml}${byDateHtml}${byActionHtml}${errsHtml}${listHtml}`;
 }
 
 /* 母版 QC 逐项（M11.5/M11.6） */
@@ -7473,6 +7741,10 @@ function renderModels() {
     <details class="meta-fold" style="margin-bottom:12px">
       <summary><b>累计调用与用量统计</b><span style="margin-left:auto;font-size:var(--fs-meta)">调用 ${us.calls || 0} 次 · 出图 ${us.image_count || 0} 张 · 视频 ${us.video_seconds || 0}s ▾</span></summary>
       <div style="padding-top:10px">${usageStrip}</div>
+    </details>
+    <details class="meta-fold" style="margin-bottom:12px" ontoggle="if(this.open && !this.dataset.loaded){this.dataset.loaded='1';loadModelLogsPanel('global_model_logs_panel',{});}">
+      <summary><b>全站大模型调用日志分析（按项目 / 日期 / 模型 / 异常）</b><span style="margin-left:auto;font-size:var(--fs-meta)">展开分析与 CSV 导出 ▾</span></summary>
+      <div id="global_model_logs_panel" style="padding-top:10px"><div class="muted" style="font-size:var(--fs-sm)">点击展开加载全站调用日志分析…</div></div>
     </details>
     <details class="meta-fold" style="margin-bottom:12px" ${profiles.length ? "" : "open"}>
       <summary><b>高级：按单类独立覆盖（一般无需展开）</b><span style="margin-left:auto;font-size:var(--fs-meta)">核心 ${coreCount}/3 · 进阶 ${optCount}/3 ▾</span></summary>

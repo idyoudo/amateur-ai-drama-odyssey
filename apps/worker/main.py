@@ -4,8 +4,10 @@ import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from film.jobs import call_logs as jobs_call_logs
 from film.jobs import db as jobs_db
 from film.jobs.worker import Worker
+from film.suppliers import call_logger as sup_call_logger
 
 
 def build_queue():
@@ -16,7 +18,9 @@ def build_queue():
     jobs_db.configure_sqlite_pragmas(engine)
     jobs_db.ensure_schema_upgrades(engine)
     lease_sec = int(os.environ.get("WORKER_LEASE_SEC", "180"))
-    return jobs_db.SqlQueue(sessionmaker(bind=engine, expire_on_commit=False), lease_sec=lease_sec)
+    sf = sessionmaker(bind=engine, expire_on_commit=False)
+    sup_call_logger.set_log_sink(jobs_call_logs.make_db_log_sink(sf, db_url=url))
+    return jobs_db.SqlQueue(sf, lease_sec=lease_sec)
 
 
 def load_config(session_factory):
