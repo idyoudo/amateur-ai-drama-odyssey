@@ -260,10 +260,15 @@ def main():
               str((k4_url, k4_types, k4_res)))
 
     with mock.patch("httpx.get", return_value=_MockHttp({
-        "data": [{"task_id": "k4-omni-9", "task_status": "succeeded",
-                  "task_result": {"videos": [{"url": "https://kling.cdn/v4.mp4"}]}}]
+        "data": [{"id": "k4-omni-9", "status": "succeeded",
+                  "outputs": [{"type": "video", "id": "vid-1", "url": "https://kling.cdn/v4.mp4", "duration": "4.041"}],
+                  "usage": {"output_duration": "4"}}]
     })) as mk_k4q:
         k4_q = k4.query("v4:k4-omni-9")
+        check("Kling 4.0 轮询正确解析 outputs[0].url 与 usage.output_duration",
+              k4_q.get("status") == "done" and k4_q.get("url") == "https://kling.cdn/v4.mp4"
+              and float((k4_q.get("usage") or {}).get("video_duration") or 0) == 4.0,
+              str(k4_q))
         check("Kling 4.0 轮询走 /tasks?task_ids= 并解析列表响应提取 video_url",
               mk_k4q.call_args[0][0] == "https://api-beijing.klingai.com/tasks?task_ids=k4-omni-9"
               and k4_q["status"] == "done" and k4_q["url"] == "https://kling.cdn/v4.mp4",

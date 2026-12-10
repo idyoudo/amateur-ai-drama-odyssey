@@ -3546,9 +3546,12 @@ def refresh_shot_video(shot_id: int):
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail="查询单镜视频状态失败：%s" % e)
         if q.get("status") == "done":
-            cont["video_status"] = "已完成"
-            cont.pop("video_error", None)
-            if q.get("url"):
+            if not q.get("url"):
+                cont["video_status"] = "失败"
+                cont["video_error"] = "视频供应商返回 done 但未返回有效 video_url（请检查适配器字段解析）"
+            else:
+                cont["video_status"] = "已完成"
+                cont.pop("video_error", None)
                 cont.setdefault("source_video_url", q["url"])
                 cont["video_url"] = media_cache.persist_remote_media(
                     q["url"], kind="video", default_ext=".mp4", strict=True
@@ -3576,7 +3579,7 @@ def refresh_shot_video(shot_id: int):
                             if _m9comp.extract_tail_frame(local_vid, tail_png, offset_from_end=0.35):
                                 cont["extracted_tail_frame"] = media_cache.persist_local_media(
                                     tail_png, kind="image", default_ext=".png")
-            if not cont.get("usage_logged"):
+            if cont.get("video_status") == "已完成" and not cont.get("usage_logged"):
                 import time as _time
                 cont["usage_logged"] = True
                 billed_sec = (q.get("usage") or {}).get("video_duration") or cont.get("video_duration_req") or max(5, sh.duration or 5)

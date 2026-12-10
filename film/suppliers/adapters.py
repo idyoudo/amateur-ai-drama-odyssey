@@ -1024,13 +1024,33 @@ class KlingVideoProvider:
             status = "failed"
         else:
             status = "running"
+        outputs = inner.get("outputs") or []
+        out_vid_url = None
+        out_dur = None
+        if isinstance(outputs, list):
+            for _o in outputs:
+                if isinstance(_o, dict) and _o.get("url"):
+                    if _o.get("type") == "video" or out_vid_url is None:
+                        out_vid_url = _o.get("url")
+                        out_dur = _o.get("duration")
+                        if _o.get("type") == "video":
+                            break
         videos = ((inner.get("task_result") or {}).get("videos") or [])
         video_url = (
-            (videos[0].get("url") if videos and isinstance(videos[0], dict) else None)
+            out_vid_url
+            or (videos[0].get("url") if videos and isinstance(videos[0], dict) else None)
             or (inner.get("output") or {}).get("video_url")
             or inner.get("video_url")
         )
-        return {"task_id": task_id, "status": status, "url": video_url, "usage": {}, "raw": inner}
+        raw_usage = inner.get("usage") if isinstance(inner.get("usage"), dict) else {}
+        usage_out = dict(raw_usage)
+        dur_v = raw_usage.get("output_duration") or out_dur
+        if dur_v is not None:
+            try:
+                usage_out["video_duration"] = float(dur_v)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"task_id": task_id, "status": status, "url": video_url, "usage": usage_out, "raw": inner}
 
     def download(self, result):
         return {"object_key": "video/kling_out.mp4", "url": result.get("url")}
