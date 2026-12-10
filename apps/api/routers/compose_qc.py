@@ -1023,14 +1023,13 @@ def get_episode_progress(project_id: int, episode_no: int):
             if media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
         )
         _active_ap_jobs = s.scalars(select(jobs_db.Job).where(
-            jobs_db.Job.project_id == project_id,
+            jobs_db.Job.project_id == str(int(project_id)),
             jobs_db.Job.type == "auto_produce",
             jobs_db.Job.status.in_(("queued", "running")),
         )).all()
         running_episodes = sorted({
-            int((j.payload or {}).get("episode") or 1)
+            int(j.episode_id or ((j.payload or {}).get("episode") if isinstance(j.payload, dict) else 0) or 1)
             for j in _active_ap_jobs
-            if isinstance(j.payload, dict)
         })
 
     scenes = list((sc.scenes if sc and isinstance(sc.scenes, list) else []) or [])
