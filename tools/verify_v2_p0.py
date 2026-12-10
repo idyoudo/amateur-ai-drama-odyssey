@@ -56,6 +56,22 @@ def main():
           ("3.2头身" in boy_p) and ("旧疤" not in boy_p) and ("干净明亮" in boy_p),
           boy_p[:160])
 
+    # 回归：29岁男性/18岁少女等两位数成年年龄绝不得被 "9岁"/"8岁" 子串误判为萌童比例
+    check("成年角色 29岁男性 不被误判为儿童",
+          aesthetic.is_child_character("陆砚舟", "29岁男性，国字脸浓眉压眼，油亮背头", "暴躁豪门继承人") is False)
+    check("成年角色 28岁女性 不被误判为儿童",
+          aesthetic.is_child_character("沈清瓷", "28岁女性，高马尾泪痣", "顶级女鉴宝师") is False)
+    check("真实儿童 8岁男孩 / 八岁萌娃 准确判定为儿童",
+          aesthetic.is_child_character("林小天", "8岁男孩，圆脸大眼睛", "八岁萌娃") is True)
+    adult_p = aesthetic.build_portrait_appeal_prompt(
+        "陆砚舟",
+        {"visual": {"appearance": "29岁男性，浓眉压眼背头", "costume": "炭灰色三件套西装"}, "persona": {"archetype": "豪门少爷"}},
+        preset=ps_susp,
+    )
+    check("29岁成年男性定妆提示词走成年国漫人物造型而非少年/萌童比例",
+          ("萌童比例" not in adult_p) and ("高颜值立体国漫电影人物造型" in adult_p),
+          adult_p[:160])
+
     # 2) 核心生物/道具资产库 PROP_01 + 强动势尾帧编译
     ex_props = props.extract_hero_props(
         title="柳树下的大鱼",

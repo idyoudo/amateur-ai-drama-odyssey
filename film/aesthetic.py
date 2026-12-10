@@ -137,9 +137,22 @@ def sanitize_character_appeal(
 
 def is_child_character(char_name: str = "", appearance: str = "", archetype: str = "") -> bool:
     probe = " ".join([str(char_name or ""), str(appearance or ""), str(archetype or "")])
-    if any(k in probe for k in ("大叔", "叔叔", "中年", "四十五", "45岁", "五十", "长者", "爷爷", "父亲", "母亲", "阿姨")):
+    # 先排除成年人年龄与身份称谓（防 "29岁" 命中 "9岁" 或 "18岁" 命中 "8岁" 子串误判！）
+    if re.search(r"(?<!\d)(?:1[3-9]|[2-9]\d)\s*岁", probe):
         return False
-    return any(k in probe for k in ("岁男孩", "岁女孩", "八岁", "8岁", "七岁", "7岁", "九岁", "9岁", "十岁", "10岁", "男童", "女童", "萌童", "小孩", "儿童", "小学生", "小男孩", "小女孩"))
+    if any(k in probe for k in (
+        "大叔", "叔叔", "中年", "青年", "男性", "女性", "男士", "女士", "先生", "小姐",
+        "豪门", "总裁", "少爷", "长者", "爷爷", "奶奶", "父亲", "母亲", "阿姨", "老者",
+        "鉴宝师", "教授", "医生", "老板", "四十五", "五十", "三十", "二十", "十八岁", "十九岁",
+    )):
+        return False
+    if re.search(r"(?<!\d)(?:[1-9]|1[0-2])\s*岁", probe):
+        return True
+    if re.search(r"(?<![十廿二三四五六七八九])[三四五六七八九十]岁", probe):
+        return True
+    return any(k in probe for k in (
+        "男童", "女童", "萌童", "萌娃", "小孩", "儿童", "小学生", "小男孩", "小女孩", "幼童", "孩童",
+    ))
 
 
 def build_portrait_appeal_prompt(
