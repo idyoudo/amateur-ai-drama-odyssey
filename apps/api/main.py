@@ -3291,6 +3291,15 @@ def gen_shot_video(shot_id: int, body: dict = None):
                     "use_native_audio": bool(cont.get("use_native_audio")),
                     "already_running": True, "real": not str(cont.get("video_task_id")).startswith("mock:")}
         route_res = _resolve_shot_video_cfg(sh, explicit_profile_id=body.get("profile_id"))
+        _forced_fb_reason = ""
+        if bool(body.get("fallback_to_primary")) and route_res.get("routed"):
+            _base_cfg_fb = _project_model_config(sh.project_id).get("video", {})
+            if _base_cfg_fb.get("model") and _base_cfg_fb.get("api_key"):
+                _forced_fb_reason = str(body.get("fallback_reason") or "专精方案异步失败自动降级主方案")[:200]
+                route_res = dict(route_res, video_cfg=_base_cfg_fb,
+                                 profile_id=_base_cfg_fb.get("profile_id"),
+                                 profile_name=_base_cfg_fb.get("profile_name") or "主方案降级",
+                                 routed=False, fallback=True)
         vid_cfg = route_res["video_cfg"]
         vid_ad = sup_adapter.make_adapter("video", vid_cfg)
         real_mode = not isinstance(vid_ad, sup_adapter.MockProvider)
@@ -3448,7 +3457,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 submit_payload["last_frame_url"] = media_cache.resolve_for_provider(cont.get("last_frame_key"))
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
-            _spec_fb_reason = ""
+            _spec_fb_reason = _forced_fb_reason
             try:
                 sub = vid_ad.submit(submit_payload)
             except Exception as e:  # noqa: BLE001
@@ -3592,8 +3601,9 @@ def refresh_shot_video(shot_id: int):
         elif q.get("status") == "failed":
             cont["video_status"] = "失败"
             raw = q.get("raw") or {}
-            code = str(raw.get("code") or "")
-            msg = str(raw.get("message") or "")
+            err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+            code = str(raw.get("code") or err_obj.get("code") or "")
+            msg = str(raw.get("message") or err_obj.get("message") or "")
             if code == "FaceDetectionSuspect":
                 cont["video_error"] = (
                     "FaceDetectionSuspect：画面疑似触发知名影视/公众人物肖像风控，建议在「角色圣经」中强调原创虚构面孔或国漫/电影风格，重抽该镜关键帧后再生成视频。"
@@ -3604,7 +3614,10 @@ def refresh_shot_video(shot_id: int):
         flag_modified(sh, "continuity")
         s.commit()
     return {"shot_id": shot_id, "status": cont.get("video_status"),
-            "video_url": cont.get("video_url"), "error": cont.get("video_error")}
+            "video_url": cont.get("video_url"), "error": cont.get("video_error"),
+            "video_model": cont.get("video_model") or "",
+            "video_profile_id": cont.get("video_profile_id"),
+            "routed_tier": cont.get("routed_tier") or ""}
 
 
 @app.get("/api/safe-style-presets")
@@ -7104,11 +7117,13 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
 
     total_v = len(all_ep_shots)
     retries = {}
+    fallback_primary = {}
     face_healed = set()
     err_streak = {}
     perm_failed = []
     cooldown_until = 0.0
     rate_limit_streak = 0
+    _primary_vid_pid = (_project_model_config(project_id).get("video") or {}).get("profile_id")
 
     def _is_rl_err(exc_obj):
         msg_l = str(exc_obj).lower()
@@ -7130,7 +7145,11 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         while pending_vid and len(running_vid) < 4 and _t.time() >= cooldown_until:
             sid, sno = pending_vid.pop(0)
             try:
-                res_v = gen_shot_video(sid, {"audio_mode": audio_mode})
+                _gen_body = {"audio_mode": audio_mode}
+                if sid in fallback_primary:
+                    _gen_body["fallback_to_primary"] = True
+                    _gen_body["fallback_reason"] = fallback_primary[sid]
+                res_v = gen_shot_video(sid, _gen_body)
                 rate_limit_streak = 0
                 if res_v.get("status") == "生成中":
                     running_vid.append((sid, sno))
@@ -7194,6 +7213,11 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
                             continue
                     if retries.get(sid, 0) < 1:
                         retries[sid] = retries.get(sid, 0) + 1
+                        _vpid_failed = rq.get("video_profile_id")
+                        if _vpid_failed is not None and _primary_vid_pid is not None and str(_vpid_failed) != str(_primary_vid_pid):
+                            fallback_primary[sid] = "专精方案(%s)异步失败自动降级主方案：%s" % (
+                                rq.get("video_model") or "specialist", err_str[:120]
+                            )
                         pending_vid.insert(0, (sid, sno))
                     else:
                         perm_failed.append((sno, err_str[:80]))
