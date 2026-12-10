@@ -150,7 +150,7 @@ def test_animatic_composer():
     f_pull = m9.build_animatic_motion_filter("拉", 1080, 1920, 72, fps=24)
     f_pan = m9.build_animatic_motion_filter("右摇", 1080, 1920, 72, fps=24)
     f_fix = m9.build_animatic_motion_filter("固定", 1080, 1920, 72, fps=24)
-    check("2x 超采样底图防止 Ken Burns 1px 抖动", "scale=2160:3840:" in f_push and "crop=2160:3840:" in f_push)
+    check("1.25x 超采样底图防止 Ken Burns 1px 抖动且避免 2x 过慢", "scale=1350:2400:" in f_push and "crop=1350:2400:" in f_push)
     check("推/拉/摇/固定生成各自不同的 zoompan 运镜表达式",
           len({f_push, f_pull, f_pan, f_fix}) == 4 and "zoompan=" in f_push and "1080x1920:fps=24" in f_push)
 
@@ -203,8 +203,8 @@ def test_animatic_composer():
                 target_width=1080,
                 target_height=1920,
             )
-    check("compose_animatic_mp4 为每镜生成 -loop 1 推拉微动片段且消耗 0 视频模型 Token",
-          len(ffmpeg_cmds) == 2 and "-loop" in ffmpeg_cmds[0] and ares["video_tokens_used"] == 0 and ares["mode"] == "animatic_preview")
+    check("compose_animatic_mp4 单图直入 zoompan（无冗余 -loop 1）且消耗 0 视频模型 Token",
+          len(ffmpeg_cmds) == 2 and ("-loop" not in ffmpeg_cmds[0]) and ares["video_tokens_used"] == 0 and ares["mode"] == "animatic_preview")
     check("compose_animatic_mp4 以 audio_driven=True 透传避免二次掐头去尾",
           len(captured_ep_clips) == 2 and all(c.get("audio_driven") is True and c.get("use_native_audio") is False for c in captured_ep_clips))
 
