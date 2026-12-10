@@ -28,6 +28,7 @@
 | M4-T06 | 日间同场景光影恒定锁与多图锚点强绑定防分身防缩水 | 已完成 | 2026-12-08 | [P1-实施计划](../plans/P1-实施计划.md) | 根治宽阔河面变小水沟、跨场中午跳夕阳与双胞胎分身：`resolve_lighting_script` 对日间场景锁死 5400K 自然日光与太阳方向；`batch_shots` 改 `1080*1920` 真 9:16 尺寸、永远将空镜场景母图置顶图 1 并显式写入【图1/图2/图3强绑定】防角色克隆 |
 | M4-T07 | P0 工程硬伤根治（E2/E3）：内/外景打光解耦、同地调色锁、道具与 180° 视线连续性及 JSON 容错 | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | `director_storyboard.py` 区分内/外景打光避免室内注入晴朗日光、同 `(location_id, day_night)` 锁死 `grade_preset`、注入 `signature_prop`/`props_state`/`eyeline`、`max_tokens=3200` + 坏 JSON 自动 1 次重试；`preflight_qc` 修复 `photoreal` 桶与单字误匹配 |
 | M4-T08 | V2.1 红果 `fast_hook` 导演节奏与无台词 ECU 道具极特写插入护栏 + 定景无牌匾字约束 | 已完成 | 2026-12-10 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard.py` 接通 `narrative_pacing` 与 `props`，`fast_hook` 压紧对白镜目标 ≤3600ms 并自动保底插入 ≥3 个 2s 静音 ECU 道具/物证极特写；`batch_locations` 严禁墙面牌匾文字防 S2 违规与跨镜乱字，新增 `/locations/recheck-qc` 刷新缓存 |
+| M4-T09 | V4.0 Wave 1B 关系型 180° 轴线机位契约、默认 AI 导演分镜与显式 L-Cut 放行 | 已完成 | 2026-12-10 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard.py` 新增 `assign_scene_relational_blocking` 按角色身份锁定 `screen_side`/`eyeline`/`ots_fg`（废除 `bi % 2`）、短剧 `fast_hook`/`warm_engaging` 禁第 1 镜静默 WS、复活 OTS 并消灭「关键证物道具」占位；`rewrite_episode_script` 默认开启 `use_director_llm=True` 并透传 `narrative_pacing`/`props`；`preflight_qc` 仅放行显式 L-Cut 闭口听者 |
 
 ## 3. 专题文档索引
 
@@ -55,3 +56,4 @@
 | 2026-12-08 | Agent | 第一性原理根治“62% 哑巴空镜无字幕”：`director_storyboard.py` 同地点多场不再机械插入多余无台词 WS 与占位词「结果」CU，将对白与字幕覆盖率从 37% 提升至 ≥65% 并消除开场 8 秒静音空白 |
 | 2026-12-10 | Agent | 完成 M4-T08：`director_storyboard.py` 接入 `narrative_pacing` 与 `props`，为红果 `fast_hook` 压紧单镜台词 ≤16 字/目标 ≤3600ms（治 R4 超 4.3s）并自动插入 ≥3 个 2s 静音 `ECU` 道具极特写（打破双人舞台感且自然派给 Kling 4.0）；定景提示词严禁墙面汉字牌匾，新增 `POST /api/dramas/{id}/locations/recheck-qc` 刷新 `anchor_qc` 缓存 |
 | 2026-12-10 | Agent | V2.2 对标番茄漫剧 OTS 纵深与单口型根治：`director_storyboard.py` 对双人说话中近景强制过肩 `over_shoulder` 构图（前景虚化对手背影不露嘴、中景焦点与高光全给说话人正脸），从画面物理层根治双人并排导致视频模型张错嘴错位 |
+| 2026-12-10 | Agent | 完成 M4-T09（V4.0 Wave 1B）：落地关系型 180° 轴线机位契约（按角色身份恒定锁定 `screen_side`/`eyeline`/`ots_fg`，零跳轴）、修复确定性分镜漏传 `speaker`/`narrative_pacing`/`compact_i2v` 与短剧首镜静默 WS、清除字面「关键证物道具」幻觉、`rewrite_episode_script` 默认 `use_director_llm=True` 且 Props 提取前置、`preflight_qc` 为显式 L-Cut 闭口反应镜开白名单同时拦截意外错配（`tools/verify_v4_wave1b_wave2.py` 21/21） |

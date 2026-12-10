@@ -2446,6 +2446,7 @@ async function renderMediaGallery() {
             <td style="white-space:nowrap;text-align:right">
               ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${s.id}')">刷新</button> ` : ""}
               ${vSt === "失败" ? `<button class="btn sm" onclick="openSafeRegenModal([{id:${s.id},shot_no:${s.shot_no}}])">${ico("sparkle")} AI防撞脸重生</button> ` : ""}
+              ${hasV && hasA ? `<button class="btn ghost sm" onclick="runSurgicalLipsync('${s.id}', ${s.shot_no})" title="仅针对本镜执行单镜手术级口型对齐修复">${cont.lipsync_applied ? "✓ 已口型修复" : "👄 口型修复"}</button> ` : ""}
               <button class="btn ${hasV || vSt === "失败" ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "导演台" : (hasV ? "重做" : "生视频/配音")}</button>
             </td>
           </tr>`;
@@ -2547,6 +2548,16 @@ function epPlayerJump(i, autoplay) {
   if (!EP_PLAYER.shots.length) return;
   EP_PLAYER.idx = Math.max(0, Math.min(EP_PLAYER.shots.length - 1, i));
   epPlayerSyncUI(autoplay);
+}
+async function runSurgicalLipsync(shotId, shotNo) {
+  toast(`正在为镜 ${shotNo} 执行手术级口型对齐修复…`, "info");
+  try {
+    const res = await api(`/api/shots/${shotId}/lipsync`, { method: "POST", body: JSON.stringify({}) });
+    toast(`镜 ${shotNo} 口型修复完成${res.real ? "（已替换高清口型视频）" : "（模拟验证模式）"}`, "ok");
+    await renderMediaGallery();
+  } catch (e) {
+    toast(`镜 ${shotNo} 口型修复失败：${e.message || e}`, "bad");
+  }
 }
 function epPlayerPlayAll() {
   if (!EP_PLAYER.shots.length) return;

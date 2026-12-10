@@ -342,14 +342,14 @@ def compile_performance_video_prompt(
     if not dl:
         parts = [one_shot_guard]
         if physical_beat:
-            parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。"))[:60])
+            parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。"))[:100])
         if is_locked_cam:
             parts.append("固定机位稳拍，人物动作与微表情自然流动，人物闭口不说话")
         else:
             parts.append("电影感平滑运镜，人物动作连贯自然，人物闭口不说话")
         parts.append(no_text_guard)
         motion_clause = "，".join(p for p in parts if p)
-        return "%s。%s。" % (base[:110], motion_clause) if base else motion_clause + "。"
+        return "%s。%s。" % (base[:240], motion_clause) if base else motion_clause + "。"
 
     acting = resolve_vocal_acting(emotion=emotion, dialogue=dl, vocal_delivery=vocal_delivery)
     pb = safety_mod.scrub_ip_names(str(physical_beat or "").strip().rstrip("。"))
@@ -389,13 +389,13 @@ def compile_performance_video_prompt(
         )
     perf_parts.append(acting["visual_acting_cue"])
     if pb:
-        perf_parts.append("肢体动作：%s" % pb[:48])
+        perf_parts.append("肢体动作：%s" % pb[:88])
     if has_listener:
         perf_parts.append("其余对手角色背对镜头或全程严格闭嘴静听、绝不张嘴抢口型")
     perf_parts.append("严禁人物闭嘴发呆")
     perf_parts.append(no_text_guard)
 
-    return "%s。%s。" % (base[:100], "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
+    return "%s。%s。" % (base[:240], "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
 
 
 def detect_book_reading_dialogue(line: str) -> Optional[str]:

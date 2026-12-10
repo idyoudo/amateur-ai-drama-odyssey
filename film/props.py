@@ -7,10 +7,12 @@
 - 本模块自动从剧本/梗概提取高频关键生物与道具，锁定外观、花色、相对人物的尺寸比例与活体动势规范，
   并在分镜关键帧与视频生成阶段自动挂载为参考图，对强动势镜自动编译首尾双关键帧提示词。
 """
+import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from film import aesthetic as aesthetic_mod
+from film import safety as safety_mod
 
 # 通用关键生物/核心道具自动识别规则（完全可扩展，不限单一题材）
 _CREATURE_TEMPLATES = [
@@ -80,6 +82,64 @@ _KINETIC_ACTION_KWS = (
 )
 
 
+_MODERN_DRAMA_PROP_TEMPLATES = [
+    {
+        "triggers": ("青花瓷", "瓷瓶", "古董瓶", "仿品", "瓷器", "花瓶"),
+        "name": "核心青花瓷器证物",
+        "category": "hero_prop",
+        "aliases": ["青花瓷", "瓷瓶", "古董瓶", "仿品", "瓷器", "花瓶", "碎片"],
+        "scale_anchor": "高约38厘米经典梅瓶造型，釉色青白分明、纹饰清晰，跨镜严格保持形制与大小一致",
+        "visual_anchor": "细腻青花釉面质感瓷瓶，缠枝莲纹立体清晰，灯光下泛冷润瓷釉高光",
+        "kinetic_cue": "灯光扫过瓶底款识或瞬间摔碎飞溅瓷片，锋利质感张力拉满",
+    },
+    {
+        "triggers": ("离婚协议", "协议书", "遗嘱", "合同", "股权书", "鉴定书", "报告", "档案袋", "文件"),
+        "name": "关键签章法律文件",
+        "category": "hero_prop",
+        "aliases": ["离婚协议", "协议书", "遗嘱", "合同", "股权书", "鉴定书", "报告", "档案袋", "文件"],
+        "scale_anchor": "标准A4纸质正式文件配鲜红公章与手写签名，跨镜严格保持纸张折痕与印章位置一致",
+        "visual_anchor": "米白硬挺铜版纸文件，顶部醒目黑体标题与鲜红印泥公章，边缘微微卷曲带戏剧侧光",
+        "kinetic_cue": "纸页被重重拍在桌面或当众撕裂散落半空，特写震撼冲击",
+    },
+    {
+        "triggers": ("U盘", "录音笔", "手机", "监控", "芯片", "硬盘", "加密盘"),
+        "name": "关键证据数码介质",
+        "category": "hero_prop",
+        "aliases": ["U盘", "录音笔", "手机", "监控", "芯片", "硬盘", "加密盘"],
+        "scale_anchor": "掌心金属质感精密便携设备，细节划痕与指示灯颜色跨镜严格锁定",
+        "visual_anchor": "拉丝钛灰金属外壳，微弱冷蓝或猩红LED状态提示灯，电影微距金属高光",
+        "kinetic_cue": "被紧紧攥入掌心、猛然拍上桌面或插入接口亮起警示冷光",
+    },
+    {
+        "triggers": ("钻戒", "婚戒", "戒指", "项链", "手镯", "名表", "玉镯", "胸针"),
+        "name": "核心信物珠宝饰品",
+        "category": "hero_prop",
+        "aliases": ["钻戒", "婚戒", "戒指", "项链", "手镯", "名表", "玉镯", "胸针"],
+        "scale_anchor": "精致可戴于指间或腕间的奢侈信物，切面光泽与主石配色跨镜严格锁定",
+        "visual_anchor": "高精金属与宝石折射质感，在戏剧侧光下闪耀锋利星芒高光",
+        "kinetic_cue": "摘下掷于桌面清脆弹跳或紧握于指尖泛出冷冽反光",
+    },
+    {
+        "triggers": ("红酒杯", "毒酒", "酒杯", "茶杯", "咖啡杯", "药瓶", "解药"),
+        "name": "关键戏眼杯皿器物",
+        "category": "hero_prop",
+        "aliases": ["红酒杯", "毒酒", "酒杯", "茶杯", "咖啡杯", "药瓶", "解药"],
+        "scale_anchor": "高脚水晶杯或特制器皿，液面高度与色泽跨镜保持严格物理连续",
+        "visual_anchor": "晶莹剔透水晶玻璃质感，暗红液体折射暖冷对比电影光斑",
+        "kinetic_cue": "液体剧烈晃动、杯壁滑落水珠或骤然打翻倾洒",
+    },
+    {
+        "triggers": ("黑卡", "支票", "银行卡", "金条", "保险箱", "钥匙", "车钥匙"),
+        "name": "核心财富权限信物",
+        "category": "hero_prop",
+        "aliases": ["黑卡", "支票", "银行卡", "金条", "保险箱", "钥匙", "车钥匙"],
+        "scale_anchor": "标准金属卡片或厚重钥匙尺寸，浮雕文字质感与配色跨镜锁定",
+        "visual_anchor": "哑光曜石黑金属拉丝质感镶嵌烫金纹路，冷峻高级光泽",
+        "kinetic_cue": "潇洒甩出滑过光滑桌面停在对手面前，定格反杀气场",
+    },
+]
+
+
 def extract_hero_props(
     title: str = "",
     logline: str = "",
@@ -94,13 +154,13 @@ def extract_hero_props(
             chunks.append(str(sc.get("event") or ""))
             chunks.append(str(sc.get("conflict") or ""))
             chunks.append(str(sc.get("result") or ""))
-            for dl in (sc.get("dialogue") or []):
+            for dl in (sc.get("dialogue_turns") or sc.get("dialogue") or []):
                 chunks.append(str(dl.get("line") if isinstance(dl, dict) else dl))
     full_txt = " ".join(chunks)
 
     found: List[Dict[str, Any]] = []
     seen_names = set()
-    for tpl in list(_CREATURE_TEMPLATES) + list(_HERO_PROP_TEMPLATES):
+    for tpl in list(_CREATURE_TEMPLATES) + list(_HERO_PROP_TEMPLATES) + list(_MODERN_DRAMA_PROP_TEMPLATES):
         if any(t in full_txt for t in tpl["triggers"]):
             if tpl["name"] in seen_names:
                 continue
@@ -114,11 +174,101 @@ def extract_hero_props(
                 "scale_anchor": tpl["scale_anchor"],
                 "visual_anchor": tpl["visual_anchor"],
                 "kinetic_cue": tpl["kinetic_cue"],
+                "initial_state": "intact",
                 "image_key": "",
             })
             if len(found) >= max_props:
                 break
     return found
+
+
+def extract_hero_props_with_llm(
+    title: str = "",
+    logline: str = "",
+    novel_text: str = "",
+    scenes: Optional[Sequence[Dict[str, Any]]] = None,
+    text_adapter: Any = None,
+    max_props: int = 2,
+) -> List[Dict[str, Any]]:
+    """V4.0 题材无关核心道具/生物提取器（LLM 优先 + 现代/古装/萌宠全题材模板回退）。
+
+    彻底消除现代都市/悬疑/豪门题材命中旧模板返回空数组 `[]` 进而回退字面「关键证物道具」幻觉的问题。
+    """
+    has_real_llm = (
+        text_adapter is not None
+        and not getattr(text_adapter, "is_mock", False)
+        and type(text_adapter).__name__ != "MockProvider"
+    )
+    if has_real_llm:
+        scene_briefs = []
+        for sc in list(scenes or [])[:8]:
+            if isinstance(sc, dict):
+                scene_briefs.append({
+                    "no": sc.get("number"),
+                    "event": str(sc.get("event") or "")[:90],
+                    "conflict": str(sc.get("conflict") or "")[:90],
+                    "result": str(sc.get("result") or "")[:90],
+                })
+        sys_p = (
+            "你是影视道具指导与美术资产总监。请从给定的短剧标题、梗概与场次中，提取 1–%d 个最核心、最需要跨镜锁定外观的"
+            "「核心道具或活体生物（Hero Prop / Living Creature）」（不限题材：如离婚协议、青花瓷瓶、紫光手电、录音笔、婚戒、金红大鲤鱼、古玉佩等）。\n"
+            "严格输出 JSON（禁止 Markdown 包裹）：\n"
+            "{\"props\": [{\"name\": \"道具名称\", \"category\": \"living_creature或hero_prop\", "
+            "\"aliases\": [\"简称1\", \"简称2\"], \"scale_anchor\": \"相对人体或手掌的明确物理尺寸比例\", "
+            "\"visual_anchor\": \"材质/配色/细节/光影特征\", \"kinetic_cue\": \"镜头特写时的物理动势与视觉爆点\", "
+            "\"initial_state\": \"intact或sealed或wet等初始物理状态\"}]}" % max(1, int(max_props))
+        )
+        usr_p = json.dumps({
+            "title": str(title or ""),
+            "logline": str(logline or ""),
+            "excerpt": str(novel_text or "")[:1200],
+            "scenes": scene_briefs,
+        }, ensure_ascii=False)
+        try:
+            sub = text_adapter.submit({
+                "system_prompt": sys_p,
+                "prompt": usr_p,
+                "enable_thinking": False,
+                "json_mode": True,
+                "max_tokens": 900,
+            })
+            txt = safety_mod._extract_ai_text(sub)
+            fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", txt)
+            cand = fence.group(1).strip() if fence else txt
+            parsed = json.loads(cand)
+            raw_props = parsed.get("props") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            out: List[Dict[str, Any]] = []
+            for rp in (raw_props or [])[:max_props]:
+                if not isinstance(rp, dict):
+                    continue
+                nm = str(rp.get("name") or "").strip()
+                if not nm or nm == "关键证物道具":
+                    continue
+                cat = str(rp.get("category") or "hero_prop").strip()
+                if cat not in ("living_creature", "hero_prop"):
+                    cat = "hero_prop"
+                aliases = [str(a).strip() for a in (rp.get("aliases") or []) if str(a).strip()]
+                if nm not in aliases:
+                    aliases.insert(0, nm)
+                out.append({
+                    "prop_id": "PROP_%02d" % (len(out) + 1),
+                    "name": nm,
+                    "category": cat,
+                    "aliases": aliases[:8],
+                    "scale_anchor": str(rp.get("scale_anchor") or "全剧跨镜严格保持实体尺寸比例一致").strip(),
+                    "visual_anchor": str(rp.get("visual_anchor") or nm).strip(),
+                    "kinetic_cue": str(rp.get("kinetic_cue") or "高反差戏剧侧光凸显细节纹理与瞬间张力").strip(),
+                    "initial_state": str(rp.get("initial_state") or "intact").strip(),
+                    "image_key": "",
+                })
+            if out:
+                return out
+        except Exception:  # noqa: BLE001
+            pass
+
+    return extract_hero_props(
+        title=title, logline=logline, novel_text=novel_text, scenes=scenes, max_props=max_props,
+    )
 
 
 def match_shot_props(

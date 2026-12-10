@@ -2192,7 +2192,7 @@ def _novel_excerpt_for_episode(s, p, episode=1):
 
 def _sync_extracted_characters(s, project_id, extracted_chars):
     """把大模型从原著提取的真实角色圣经同步落库（多音色差异化防撞音，仅替换无真实定妆图的占位「主角/配角」）。"""
-    from film import acting as acting_mod
+    from film import acting as acting_mod, art_bible as art_bible_mod
     from film.casting import character as m3ch
     if not extracted_chars:
         return _project_character_maps(s, project_id)
@@ -2217,6 +2217,13 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
         if nov_ctx and nov_ctx.text:
             ctx_parts.append(str(nov_ctx.text)[:2500])
     proj_context_text = "\n".join(x for x in ctx_parts if x)
+    _ab_sync = art_bible_mod.resolve_art_bible(
+        style_key=str((((p_ctx_row.source_meta or {}).get("visual_constitution") or {}).get("style_key") if p_ctx_row else "") or (p_ctx_row.style if p_ctx_row else "")),
+        genre=(p_ctx_row.genre if p_ctx_row else ""),
+        title=(p_ctx_row.title if p_ctx_row else ""),
+        logline=(p_ctx_row.logline if p_ctx_row else ""),
+        explicit_aesthetic=str(((p_ctx_row.source_meta or {}).get("aesthetic_preset") if p_ctx_row else "") or ""),
+    )
 
     for slot_i, ec in enumerate(extracted_chars):
         name = str(ec.get("name") or "").strip()[:64]
@@ -2258,6 +2265,8 @@ def _sync_extracted_characters(s, project_id, extracted_chars):
             context_text=proj_context_text,
             slot_index=slot_i,
         )
+        # V4.0 写入期一次性永久净化角色丑化特征（缺门牙/旧疤/深皱纹/糙皮），根绝后续分镜复活
+        bib = art_bible_mod.sanitize_character_bible_once(bib, preset_key=_ab_sync["aesthetic_key"])
         if cur and cur.voice_key and cur.voice_key not in ("", "v1"):
             voice = cur.voice_key
         else:
@@ -2377,10 +2386,14 @@ def _project_location_meta(p, location_id="", location_name=""):
     return None
 
 
-def _project_location_image(p, location_id="", location_name=""):
-    """查找项目对应场景的已生成定景基准图 URL。"""
+def _project_location_image(p, location_id="", location_name="", screen_side=""):
+    """查找项目对应场景的已生成定景基准图 URL（右机位反打优先取 reverse_image_key，无则回退主定景图）。"""
     loc = _project_location_meta(p, location_id=location_id, location_name=location_name)
     if loc:
+        if str(screen_side or "").strip().lower() == "right":
+            rev = loc.get("reverse_image_key") or ""
+            if media_cache.is_media_url(rev):
+                return rev
         img = loc.get("image_key") or ""
         if media_cache.is_media_url(img):
             return img
@@ -2448,9 +2461,47 @@ def _project_character_maps(s, project_id):
     return bibles, portraits
 
 
-def _apply_safety_prompt(prompt, characters=None, character_bibles=None):
-    """剥离内部工程参考槽位词与易撞脸知名 IP 人名，统一追加原创虚构面孔防肖像风控词。"""
-    p = safety_mod.scrub_ip_names(prompt, characters=characters, character_bibles=character_bibles)
+def _project_character_anchor_packs(s, project_id):
+    """返回项目各角色的多视角锚点包 {name: {'front_neutral': url, 'full_body': url}}。"""
+    rows = s.scalars(select(jobs_db.Character).where(
+        jobs_db.Character.project_id == project_id)).all()
+    packs = {}
+    for c in rows:
+        meta = c.source_meta or {}
+        ap = dict(meta.get("anchor_pack") or {}) if isinstance(meta.get("anchor_pack"), dict) else {}
+        if not ap.get("front_neutral") and meta.get("portrait_url"):
+            ap["front_neutral"] = meta["portrait_url"]
+        if ap:
+            packs[c.name] = ap
+    return packs
+
+
+def _select_character_anchor_url(char_name, shot_size, portraits, anchor_packs=None):
+    """V4.0 Wave 2 景别自适应角色参考图选择：
+    - 全景/远景/中景（WS/LS/MLS/MS）优先取 full_body 全身装束立绘锁衣裤鞋履与身形比例；
+    - 中近景/特写（MCU/CU/ECU）优先取 front_neutral 正面中性定妆锁清晰五官与神情迁移。
+    """
+    ap = (anchor_packs or {}).get(char_name) or {}
+    sz = str(shot_size or "MCU").upper()
+    if sz in ("WS", "LS", "MLS", "MS"):
+        fb = ap.get("full_body") or ""
+        if fb and media_cache.is_media_url(fb):
+            return fb
+    fn = ap.get("front_neutral") or ""
+    if fn and media_cache.is_media_url(fn):
+        return fn
+    return (portraits or {}).get(char_name) or ""
+
+
+def _apply_safety_prompt(prompt, characters=None, character_bibles=None, compact_slots=None, aesthetic_preset_key="pixar_cute_3d"):
+    """剥离内部工程参考槽位词与易撞脸知名 IP 人名，支持紧凑槽位绑定，统一追加原创虚构面孔防肖像风控词。"""
+    p = safety_mod.scrub_ip_names(
+        prompt,
+        characters=characters,
+        character_bibles=character_bibles,
+        compact_slots=compact_slots,
+        aesthetic_preset_key=aesthetic_preset_key,
+    )
     guard = "原创虚构面孔，非真人明星或知名影视演员肖像"
     if guard in p:
         return p
@@ -2690,6 +2741,58 @@ def rewrite_episode_script(project_id: int, body: dict = None):
             _record_usage(s, "text", "script_rewrite", (proj_cfg.get("text") or {}).get("model", ""),
                           project_id=project_id, episode_id=ep,
                           usage=cp.get("usage"), elapsed_ms=cp.get("elapsed_ms") or 0)
+        # V4.0 Stage 0.5 Showrunner 剧本围读精修（掐表控字数 + 禁慢热开场 + bgm_mood 对齐）
+        narrative_pacing = str(
+            body.get("narrative_pacing")
+            or (p.source_meta or {}).get("narrative_pacing")
+            or ("fast_hook" if is_short else "cinematic_beat")
+        ).strip().lower()
+        table_read_report = None
+        if ol.get("form") == "short_drama" and bool(body.get("enable_table_read", True)):
+            from film.script import table_read as tr_mod
+            polished_scenes, table_read_report = tr_mod.run_table_read_polish(
+                title=p.title or "",
+                genre=p.genre or "",
+                scenes=ol.get("scenes") or [],
+                narrative_pacing=narrative_pacing,
+                text_adapter=(text_ad if (real_mode and bool(cp.get("real_llm"))) else None),
+            )
+            ol["scenes"] = polished_scenes
+            if table_read_report and table_read_report.get("usage"):
+                _record_usage(s, "text", "script_table_read", (proj_cfg.get("text") or {}).get("model", ""),
+                              project_id=project_id, episode_id=ep,
+                              usage=table_read_report.get("usage"),
+                              elapsed_ms=table_read_report.get("elapsed_ms") or 0)
+        # V4.0 顺序纠偏：在分镜拆解【之前】执行题材无关 Hero Props 提取并落库，确保分镜与 ECU 插入镜拿到真实道具资产
+        from film import props as props_mod
+        sm_prop_pre = dict(p.source_meta or {})
+        existing_props_pre = [x for x in (sm_prop_pre.get("props") or []) if isinstance(x, dict)]
+        extracted_props_pre = props_mod.extract_hero_props_with_llm(
+            title=p.title or "",
+            logline=p.logline or "",
+            novel_text=excerpt or "",
+            scenes=ol.get("scenes") or [],
+            text_adapter=(text_ad if (real_mode and bool(cp.get("real_llm"))) else None),
+        )
+        if extracted_props_pre:
+            by_nm_pre = {str(x.get("name") or ""): dict(x) for x in existing_props_pre}
+            merged_props_pre = []
+            for ex in extracted_props_pre:
+                if ex["name"] in by_nm_pre:
+                    cur_px = dict(by_nm_pre[ex["name"]])
+                    for fk in ("aliases", "scale_anchor", "visual_anchor", "kinetic_cue", "initial_state"):
+                        cur_px.setdefault(fk, ex.get(fk))
+                    merged_props_pre.append(cur_px)
+                else:
+                    merged_props_pre.append(ex)
+            for ex in existing_props_pre:
+                if all(m.get("name") != ex.get("name") for m in merged_props_pre):
+                    merged_props_pre.append(dict(ex))
+            sm_prop_pre["props"] = merged_props_pre
+            p.source_meta = sm_prop_pre
+            flag_modified(p, "source_meta")
+        else:
+            merged_props_pre = existing_props_pre
         viol = [] if ol.get("form") == "short_drama" else m2out.validate_outline(ol)
         s.query(jobs_db.Script).filter(
             jobs_db.Script.project_id == project_id,
@@ -2706,6 +2809,7 @@ def rewrite_episode_script(project_id: int, body: dict = None):
                                         "opening_hook": ol.get("opening_hook") or "",
                                         "ending_cliffhanger": ol.get("ending_cliffhanger") or "",
                                         "retention_score": ret_rep,
+                                        "table_read": table_read_report,
                                         "real_llm": bool(cp.get("real_llm")),
                                         "usage": cp.get("usage") or {},
                                         "elapsed_ms": cp.get("elapsed_ms") or 0}))
@@ -2732,13 +2836,23 @@ def rewrite_episode_script(project_id: int, body: dict = None):
             if ol.get("form") == "short_drama":
                 from film import director_storyboard as dir_sb
                 vc = _project_visual_constitution(p)
-                use_dir_llm = bool(body.get("use_director_llm", False))
+                if (p.source_meta or {}).get("aesthetic_preset") and not vc.get("aesthetic_preset"):
+                    vc = dict(vc)
+                    vc["aesthetic_preset"] = (p.source_meta or {}).get("aesthetic_preset")
+                # V4.0 默认开启真实 AI 导演分镜（use_director_llm=True），并透传 narrative_pacing + props
+                use_dir_llm = bool(body.get("use_director_llm", True))
                 new_shots, dir_meta = dir_sb.generate_continuous_storyboard(
                     ol["scenes"], vc, char_names, bibles,
                     locations=(p.source_meta or {}).get("locations") or [],
-                    text_adapter=(text_ad if use_dir_llm else None),
+                    text_adapter=(text_ad if (use_dir_llm and real_mode) else None),
                     aspect=aspect,
+                    narrative_pacing=narrative_pacing,
+                    props=merged_props_pre,
                 )
+                if isinstance(dir_meta, dict) and (dir_meta.get("usage") or {}).get("total_tokens"):
+                    _record_usage(s, "text", "director_storyboard", (proj_cfg.get("text") or {}).get("model", ""),
+                                  project_id=project_id, episode_id=ep,
+                                  usage=dir_meta.get("usage"), elapsed_ms=dir_meta.get("elapsed_ms") or 0)
             else:
                 new_shots = make_shotlist(ol, char_names, character_bibles=bibles, art_style=p.style or "", aspect=aspect)
             for sh in new_shots:
@@ -2851,13 +2965,15 @@ def batch_shots(project_id: int, body: dict):
         p = s.get(jobs_db.Project, project_id)
         eff_tier = pt_mod.normalize_quality_tier(req_tier or (((p.source_meta or {}).get("quality_tier")) if p else ""))
         tier_spec = pt_mod.get_quality_tier(eff_tier)["spec"]
-        best_of_n = max(1, min(2, int(body.get("best_of_n") or tier_spec.get("keyframe_best_of_n") or 1)))
+        explicit_best_of_n = body.get("best_of_n")
+        base_best_of_n = max(1, min(2, int(explicit_best_of_n or tier_spec.get("keyframe_best_of_n") or 1)))
         bibles, portraits = _project_character_maps(s, project_id)
+        anchor_packs = _project_character_anchor_packs(s, project_id)
         rows = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.id.in_(ids)).order_by(jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
         # 按场次建立同场视觉接力锚点索引（镜 1 挂场景定景图 + 角色净图；支持最多 3 位出场角色且说话人优先）
-        from film import preflight_qc as _pqc
+        from film import art_bible as _ab_b, preflight_qc as _pqc
         from film.qc import clip_qc as _clip_qc
         scene_last_frame = {}
         aspec = _project_aspect_spec(p, quality_tier=eff_tier)
@@ -2868,19 +2984,24 @@ def batch_shots(project_id: int, body: dict):
             if real_mode:
                 sc_key = (r.episode_id, r.scene_no)
                 cont = dict(r.continuity or {})
+                shot_side = str(cont.get("screen_side") or "").strip().lower()
                 loc_meta = _project_location_meta(p, cont.get("location_id") or "", cont.get("location") or "") if p else None
-                loc_img = _project_location_image(p, cont.get("location_id") or "", cont.get("location") or "") if p else ""
+                loc_img = _project_location_image(
+                    p, cont.get("location_id") or "", cont.get("location") or "", screen_side=shot_side,
+                ) if p else ""
                 speaker_nm = str(cont.get("speaker") or "").strip()
                 raw_chars = list(r.characters or [])
                 if speaker_nm and speaker_nm in raw_chars:
                     raw_chars = [speaker_nm] + [x for x in raw_chars if x != speaker_nm]
-                elif speaker_nm:
+                elif speaker_nm and not (bool(cont.get("is_lcut_reaction")) and bool(cont.get("mouth_closed_listener"))):
                     raw_chars = [speaker_nm] + raw_chars
+                sh_size_u = str(r.size or "MCU").upper()
                 char_pairs = []  # list of (char_name, portrait_url)
                 seen_pu = set()
                 for cn in raw_chars:
                     m_cn = _pqc._match_char_name(cn, portrait_keys) if cn else ""
-                    pu = portraits.get(cn) or (portraits.get(m_cn) if m_cn else "")
+                    eff_cn = cn if cn in portraits or cn in anchor_packs else (m_cn or cn)
+                    pu = _select_character_anchor_url(eff_cn, sh_size_u, portraits, anchor_packs)
                     if pu and pu not in seen_pu:
                         seen_pu.add(pu)
                         char_pairs.append((cn, pu))
@@ -2888,7 +3009,7 @@ def batch_shots(project_id: int, body: dict):
                 # 核心一致性与电影景别铁律（第一性原理：广角全景锚定空间，中近/特写以角色定妆置顶+虚化背景裁片，彻底打破固定三脚架舞台剧感！）：
                 ordered_raw_refs = []
                 bind_clauses = []
-                sh_size_u = str(r.size or "MCU").upper()
+                char_slot_map = {}
                 sh_size_lbl = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}.get(sh_size_u, sh_size_u)
                 is_closeup = sh_size_u in ("CU", "ECU", "MCU") and bool(char_pairs)
                 loc_desc_parts = []
@@ -2939,8 +3060,8 @@ def batch_shots(project_id: int, body: dict):
                         ordered_raw_refs.append(pu)
                         idx_ref = len(ordered_raw_refs)
                         slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
-                        safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
-                        bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
+                        char_slot_map[cn] = "图%d%s" % (idx_ref, slot_lbl)
+                        bind_clauses.append("图%d为%s唯一外貌发型与服装参考" % (idx_ref, slot_lbl))
                     if loc_img:
                         bg_ref = _bokeh_crop_loc(loc_img)
                         ordered_raw_refs.append(bg_ref)
@@ -2965,8 +3086,8 @@ def batch_shots(project_id: int, body: dict):
                         ordered_raw_refs.append(pu)
                         idx_ref = len(ordered_raw_refs)
                         slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
-                        safe_cn = safety_mod.scrub_ip_names(cn, characters=[cn], character_bibles=bibles)
-                        bind_clauses.append("图%d为%s（%s）的唯一外貌、发型与服装参考" % (idx_ref, slot_lbl, safe_cn))
+                        char_slot_map[cn] = "图%d%s" % (idx_ref, slot_lbl)
+                        bind_clauses.append("图%d为%s唯一外貌发型与服装参考" % (idx_ref, slot_lbl))
                 if not loc_img:
                     prev_ref = scene_last_frame.get(sc_key)
                     if not prev_ref:
@@ -3015,13 +3136,26 @@ def batch_shots(project_id: int, body: dict):
                         )
                     if mp.get("kinetic_cue"):
                         bind_clauses.append(str(mp["kinetic_cue"])[:68])
-                aes_b = _aes_b.resolve_aesthetic_preset(
+                ab_kf = _ab_b.resolve_art_bible(
                     style_key=str(((p.source_meta or {}).get("visual_constitution") or {}).get("style_key") or (p.style if p else "")),
                     genre=(p.genre if p else ""), title=(p.title if p else ""), logline=(p.logline if p else ""),
                     explicit_aesthetic=str((p.source_meta or {}).get("aesthetic_preset") or "") if p else "",
                 )
-                bind_clauses.append("画风与颜值锁定：%s" % aes_b["style_clause"][:64])
-                neg_kf = (_DEFAULT_NEG_PROMPT + ", " + aes_b["negative_appeal"])[:390]
+                bind_clauses.append("画风与颜值锁定：%s" % ab_kf["style_clause"][:64])
+                neg_kf = (_DEFAULT_NEG_PROMPT + ", " + ab_kf["negative_prompt"])[:390]
+
+                # V4.0 Wave 2 聚焦 Best-of-2 预算控流：高清档仅对钩子/高潮/对话特写抽 2 张走 Pairwise VLM，普通空镜/过场抽 1 张省 ~65% 成本
+                is_hero_or_dlg_closeup = (
+                    (int(r.shot_no or 0) in (1, 2))
+                    or bool(cont.get("is_hook"))
+                    or bool(cont.get("is_cliffhanger"))
+                    or (sh_size_u in ("CU", "ECU", "MCU") and bool(str(r.dialogue or "").strip()))
+                )
+                shot_best_of_n = (
+                    base_best_of_n
+                    if (explicit_best_of_n is not None or is_hero_or_dlg_closeup)
+                    else 1
+                )
 
                 refs = [media_cache.resolve_for_provider(u) for u in ordered_raw_refs[:4]]
                 try:
@@ -3029,6 +3163,7 @@ def batch_shots(project_id: int, body: dict):
                     enable_vlm_gate = bool(body.get("enable_vlm_gate", tier_spec.get("run_vlm_qc", True)))
                     text_cfg_kf = _project_model_config(project_id).get("text", {}) if enable_vlm_gate else None
                     local_loc_anchor = media_cache.local_media_path(loc_img) if loc_img else None
+                    local_prop_anchor = media_cache.local_media_path(bound_prop_imgs[0]) if bound_prop_imgs else ""
                     local_portraits = [
                         (cn, media_cache.local_media_path(pu))
                         for cn, pu in bound_chars[:2]
@@ -3038,14 +3173,24 @@ def batch_shots(project_id: int, body: dict):
                         r.prompt or ("镜头 %d" % r.shot_no),
                         characters=r.characters or [],
                         character_bibles=bibles,
+                        compact_slots=char_slot_map,
+                        aesthetic_preset_key=ab_kf["aesthetic_key"],
                     )
-                    bind_header = safety_mod.scrub_ip_names("；".join(bind_clauses), characters=r.characters or [], character_bibles=bibles) if bind_clauses else ""
+                    bind_header = safety_mod.scrub_ip_names(
+                        "；".join(bind_clauses),
+                        characters=r.characters or [],
+                        character_bibles=bibles,
+                        compact_slots=char_slot_map,
+                        aesthetic_preset_key=ab_kf["aesthetic_key"],
+                    ) if bind_clauses else ""
                     safe_prompt = ("【多图参考强锁定：%s。】%s" % (bind_header, base_safe)) if bind_header else base_safe
                     cur_prompt = safe_prompt
                     url = ""
                     sub = {}
+                    vlm_final_failed = False
+                    vlm_fail_reasons = []
                     for _kf_att in range(2):
-                        req_n = best_of_n if _kf_att == 0 else 1
+                        req_n = shot_best_of_n if _kf_att == 0 else 1
                         sub, used_img_cfg, fb_img_reason = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
                             "prompt": cur_prompt,
                             "negative_prompt": neg_kf,
@@ -3064,19 +3209,50 @@ def batch_shots(project_id: int, body: dict):
                                       project_id=project_id, episode_id=r.episode_id,
                                       usage=sub.get("usage"), image_count=sub.get("image_count") or len(persisted_urls),
                                       elapsed_ms=sub.get("elapsed_ms") or 0)
-                        # V3.0 Best-of-N 审美与物理择优（多抽候选时保留最高分图，并将所有候选落库供导演随时换卡）
+                        shot_meta_vlm = {
+                            "size": r.size,
+                            "characters": r.characters or [],
+                            "time_of_day": (loc_meta or {}).get("time_of_day") if isinstance(loc_meta, dict) else "日",
+                            "action": str(cont.get("visual_action") or r.prompt or "")[:120],
+                        }
+                        # V4.0 Wave 2 Pairwise VLM Best-of-2 语义/脸/道具择优（VLM 未配置时降级至 CV 清晰度打分）
+                        pairwise_vlm_res = None
                         if len(persisted_urls) >= 2:
-                            scored_kf = []
-                            for pu_c in persisted_urls:
-                                lp_c = media_cache.local_media_path(pu_c)
-                                sc_c = _clip_qc.score_keyframe_candidate(lp_c, expected_aspect=p_aspect) if lp_c else None
-                                scored_kf.append((pu_c, sc_c))
-                            best_i = 0
-                            best_s = -1.0
-                            for ki, (_pu_c, sc_c) in enumerate(scored_kf):
-                                if sc_c is not None and float(sc_c) > best_s:
-                                    best_s = float(sc_c)
-                                    best_i = ki
+                            cand_local_paths = [media_cache.local_media_path(pu_c) for pu_c in persisted_urls]
+                            if enable_vlm_gate and text_cfg_kf and all(cand_local_paths[:2]):
+                                pairwise_vlm_res = _vlm_j.judge_keyframe_pairwise(
+                                    cand_local_paths[:2],
+                                    loc_img_path=local_loc_anchor or "",
+                                    portrait_paths=local_portraits,
+                                    prop_img_path=local_prop_anchor or "",
+                                    shot_meta=shot_meta_vlm,
+                                    text_cfg=text_cfg_kf,
+                                )
+                                if pairwise_vlm_res.get("usage"):
+                                    _record_usage(s, "text", "vlm_gate_pairwise", text_cfg_kf.get("model", ""),
+                                                  project_id=project_id, episode_id=r.episode_id,
+                                                  usage=pairwise_vlm_res.get("usage"))
+                            if pairwise_vlm_res and pairwise_vlm_res.get("verified"):
+                                best_i = int(pairwise_vlm_res.get("winner_idx") or 0)
+                                pw_scores = pairwise_vlm_res.get("scores") or [None, None]
+                                scored_kf = [
+                                    (pu_c, (float(pw_scores[ki]) if ki < len(pw_scores) and pw_scores[ki] is not None else None))
+                                    for ki, pu_c in enumerate(persisted_urls)
+                                ]
+                                cont["best_selector"] = "pairwise_vlm"
+                            else:
+                                scored_kf = []
+                                for pu_c in persisted_urls:
+                                    lp_c = media_cache.local_media_path(pu_c)
+                                    sc_c = _clip_qc.score_keyframe_candidate(lp_c, expected_aspect=p_aspect) if lp_c else None
+                                    scored_kf.append((pu_c, sc_c))
+                                best_i = 0
+                                best_s = -1.0
+                                for ki, (_pu_c, sc_c) in enumerate(scored_kf):
+                                    if sc_c is not None and float(sc_c) > best_s:
+                                        best_s = float(sc_c)
+                                        best_i = ki
+                                cont["best_selector"] = "cv_fallback"
                             url = scored_kf[best_i][0]
                             s.query(jobs_db.Candidate).filter(jobs_db.Candidate.shot_id == r.id).delete()
                             for ki, (pu_c, sc_c) in enumerate(scored_kf, 1):
@@ -3096,26 +3272,28 @@ def batch_shots(project_id: int, body: dict):
                                 cur_prompt = safe_prompt + "。修正要求：严禁黑屏、纯色或画幅异常，保持主体清晰饱满。"
                                 continue
                             r.continuity = dict(cont)
+                            r.status = "质检拦截"
                             flag_modified(r, "continuity")
+                            s.commit()
                             raise RuntimeError("关键帧 Tier-1 QC 拦截：%s" % "；".join(kf_qc.get("reasons") or []))
-                        # 门禁 2-K1（0费用 CV 色温漂移）+ 门禁 2-K2..K5（VLM 三联对照审片；若 0 费用 K1 已拦截则短路省去一次 VLM 调用）
+                        # 门禁 2-K1（0费用 CV 色温漂移）+ 门禁 2-K2..K7（Pairwise/单帧 VLM 对照审片）
                         retry_hints = []
                         if local_loc_anchor and not bool(cont.get("is_flashback")):
                             cd_qc = _rg.check_frame_color_against_anchor(local_kf, local_loc_anchor)
                             cont["color_drift_qc"] = cd_qc
                             if cd_qc.get("verdict") == "fail":
                                 retry_hints.append("严格锁定图1同一时段与光色色温，严禁跳成夕阳或改变明暗")
-                        if enable_vlm_gate and text_cfg_kf and not (retry_hints and _kf_att == 0):
+                        vlm_qc = None
+                        if pairwise_vlm_res and pairwise_vlm_res.get("verified"):
+                            vlm_qc = pairwise_vlm_res
+                            cont["keyframe_vlm_qc"] = vlm_qc
+                        elif enable_vlm_gate and text_cfg_kf and not (retry_hints and _kf_att == 0):
                             vlm_qc = _vlm_j.judge_keyframe_continuity(
                                 local_kf,
                                 loc_img_path=local_loc_anchor or "",
                                 portrait_paths=local_portraits,
-                                shot_meta={
-                                    "size": r.size,
-                                    "characters": r.characters or [],
-                                    "time_of_day": (loc_meta or {}).get("time_of_day") if isinstance(loc_meta, dict) else "日",
-                                    "action": r.prompt or "",
-                                },
+                                prop_img_path=local_prop_anchor or "",
+                                shot_meta=shot_meta_vlm,
                                 text_cfg=text_cfg_kf,
                             )
                             cont["keyframe_vlm_qc"] = vlm_qc
@@ -3123,14 +3301,26 @@ def batch_shots(project_id: int, body: dict):
                                 _record_usage(s, "text", "vlm_gate_keyframe", text_cfg_kf.get("model", ""),
                                               project_id=project_id, episode_id=r.episode_id,
                                               usage=vlm_qc.get("usage"))
-                            if vlm_qc.get("verdict") == "fail":
-                                hint = vlm_qc.get("rewrite_hint") or ("；".join(vlm_qc.get("reasons") or []))
-                                if hint:
-                                    retry_hints.append(hint[:140])
+                        if vlm_qc and vlm_qc.get("verdict") == "fail":
+                            hint = vlm_qc.get("rewrite_hint") or ("；".join(vlm_qc.get("reasons") or []))
+                            if hint:
+                                retry_hints.append(hint[:140])
+                            if _kf_att >= 1:
+                                vlm_final_failed = True
+                                vlm_fail_reasons = list(vlm_qc.get("reasons") or ["VLM 审片二次返工仍不通过"])
                         if retry_hints and _kf_att == 0:
                             cur_prompt = safe_prompt + "。视觉审片返工修正：" + "；".join(retry_hints)
                             continue
                         break
+                    # V4.0 Wave 2 Fail-Closed 关键帧闸门：连续 2 次均未过 VLM 审片时严禁悄悄标「已生成」，直接阻断入视频！
+                    if vlm_final_failed:
+                        cont["keyframe_blocked_reasons"] = vlm_fail_reasons
+                        r.continuity = dict(cont)
+                        r.image_key = url
+                        r.status = "质检拦截"
+                        flag_modified(r, "continuity")
+                        s.commit()
+                        raise RuntimeError("关键帧 VLM 连续 2 次审片拦截：%s" % "；".join(vlm_fail_reasons[:3]))
                     # V2.0 强动势动作镜自动生成「大位移尾帧（last_frame）」（静音动作镜/first_frame_native 支持首尾帧物理插值，强制活鱼甩尾炸水花！）
                     cont["is_kinetic"] = bool(is_kinetic)
                     cont["matched_props"] = [mp.get("prop_id") for mp in matched_props if mp.get("prop_id")]
@@ -3923,6 +4113,67 @@ def gen_shot_voice(shot_id: int, body: dict = None):
     return {"shot_id": shot_id, "status": "已完成", "voice_url": (cont or {}).get("voice_url"),
             "voice_key": (cont or {}).get("voice_key"), "acting_instruction": (cont or {}).get("acting_instruction") or "",
             "real": real_mode}
+
+
+@app.post("/api/shots/{shot_id}/lipsync")
+def surgical_shot_lipsync(shot_id: int, body: dict = None):
+    """V4.0 Wave 2 聚焦单镜手术级口型修复（Opt-in Surgical Lip-Sync）：
+    仅在导演针对某条特写对话镜主动触发时执行，严禁作为全集默认管线阶段，兼顾口型精度与成本可控。
+    """
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        cont = dict(sh.continuity or {})
+        vid_u = str(body.get("video_url") or cont.get("video_url") or "").strip()
+        aud_u = str(body.get("audio_url") or cont.get("voice_url") or "").strip()
+        if not vid_u:
+            raise HTTPException(status_code=422, detail="请先生成本镜视频后再执行手术级口型修复")
+        if not aud_u:
+            raise HTTPException(status_code=422, detail="请先为本镜生成台词配音后再执行手术级口型修复")
+        ls_cfg = _project_model_config(sh.project_id).get("lipsync", {})
+        ls_ad = sup_adapter.make_adapter("lipsync", ls_cfg)
+        real_mode = not isinstance(ls_ad, sup_adapter.MockProvider)
+        if real_mode:
+            pub_vid = media_cache.resolve_for_provider(vid_u)
+            pub_aud = _resolve_public_audio_url({"voice_url": aud_u}) or media_cache.resolve_for_provider(aud_u)
+            try:
+                sub = ls_ad.submit({
+                    "video_url": pub_vid,
+                    "audio_url": pub_aud,
+                    "prompt": str(sh.dialogue or sh.prompt or "")[:120],
+                })
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="单镜口型修复失败：%s" % e)
+            raw_v = str(sub.get("url") or "").strip()
+            if not raw_v:
+                raise HTTPException(status_code=502, detail="口型修复供应商未返回有效视频 URL")
+            new_v = media_cache.persist_remote_media(raw_v, kind="video", default_ext=".mp4", strict=True)
+            _record_usage(s, "lipsync", "shot_surgical_lipsync", ls_cfg.get("model", ""),
+                          project_id=sh.project_id, episode_id=sh.episode_id,
+                          usage=sub.get("usage"), elapsed_ms=sub.get("elapsed_ms") or 0)
+            cont.setdefault("pre_lipsync_video_url", vid_u)
+            cont["video_url"] = new_v
+            cont["lipsync_video_url"] = new_v
+        else:
+            new_v = "mock/lipsync_shot_%d.mp4" % sh.id
+            cont.setdefault("pre_lipsync_video_url", vid_u)
+            cont["lipsync_video_url"] = new_v
+        cont["lipsync_applied"] = True
+        cont["audio_driven"] = True
+        cont["video_status"] = "已完成"
+        sh.continuity = cont
+        flag_modified(sh, "continuity")
+        s.commit()
+    return {
+        "shot_id": shot_id,
+        "video_url": cont.get("video_url") or new_v,
+        "lipsync_video_url": new_v,
+        "lipsync_applied": True,
+        "real": real_mode,
+    }
 
 
 @app.get("/api/shots/{shot_id}/candidates")
@@ -6175,13 +6426,14 @@ def delete_character(project_id: int, char_id: int):
 
 @app.post("/api/dramas/{project_id}/characters/{char_id}/portrait")
 def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
-    """V2.0 基于商业审美宪章与角色圣经生成高颜值/萌系净版定妆照，并经 A1 VLM 美学吸引力门禁自动把关重绘。"""
-    from film import aesthetic as aes_mod
+    """V4.0 旗舰路由 + 统一视觉宪章净版定妆照（支持 front_neutral/clean 正面中性定妆与 full_body 全身立绘，经 A1 VLM 质检）。"""
+    from film import aesthetic as aes_mod, art_bible as art_bible_mod
     from film.casting import character as m3ch
     from film.qc import vlm_judge as _vlm_p
     from film.suppliers import adapter as sup_adapter
     body = body or {}
     view = str(body.get("view") or "clean")
+    norm_pack_view = "front_neutral" if view in ("clean", "front_neutral", "front") else view
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         c = s.get(jobs_db.Character, char_id)
@@ -6191,19 +6443,29 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         bib = meta.get("bible") if isinstance(meta.get("bible"), dict) else m3ch.build_character_bible(c.name)
         vc = _project_visual_constitution(p) if p else {}
         style_key = str(body.get("style_key") or vc.get("style_key") or "").strip()
-        aesthetic_preset = aes_mod.resolve_aesthetic_preset(
+        ab_p = art_bible_mod.resolve_art_bible(
             style_key=style_key,
             genre=(p.genre if p else ""),
             title=(p.title if p else ""),
             logline=(p.logline if p else ""),
             explicit_aesthetic=str(body.get("aesthetic_preset") or ((p.source_meta or {}).get("aesthetic_preset") if p else "") or ""),
         )
+        aesthetic_preset = dict(ab_p["aesthetic_preset"])
+        aesthetic_preset["style_clause"] = ab_p["style_clause"]
+        bib = art_bible_mod.sanitize_character_bible_once(bib, preset_key=ab_p["aesthetic_key"])
         aspec_cp = _project_aspect_spec(p)
         aspect_hint = "9:16 竖构图" if "9:16" in aspec_cp["raw_aspect"] else "16:9 横构图"
+        pack_refs = []
         if body.get("prompt"):
             raw_prompt = str(body["prompt"]).strip()
-        elif view == "clean":
-            raw_prompt = aes_mod.build_portrait_appeal_prompt(c.name, bib, preset=aesthetic_preset, aspect_hint=aspect_hint)
+        elif norm_pack_view in ("front_neutral", "full_body"):
+            raw_prompt = aes_mod.build_portrait_appeal_prompt(
+                c.name, bib, preset=aesthetic_preset, aspect_hint=aspect_hint, view=norm_pack_view,
+            )
+            if norm_pack_view == "full_body":
+                base_front = (meta.get("anchor_pack") or {}).get("front_neutral") or meta.get("portrait_url") or ""
+                if media_cache.is_media_url(base_front):
+                    pack_refs = [media_cache.resolve_for_provider(base_front)]
         else:
             raw_prompt = m3ch.compile_anchor_prompt(bib, view=view)
             if aesthetic_preset["style_clause"] not in raw_prompt:
@@ -6211,7 +6473,8 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         bibles_all, _ = _project_character_maps(s, project_id)
         prompt = _apply_safety_prompt(raw_prompt, characters=[c.name], character_bibles=bibles_all)
         neg_p = (_DEFAULT_NEG_PROMPT + ", " + aesthetic_preset["negative_appeal"])[:390]
-        img_ad = sup_adapter.make_adapter("image", _project_model_config(project_id).get("image", {}))
+        img_cfg_p, fb_img_cfg_p = _resolve_project_image_cfg(project_id, quality_tier=body.get("quality_tier"))
+        img_ad = sup_adapter.make_adapter("image", img_cfg_p)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         text_cfg_p = _project_model_config(project_id).get("text", {}) if bool(body.get("enable_vlm_gate", True)) else None
         appeal_qc = None
@@ -6221,9 +6484,10 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
             raw_url = ""
             for _att_p in range(2):
                 try:
-                    sub = img_ad.submit({
+                    sub, used_img_p, _fb_r = _submit_image_with_fallback(img_ad, img_cfg_p, fb_img_cfg_p, {
                         "prompt": cur_p,
                         "negative_prompt": neg_p,
+                        "reference_images": pack_refs,
                         "n": 1,
                         "size": aspec_cp["img_size"],
                     })
@@ -6234,12 +6498,12 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                     raise HTTPException(status_code=502, detail="生成定妆照返回空图片 URL")
                 url = media_cache.persist_remote_media(raw_url, kind="portrait", default_ext=".png", strict=True)
                 _record_usage(s, "image", "character_portrait",
-                              (_project_model_config(project_id).get("image") or {}).get("model", ""),
+                              used_img_p.get("model", ""),
                               project_id=project_id, usage=sub.get("usage"),
                               image_count=sub.get("image_count") or 1,
                               elapsed_ms=sub.get("elapsed_ms") or 0)
                 local_cp = media_cache.local_media_path(url)
-                if local_cp and text_cfg_p and view == "clean":
+                if local_cp and text_cfg_p and norm_pack_view == "front_neutral":
                     vis_c = (bib.get("visual") or {})
                     appeal_qc = _vlm_p.judge_character_appeal(
                         local_cp,
@@ -6257,26 +6521,32 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                 break
             meta["source_portrait_url"] = raw_url
         else:
-            url = "mock/portrait_%d_%s.png" % (c.id, view)
+            url = "mock/portrait_%d_%s.png" % (c.id, norm_pack_view)
+        anchor_pack = dict(meta.get("anchor_pack") or {})
+        anchor_pack[norm_pack_view] = url
+        meta["anchor_pack"] = anchor_pack
         meta["bible"] = bib
-        meta["portrait_url"] = url
+        if norm_pack_view == "front_neutral" or not meta.get("portrait_url"):
+            meta["portrait_url"] = url
         meta["portrait_view"] = view
         meta["portrait_style"] = style_key
         meta["aesthetic_preset"] = aesthetic_preset["key"]
-        meta["appeal_qc"] = appeal_qc
+        if appeal_qc is not None:
+            meta["appeal_qc"] = appeal_qc
         meta["anchor_prompt"] = prompt
         c.source_meta = dict(meta)
         flag_modified(c, "source_meta")
         c.status = "已定妆"
         s.commit()
-    return {"id": char_id, "portrait_url": url, "anchor_prompt": prompt, "view": view,
+    return {"id": char_id, "portrait_url": meta["portrait_url"], "view_url": url,
+            "anchor_pack": anchor_pack, "anchor_prompt": prompt, "view": view,
             "aesthetic_preset": aesthetic_preset["key"], "appeal_qc": appeal_qc, "status": "已定妆", "real": real_mode}
 
 
 @app.post("/api/dramas/{project_id}/props/anchors")
 def generate_prop_anchors(project_id: int, body: dict = None):
-    """V2.0 核心道具与活体生物资产库（PROP_01..）：自动提取剧本核心生物/关键道具、生成纯底设定图并经 P1 VLM 质检。"""
-    from film import aesthetic as aes_mod, props as props_mod
+    """V4.0 题材无关核心道具/生物资产库（PROP_01..）：LLM+模板双轨提取 + 旗舰生图路由 + P1 VLM 质检。"""
+    from film import art_bible as art_bible_mod, props as props_mod
     from film.qc import vlm_judge as _vlm_pr
     from film.suppliers import adapter as sup_adapter
     body = body or {}
@@ -6288,11 +6558,13 @@ def generate_prop_anchors(project_id: int, body: dict = None):
             raise HTTPException(status_code=404, detail="项目不存在")
         sm = dict(p.source_meta or {})
         vc = _project_visual_constitution(p)
-        aesthetic_preset = aes_mod.resolve_aesthetic_preset(
+        ab_pr = art_bible_mod.resolve_art_bible(
             style_key=str(vc.get("style_key") or p.style or ""),
             genre=p.genre or "", title=p.title or "", logline=p.logline or "",
             explicit_aesthetic=str(body.get("aesthetic_preset") or sm.get("aesthetic_preset") or ""),
         )
+        aesthetic_preset = dict(ab_pr["aesthetic_preset"])
+        aesthetic_preset["style_clause"] = ab_pr["style_clause"]
         nov_txt = ""
         nid = sm.get("novel_id")
         if nid:
@@ -6301,9 +6573,11 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                 nov_txt = str(nov.text or "")
         sc = s.scalars(select(jobs_db.Script).where(jobs_db.Script.project_id == project_id).order_by(jobs_db.Script.id.desc())).first()
         existing_props = [x for x in (sm.get("props") or []) if isinstance(x, dict)]
-        extracted = props_mod.extract_hero_props(
+        text_ad_pr = sup_adapter.make_adapter("text", _project_model_config(project_id).get("text", {}))
+        extracted = props_mod.extract_hero_props_with_llm(
             title=p.title or "", logline=p.logline or "", novel_text=nov_txt,
             scenes=(sc.scenes if sc else None),
+            text_adapter=text_ad_pr,
         )
         # 保留既有已生成的资产图，同时补充新提取的核心道具/生物
         by_name = {str(x.get("name") or ""): dict(x) for x in existing_props}
@@ -6315,6 +6589,7 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                 cur_x.setdefault("scale_anchor", ex["scale_anchor"])
                 cur_x.setdefault("visual_anchor", ex["visual_anchor"])
                 cur_x.setdefault("kinetic_cue", ex["kinetic_cue"])
+                cur_x.setdefault("initial_state", ex.get("initial_state") or "intact")
                 merged_props.append(cur_x)
             else:
                 merged_props.append(ex)
@@ -6324,7 +6599,7 @@ def generate_prop_anchors(project_id: int, body: dict = None):
         if not merged_props:
             return {"project_id": project_id, "generated": 0, "props": [], "real": False}
 
-        img_cfg = _project_model_config(project_id).get("image", {})
+        img_cfg, fb_img_cfg = _resolve_project_image_cfg(project_id, quality_tier=body.get("quality_tier"))
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         text_cfg_pr = _project_model_config(project_id).get("text", {}) if enable_vlm else None
@@ -6342,7 +6617,7 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                 url_pr = ""
                 vlm_pr = None
                 for _att_pr in range(2):
-                    sub = img_ad.submit({
+                    sub, used_img_pr, _fb_pr = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
                         "prompt": cur_pr,
                         "negative_prompt": neg_pr,
                         "n": 1,
@@ -6352,7 +6627,7 @@ def generate_prop_anchors(project_id: int, body: dict = None):
                     if not raw_u:
                         continue
                     url_pr = media_cache.persist_remote_media(raw_u, kind="image", default_ext=".png", strict=True)
-                    _record_usage(s, "image", "prop_anchor", img_cfg.get("model", ""),
+                    _record_usage(s, "image", "prop_anchor", used_img_pr.get("model", ""),
                                   project_id=project_id, usage=sub.get("usage"),
                                   image_count=sub.get("image_count") or 1,
                                   elapsed_ms=sub.get("elapsed_ms") or 0)
@@ -7370,7 +7645,7 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
         has_paid_media = any(_shot_has_real_media(x) for x in ep_shots_cur)
     if ((sc is None) or (not is_real_sc) or not ep_shots_cur) and not has_paid_media:
-        rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True})
+        rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True, "use_director_llm": True})
         if not rw.get("real"):
             _fail("script", "剧本生成未命中真实大模型", "当前未配置有效文本大模型或模型返回异常，已阻断后续付费生图/视频")
 
@@ -7397,11 +7672,29 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         ]
     for cid, cname in missing_char_ids:
         _abort_if_cancelled()
-        _beat(step="casting", message="正在生成角色「%s」净版定妆照…" % cname)
-        gen_character_portrait(project_id, cid, {"view": "clean"})
+        _beat(step="casting", message="正在生成角色「%s」正面中性定妆照…" % cname)
+        gen_character_portrait(project_id, cid, {"view": "front_neutral", "quality_tier": quality_tier})
+    # V4.0 Wave 2 聚焦主角双视角装束包：仅对高清顶流档的前 ≤2 位核心主角补齐全身立绘（以正面中性定妆为参考锁脸锁衣）
+    if quality_tier == "hd_flagship":
+        with Session() as s:
+            _lead_chars = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
+            _lead_todo = [
+                (c.id, c.name) for c in _lead_chars
+                if (not used_names or c.name in used_names)
+                and media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
+                and not media_cache.is_media_url((((c.source_meta or {}).get("anchor_pack") or {}).get("full_body") or ""))
+            ][:2]
+        for lcid, lcname in _lead_todo:
+            _abort_if_cancelled()
+            _beat(step="casting", message="正在生成主角「%s」全身装束定妆立绘…" % lcname)
+            try:
+                gen_character_portrait(project_id, lcid, {"view": "full_body", "quality_tier": quality_tier})
+            except Exception:  # noqa: BLE001
+                pass
     _beat(step="locations", message="正在生成核心场景定景基准图…")
     try:
-        generate_location_anchors(project_id, {})
+        generate_location_anchors(project_id, {"quality_tier": quality_tier, "generate_reverse": (quality_tier == "hd_flagship")})
     except HTTPException as _loc_he:
         if _loc_he.status_code != 422:
             raise
@@ -8165,7 +8458,8 @@ def set_visual_constitution(project_id: int, body: dict = None):
 
 @app.post("/api/dramas/{project_id}/locations/generate")
 def generate_location_anchors(project_id: int, body: dict = None):
-    """为项目核心场景批量生成统一的场景定景基准图（Location Establishing Anchor），锁死同场空间与灯光。"""
+    """V4.0 旗舰路由 + 统一视觉宪章与光影脚本定景基准图，并支持 ≤2 个高频对白场景生成 180° 反打墙面母图（reverse_image_key）。"""
+    from film import art_bible as art_bible_mod, director_storyboard as dir_sb
     from film.suppliers import adapter as sup_adapter
     body = body or {}
     target_ids = set(body.get("location_ids") or [])
@@ -8180,8 +8474,16 @@ def generate_location_anchors(project_id: int, body: dict = None):
             raise HTTPException(status_code=422, detail="当前项目暂无场景圣经，请先运行 AI 生成短剧剧本提取核心场景。")
         vc = _project_visual_constitution(p)
         style_key = vc.get("style_key") or "guoman_3d"
-        preset = safety_mod.get_style_preset(style_key)
-        img_cfg = _project_model_config(project_id).get("image", {})
+        ab_loc = art_bible_mod.resolve_art_bible(
+            style_key=style_key,
+            genre=p.genre or "",
+            title=p.title or "",
+            logline=p.logline or "",
+            explicit_aesthetic=str(body.get("aesthetic_preset") or sm.get("aesthetic_preset") or ""),
+        )
+        eff_loc_tier = str(body.get("quality_tier") or sm.get("quality_tier") or "hd_flagship").strip().lower()
+        want_reverse = bool(body.get("generate_reverse", eff_loc_tier == "hd_flagship"))
+        img_cfg, fb_img_cfg = _resolve_project_image_cfg(project_id, quality_tier=eff_loc_tier)
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
         is_short_loc = (p.episode_seconds or 1800) <= 300
@@ -8189,14 +8491,18 @@ def generate_location_anchors(project_id: int, body: dict = None):
         is_vert_loc = "9:16" in raw_aspect_loc
         loc_aspect_label = "9:16 竖构图" if is_vert_loc else ("%s 横构图" % raw_aspect_loc)
         loc_size = "1080*1920" if is_vert_loc else "1920*1080"
+        bgm_mood_default = str(sm.get("bgm_mood") or "mystery_tension")
         generated = 0
+        reverse_generated = 0
         for loc in locs:
             if not isinstance(loc, dict):
                 continue
             lid = str(loc.get("location_id") or "")
             if target_ids and lid not in target_ids:
                 continue
-            if not force and media_cache.is_media_url(loc.get("image_key")):
+            need_master = force or (not media_cache.is_media_url(loc.get("image_key")))
+            need_rev = want_reverse and (reverse_generated < 2) and (force or not media_cache.is_media_url(loc.get("reverse_image_key")))
+            if not need_master and not need_rev:
                 continue
             loc_name_str = str(loc.get("name") or "").strip()
             loc_anchor_str = str(loc.get("visual_anchor") or loc_name_str).strip()
@@ -8225,71 +8531,111 @@ def generate_location_anchors(project_id: int, body: dict = None):
                     "墙面、牌匾与展台严禁出现任何汉字或英文字母标牌，统一用抽象几何/浮雕纹理装饰（彻底杜绝跨镜文字畸变与 S2 违规）"
                 )
                 loc_neg = _DEFAULT_NEG_PROMPT + ", 牌匾文字, 招牌汉字, 墙面文字, 烫金字体, 霓虹字"
+            # V4.0 将五维情绪光影脚本直接注入定景基准图，使定景图色温/光向与单镜分镜 100% 对齐
+            ls_loc = dir_sb.resolve_lighting_script(
+                bgm_mood=bgm_mood_default,
+                tod=str(loc.get("time_of_day") or "日"),
+                weather=str(loc.get("weather") or "阴"),
+                loc_name=loc_name_str,
+                loc_lighting=str(loc.get("lighting") or ""),
+            )
             prompt = (
                 "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），%s。%s。"
-                "场景：%s。环境陈设：%s。光照与时段：%s，%s/%s。"
+                "场景：%s。环境陈设：%s。五维光影与时段：%s，%s/%s。"
             ) % (
-                preset["prompt_clause"],
+                ab_loc["style_clause"],
                 loc_aspect_label,
                 scale_clause,
                 loc_name_str,
                 loc_anchor_str,
-                loc.get("lighting") or "电影级戏剧主光",
+                ls_loc["prompt_clause"],
                 loc.get("time_of_day") or "日",
                 loc.get("weather") or "阴",
             )
-            if real_mode:
-                from film.qc import clip_qc as _cqc_loc, vlm_judge as _vlm_loc
-                enable_loc_vlm = bool(body.get("enable_vlm_gate", True))
-                text_cfg_loc = _project_model_config(project_id).get("text", {}) if enable_loc_vlm else None
-                cur_loc_prompt = prompt
-                url = ""
-                for _loc_att in range(2):
+            if need_master:
+                if real_mode:
+                    from film.qc import clip_qc as _cqc_loc, vlm_judge as _vlm_loc
+                    enable_loc_vlm = bool(body.get("enable_vlm_gate", True))
+                    text_cfg_loc = _project_model_config(project_id).get("text", {}) if enable_loc_vlm else None
+                    cur_loc_prompt = prompt
+                    url = ""
+                    for _loc_att in range(2):
+                        try:
+                            sub, used_img_loc, _fb_loc = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                                "prompt": cur_loc_prompt,
+                                "negative_prompt": loc_neg,
+                                "reference_images": [],
+                                "n": 1,
+                                "size": loc_size,
+                            })
+                        except Exception as e:  # noqa: BLE001
+                            raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
+                        raw_loc_url = str(sub.get("url") or "").strip()
+                        if not raw_loc_url:
+                            raise HTTPException(status_code=502, detail="场景 %s 定景图返回空图片 URL" % loc.get("name"))
+                        url = media_cache.persist_remote_media(raw_loc_url, kind="image", default_ext=".png", strict=True)
+                        _record_usage(s, "image", "location_anchor", used_img_loc.get("model", ""),
+                                      project_id=project_id, usage=sub.get("usage"),
+                                      image_count=sub.get("image_count") or 1,
+                                      elapsed_ms=sub.get("elapsed_ms") or 0)
+                        lp_loc = media_cache.local_media_path(url)
+                        if not lp_loc:
+                            break
+                        loc_expected_aspect = "9:16" if is_vert_loc else "16:9"
+                        t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
+                        vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
+                        if isinstance(vlm_loc_res, dict) and vlm_loc_res.get("usage") and text_cfg_loc:
+                            _record_usage(s, "text", "vlm_gate_location", text_cfg_loc.get("model", ""),
+                                          project_id=project_id, usage=vlm_loc_res.get("usage"))
+                        loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
+                        if _loc_att == 0 and (t1_loc.get("verdict") == "fail" or vlm_loc_res.get("verdict") == "fail"):
+                            hint = vlm_loc_res.get("rewrite_hint") or ("；".join((vlm_loc_res.get("reasons") or []) + (t1_loc.get("reasons") or [])))
+                            cur_loc_prompt = prompt + "。门禁返工强修正：" + (hint[:160] or "画面必须更开阔大气、纯空镜无人无文字")
+                            continue
+                        break
+                    loc["image_key"] = url
+                    loc["style_key"] = style_key
+                else:
+                    loc["image_key"] = "mock/location_%s.png" % (lid or "01")
+                    loc["style_key"] = style_key
+                generated += 1
+
+            # V4.0 Wave 2 聚焦对白场景 A/B 180° 反打墙面锚点（严格限量 ≤2 个核心场景，以主定景图为参考锁材质光色）
+            if need_rev and loc.get("image_key"):
+                rev_prompt = (
+                    "%s。基于图1同一空间材质、色调与时段光照的 180 度反方向视角空镜（反打背景墙/对岸背景板，纯空镜无人无文字），%s。"
+                    "保持与图1一致的%s色温与空间尺度，但镜头旋转180度展现对面环境纵深，供正反打右机位背景无缝衔接。"
+                ) % (ab_loc["style_clause"], loc_aspect_label, ls_loc["prompt_clause"][:64])
+                if real_mode:
                     try:
-                        sub = img_ad.submit({
-                            "prompt": cur_loc_prompt,
+                        rev_refs = [media_cache.resolve_for_provider(loc["image_key"])] if media_cache.is_media_url(loc["image_key"]) else []
+                        sub_r, used_img_r, _fb_r = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
+                            "prompt": rev_prompt,
                             "negative_prompt": loc_neg,
-                            "reference_images": [],
+                            "reference_images": rev_refs,
                             "n": 1,
                             "size": loc_size,
                         })
-                    except Exception as e:  # noqa: BLE001
-                        raise HTTPException(status_code=502, detail="场景 %s 定景图生成失败：%s" % (loc.get("name"), e))
-                    raw_loc_url = str(sub.get("url") or "").strip()
-                    if not raw_loc_url:
-                        raise HTTPException(status_code=502, detail="场景 %s 定景图返回空图片 URL" % loc.get("name"))
-                    url = media_cache.persist_remote_media(raw_loc_url, kind="image", default_ext=".png", strict=True)
-                    _record_usage(s, "image", "location_anchor", img_cfg.get("model", ""),
-                                  project_id=project_id, usage=sub.get("usage"),
-                                  image_count=sub.get("image_count") or 1,
-                                  elapsed_ms=sub.get("elapsed_ms") or 0)
-                    lp_loc = media_cache.local_media_path(url)
-                    if not lp_loc:
-                        break
-                    loc_expected_aspect = "9:16" if is_vert_loc else "16:9"
-                    t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
-                    vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
-                    if isinstance(vlm_loc_res, dict) and vlm_loc_res.get("usage") and text_cfg_loc:
-                        _record_usage(s, "text", "vlm_gate_location", text_cfg_loc.get("model", ""),
-                                      project_id=project_id, usage=vlm_loc_res.get("usage"))
-                    loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
-                    if _loc_att == 0 and (t1_loc.get("verdict") == "fail" or vlm_loc_res.get("verdict") == "fail"):
-                        hint = vlm_loc_res.get("rewrite_hint") or ("；".join((vlm_loc_res.get("reasons") or []) + (t1_loc.get("reasons") or [])))
-                        cur_loc_prompt = prompt + "。门禁返工强修正：" + (hint[:160] or "画面必须更开阔大气、纯空镜无人无文字")
-                        continue
-                    break
-                loc["image_key"] = url
-                loc["style_key"] = style_key
-            else:
-                loc["image_key"] = "mock/location_%s.png" % (lid or "01")
-                loc["style_key"] = style_key
-            generated += 1
+                        raw_ru = str(sub_r.get("url") or "").strip()
+                        if raw_ru:
+                            loc["reverse_image_key"] = media_cache.persist_remote_media(raw_ru, kind="image", default_ext=".png", strict=True)
+                            _record_usage(s, "image", "location_reverse_anchor", used_img_r.get("model", ""),
+                                          project_id=project_id, usage=sub_r.get("usage"),
+                                          image_count=sub_r.get("image_count") or 1,
+                                          elapsed_ms=sub_r.get("elapsed_ms") or 0)
+                            reverse_generated += 1
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    loc["reverse_image_key"] = "mock/location_%s_reverse.png" % (lid or "01")
+                    reverse_generated += 1
+
             # 每张定景图完成后立即落库，防止后续单张失败导致已付费定景图被回滚
             sm["locations"] = [dict(x) if isinstance(x, dict) else x for x in locs]
             p.source_meta = dict(sm)
             flag_modified(p, "source_meta")
             s.commit()
-    return {"generated": generated, "locations": locs, "real": real_mode}
+    return {"generated": generated, "reverse_generated": reverse_generated, "locations": locs, "real": real_mode}
 
 
 @app.post("/api/dramas/{project_id}/locations/recheck-qc")

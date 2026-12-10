@@ -11,7 +11,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from film import acting as acting_mod, enums, safety as safety_mod
+from film import acting as acting_mod, art_bible as art_bible_mod, enums, safety as safety_mod
 
 _SIZE_ZH = {"WS": "全景", "LS": "远景", "MLS": "中远景", "MS": "中景", "MCU": "中近景", "CU": "特写", "ECU": "大特写"}
 _ANGLE_ZH = {"eye_level": "平视", "low": "低机位仰拍", "high": "高机位俯拍", "over_shoulder": "过肩镜头", "dutch": "微倾构图"}
@@ -185,6 +185,60 @@ def _char_visual_clause(names: List[str], bibles: Dict[str, Any]) -> str:
     return "；".join(parts)
 
 
+def assign_scene_relational_blocking(scene_chars: List[str]) -> Dict[str, Dict[str, str]]:
+    """V4.0 关系型 180° 轴线机位契约（Relational 3-Field Blocking）：
+    按角色身份（而非镜头序号 bi % 2）在整场内锁定每位角色的稳定站位与视线方向：
+    - 角色 A 固定 screen_side='left'  → 说话时视线朝右 eyeline='right'，过肩前景 ots_fg=角色 B；
+    - 角色 B 固定 screen_side='right' → 说话时视线朝左 eyeline='left'，过肩前景 ots_fg=角色 A；
+    - 第三角色起按奇偶稳定分配，保证整场任意次正反打零跳轴。
+    """
+    ordered: List[str] = []
+    for c in (scene_chars or []):
+        cs = str(c or "").strip()
+        if cs and cs not in ordered:
+            ordered.append(cs)
+    blocking: Dict[str, Dict[str, str]] = {}
+    for idx, ch in enumerate(ordered):
+        side = "left" if (idx % 2 == 0) else "right"
+        eyeline = "right" if side == "left" else "left"
+        opp = ""
+        if len(ordered) >= 2:
+            opp = ordered[1] if idx == 0 else ordered[0]
+        blocking[ch] = {
+            "screen_side": side,
+            "eyeline": eyeline,
+            "ots_fg": opp,
+        }
+    return blocking
+
+
+def _resolve_shot_blocking(
+    blocking: Dict[str, Dict[str, str]],
+    speaker: str = "",
+    frame_chars: Optional[List[str]] = None,
+    fallback_idx: int = 0,
+) -> Dict[str, str]:
+    """根据本镜主语角色（说话人优先，其次首位可见角色）查表得到 180° 轴线三元组。"""
+    subj = str(speaker or "").strip()
+    fchars = [str(c).strip() for c in (frame_chars or []) if str(c).strip()]
+    if not subj and fchars:
+        subj = fchars[0]
+    if subj and subj in blocking:
+        info = dict(blocking[subj])
+        # 若前景角色不在本镜双人列表，仅在有对手时保留合理 ots_fg
+        if len(fchars) < 2:
+            info["ots_fg"] = ""
+        elif info.get("ots_fg") == subj:
+            info["ots_fg"] = next((c for c in fchars if c != subj), "")
+        return info
+    side = "left" if (fallback_idx % 2 == 0) else "right"
+    return {
+        "screen_side": side,
+        "eyeline": "right" if side == "left" else "left",
+        "ots_fg": "",
+    }
+
+
 def _compile_clean_prompt(
     visual_action: str,
     size: str,
@@ -249,8 +303,9 @@ def _deterministic_scene_shots(
     aspect: str = "9:16",
     anti_celebrity: bool = True,
     is_last_scene: bool = False,
+    narrative_pacing: str = "",
 ) -> List[Dict[str, Any]]:
-    """无 LLM 或解析回退时的确定性导演连续分镜（严格遵守多角色、时间顺序、黄金3秒、场景锚点、五维光影与断章卡点）。"""
+    """无 LLM 或解析回退时的确定性导演连续分镜（严格遵守多角色、时间顺序、黄金3秒、场景锚点、五维光影、关系型180°轴线与断章卡点）。"""
     sc_no = int(sc.get("number") or (scene_idx + 1))
     loc_id = str(sc.get("location_id") or loc_meta.get("location_id") or ("LOC_%02d" % sc_no))
     loc_name = str(sc.get("location") or loc_meta.get("name") or ("场景 %d" % sc_no)).strip()
@@ -273,6 +328,8 @@ def _deterministic_scene_shots(
     sc_chars = [str(c).strip() for c in (sc.get("characters") or []) if str(c).strip()]
     if not sc_chars:
         sc_chars = [c for c in all_chars[:2] if c] or ["主角"]
+    scene_blocking = assign_scene_relational_blocking(sc_chars)
+    pacing_key = str(narrative_pacing or "").strip().lower()
 
     turns = sc.get("dialogue_turns") if isinstance(sc.get("dialogue_turns"), list) else []
     if not turns and str(sc.get("dialogue_sample") or "").strip():
@@ -284,9 +341,11 @@ def _deterministic_scene_shots(
     result = str(sc.get("result") or "").strip()
 
     raw_beats: List[Dict[str, Any]] = []
-    # 1. 开场建立空间镜：仅在全集第 1 场、或无对白纯视觉场、或跨地点换场时才插入独立无台词 WS，
-    #    避免同一地点连续 5 场重复塞入 5 个无台词空镜导致 60%+ 时长无对白无字幕！
-    need_est_ws = (scene_idx == 0) or (not turns) or bool(sc.get("_location_changed"))
+    # 1. 开场建立空间镜：
+    #    - 短剧快节奏（fast_hook / warm_engaging）第 1 场且有对白时，禁上静默 WS 空镜，直接切进高能 MCU/CU 钩子镜；
+    #    - 电影节奏 / 默认模式 / 无对白纯视觉场 / 跨地点换场时保留空间建立镜。
+    is_short_hook_open = (scene_idx == 0) and bool(turns) and pacing_key in ("fast_hook", "warm_engaging")
+    need_est_ws = ((scene_idx == 0 and not is_short_hook_open) or (not turns) or bool(sc.get("_location_changed")))
     if need_est_ws:
         raw_beats.append({
             "size": "WS",
@@ -371,7 +430,12 @@ def _deterministic_scene_shots(
         if is_ep_cliff and size in ("WS", "LS", "MLS", "MS"):
             size = "CU"
 
-        dur_ms = _estimate_shot_ms(b["dialogue"], is_establishing=b["is_establishing"], is_climax=b["is_climax"])
+        dur_ms = _estimate_shot_ms(
+            b["dialogue"],
+            is_establishing=b["is_establishing"],
+            is_climax=b["is_climax"],
+            narrative_pacing=pacing_key,
+        )
         if is_ep_hook:
             dur_ms = max(2200, min(3000, dur_ms))
 
@@ -387,12 +451,13 @@ def _deterministic_scene_shots(
         elif beat_role == "reversal_1" and bi == len(raw_beats) - 1:
             shot_sfx = "riser_drop"
 
-        eyeline = "right" if bi % 2 == 0 else "left"
+        blk = _resolve_shot_blocking(scene_blocking, speaker=b["speaker"], frame_chars=b["characters"], fallback_idx=bi)
+        eyeline = blk["eyeline"]
         prompt = _compile_clean_prompt(
             b["visual_action"], size, b["angle"], b["move"],
             loc_name, loc_anchor, lighting, tod, weather,
             b["characters"], bibles, style_preset, aspect=aspect, anti_celebrity=anti_celebrity,
-            eyeline=eyeline,
+            eyeline=eyeline, speaker=b["speaker"],
         )
         sp_vk = ((bibles.get(b["speaker"]) or {}).get("voice_key") or "") if b["speaker"] else ""
         sp_per = str((((bibles.get(b["speaker"]) or {}).get("persona") or {}).get("archetype") or "")) if b["speaker"] else ""
@@ -403,6 +468,7 @@ def _deterministic_scene_shots(
             prev_state=b.get("prev_state") or "", end_state=b.get("end_state") or "",
             speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
             move=b["move"], target_sec=dur_ms / 1000.0,
+            compact_i2v=True,
         )
         shots_out.append({
             "shot_no": no,
@@ -435,6 +501,8 @@ def _deterministic_scene_shots(
                 "physical_beat": b.get("physical_beat") or "",
                 "video_prompt": video_prompt,
                 "voice_over": False,
+                "is_lcut_reaction": False,
+                "mouth_closed_listener": False,
                 "prev_state": b["prev_state"],
                 "visual_action": b["visual_action"],
                 "end_state": b["end_state"],
@@ -444,7 +512,9 @@ def _deterministic_scene_shots(
                 "safe_style": style_preset["key"],
                 "ref_policy": "scene_anchor" if bi == 0 else "prev_shot_chain",
                 "aspect": aspect,
-                "eyeline": "right" if bi % 2 == 0 else "left",
+                "screen_side": blk["screen_side"],
+                "eyeline": eyeline,
+                "ots_fg": blk["ots_fg"],
             },
         })
     return shots_out
@@ -487,6 +557,7 @@ def _llm_scene_shots(
     lighting = light_script["prompt_clause"]
 
     sc_chars = [str(c).strip() for c in (sc.get("characters") or []) if str(c).strip()] or all_chars[:3]
+    scene_blocking = assign_scene_relational_blocking(sc_chars)
     turns = sc.get("dialogue_turns") if isinstance(sc.get("dialogue_turns"), list) else []
     if not turns and str(sc.get("dialogue_sample") or "").strip():
         turns = [{"speaker": str(sc.get("speaker") or (sc_chars[0] if sc_chars else "")), "line": str(sc["dialogue_sample"]).strip()}]
@@ -648,7 +719,10 @@ def _llm_scene_shots(
 
             if dialogue and speaker and len(sh_chars) >= 2 and size in ("MCU", "CU", "MS"):
                 angle = "over_shoulder"
-            eyeline = "right" if bi % 2 == 0 else "left"
+            blk = _resolve_shot_blocking(scene_blocking, speaker=speaker, frame_chars=sh_chars, fallback_idx=bi)
+            eyeline = blk["eyeline"]
+            is_lcut = bool(rs.get("is_lcut_reaction"))
+            mouth_closed = bool(rs.get("mouth_closed_listener")) if is_lcut else False
             prompt = _compile_clean_prompt(
                 visual_action, size, angle, move,
                 loc_name, loc_anchor, lighting, tod, weather,
@@ -673,6 +747,7 @@ def _llm_scene_shots(
                 prev_state=prev_st, end_state=end_st,
                 speaker_timbre=acting_mod.get_speaker_vocal_timbre(sp_vk, sp_per),
                 move=move, target_sec=dur_ms / 1000.0,
+                compact_i2v=True,
             )
             shots_out.append({
                 "shot_no": no,
@@ -705,6 +780,8 @@ def _llm_scene_shots(
                     "physical_beat": sh_pbeat,
                     "video_prompt": video_prompt,
                     "voice_over": False,
+                    "is_lcut_reaction": is_lcut,
+                    "mouth_closed_listener": mouth_closed,
                     "prev_state": prev_st,
                     "visual_action": visual_action,
                     "end_state": end_st,
@@ -714,7 +791,9 @@ def _llm_scene_shots(
                     "safe_style": style_preset["key"],
                     "ref_policy": "scene_anchor" if bi == 0 else "prev_shot_chain",
                     "aspect": aspect,
-                    "eyeline": "right" if bi % 2 == 0 else "left",
+                    "screen_side": blk["screen_side"],
+                    "eyeline": eyeline,
+                    "ots_fg": blk["ots_fg"],
                 },
             })
         if not shots_out:
@@ -741,18 +820,28 @@ def _enforce_fast_hook_inserts(
     if need <= 0:
         return all_shots
     hero_prop = next((p for p in (props or []) if isinstance(p, dict) and p.get("name")), None)
-    p_name = str(hero_prop.get("name") or "关键证物道具").strip() if hero_prop else "关键证物道具"
-    p_vis = str(hero_prop.get("visual_anchor") or p_name).strip()[:56] if hero_prop else "细节纹理锐利清晰的实体关键道具"
-    p_kin = str(hero_prop.get("kinetic_cue") or "光束扫过表面折射出冷冽高光，镜头急推聚焦核心细节").strip()[:56] if hero_prop else "镜头急推聚焦核心物证细节，光影剧烈变化"
-    p_id = str(hero_prop.get("prop_id") or "") if hero_prop else ""
+    if hero_prop:
+        p_name = str(hero_prop.get("name") or "").strip()
+        p_vis = str(hero_prop.get("visual_anchor") or p_name).strip()[:56]
+        p_kin = str(hero_prop.get("kinetic_cue") or "光束扫过表面折射出冷冽高光，镜头急推聚焦核心细节").strip()[:56]
+        p_id = str(hero_prop.get("prop_id") or "")
+        cues = [
+            ("冲击物证极特写：%s 骤然特写，%s，纯实体质感无人物入镜" % (p_name, p_vis), "impact_boom"),
+            ("细节反转极特写：%s，%s，高反差硬光凸显瞬间爆点" % (p_name, p_kin), "riser_drop"),
+            ("悬念定格极特写：%s 局部微距质感，镜头急推压迫感拉满" % p_name, "cliff_sting"),
+        ]
+    else:
+        # 彻底消灭字面「关键证物道具」幻觉：无独立道具资产时，自动切为电影级手部动作/眼眸反光细节特写
+        p_kin = "镜头急推聚焦骤然绷紧的指节与锋利反光细节，压迫感拉满"
+        p_id = ""
+        cues = [
+            ("戏剧张力微距特写：主角骤然攥紧的双手与衣袖褶皱微距，桌面硬光阴影切割构图", "impact_boom"),
+            ("细节反转微距特写：锐利眼眸倒映冷暖光斑瞬间收瞳，高反差硬光压迫感爆发", "riser_drop"),
+            ("悬念定格微距特写：指尖轻叩桌面震动光影微尘，镜头急推情绪骤停", "cliff_sting"),
+        ]
 
     # 选最多 `need` 个分散的高潮/反转前插位（按集进度 25% / 55% / 80%）
     anchors = [int(len(all_shots) * f) for f in (0.25, 0.55, 0.80)][:need]
-    cues = [
-        ("冲击物证极特写：%s 骤然特写，%s，纯实体质感无人物入镜" % (p_name, p_vis), "impact_boom"),
-        ("细节反转极特写：%s，%s，高反差硬光凸显瞬间爆点" % (p_name, p_kin), "riser_drop"),
-        ("悬念定格极特写：%s 局部微距质感，镜头急推压迫感拉满" % p_name, "cliff_sting"),
-    ]
     out: List[Dict[str, Any]] = []
     inserted = 0
     for idx, sh in enumerate(all_shots):
@@ -814,8 +903,15 @@ def generate_continuous_storyboard(
     """生成整集高度连续分镜表，返回 (shots, meta)。"""
     vc = visual_constitution or {}
     style_key = str(vc.get("style_key") or "guoman_3d").strip()
+    explicit_aesthetic = str(vc.get("aesthetic_preset") or "").strip()
     anti_celeb = bool(vc.get("anti_celebrity", True))
-    preset = safety_mod.get_style_preset(style_key)
+    unified_bible = art_bible_mod.resolve_art_bible(
+        style_key=style_key, explicit_aesthetic=explicit_aesthetic,
+    )
+    base_preset = safety_mod.get_style_preset(style_key)
+    preset = dict(base_preset)
+    preset["prompt_clause"] = unified_bible["style_clause"]
+    preset["label"] = unified_bible["label"]
     bibles = character_bibles or {}
     all_chars = [str(c).strip() for c in (characters or list(bibles.keys())) if str(c).strip() and str(c).strip() not in ("主角", "配角")]
     loc_by_id = {}
@@ -874,6 +970,7 @@ def generate_continuous_storyboard(
                 all_chars, bibles, preset,
                 aspect=aspect, anti_celebrity=anti_celeb,
                 is_last_scene=is_last,
+                narrative_pacing=narrative_pacing,
             )
         all_shots.extend(sc_shots)
         if sc_shots:

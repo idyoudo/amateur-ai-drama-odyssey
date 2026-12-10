@@ -23,6 +23,7 @@ VALID_CLIFF_TYPES = {
 VALID_BGM_MOODS = {
     "mystery_tension", "conflict_hype", "emotional_tear",
     "fantasy_epic", "romantic_pull",
+    "confrontation_high", "humiliation_cold", "payoff_rise", "warm_memory",
 }
 
 _HOOK_ACTION_WORDS = (

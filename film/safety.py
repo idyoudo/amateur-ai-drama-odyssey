@@ -71,15 +71,27 @@ def get_style_preset(style_key="guoman_3d"):
     return _PRESET_BY_KEY.get(str(style_key or "").strip(), SAFE_STYLE_PRESETS[0])
 
 
-def scrub_ip_names(text, characters=None, character_bibles=None):
-    """把视觉提示词中的知名人物/项目角色专名替换为纯视觉描述，阻断生图模型画出知名演员脸。"""
+def scrub_known_ip_only(text):
+    """仅脱敏已知高危经典 IP 人名（不动原创角色名），用于紧凑槽位绑定前置清理。"""
+    out = str(text or "")
+    for k in sorted(_KNOWN_IP_VISUAL_MAP.keys(), key=len, reverse=True):
+        if k in out:
+            out = out.replace(k, _KNOWN_IP_VISUAL_MAP[k])
+    return out
+
+
+def scrub_ip_names(text, characters=None, character_bibles=None, compact_slots=None, aesthetic_preset_key="pixar_cute_3d"):
+    """把视觉提示词中的知名人物/项目角色专名替换为纯视觉描述或紧凑图位槽，阻断撞脸并杜绝外貌重复膨胀。"""
+    from film import aesthetic as aes_mod
+
     out = str(text or "")
     out = re.sub(r"参考槽位：@[^，,\n]+[，,]?\s*", "", out)
     bibles = character_bibles or {}
+    slots = compact_slots if isinstance(compact_slots, dict) else {}
 
-    # 1. 先按项目角色圣经替换（长名优先，避免短名误伤）
+    # 1. 先按项目角色圣经/槽位替换（长名优先，避免短名误伤）
     names = sorted(
-        set(list(characters or []) + list(bibles.keys())),
+        set(list(characters or []) + list(bibles.keys()) + list(slots.keys())),
         key=lambda x: len(str(x or "")),
         reverse=True,
     )
@@ -87,16 +99,25 @@ def scrub_ip_names(text, characters=None, character_bibles=None):
         cn_s = str(cn or "").strip()
         if not cn_s or cn_s in ("主角", "配角"):
             continue
-        bib = bibles.get(cn_s) or {}
-        vis = bib.get("visual") or {}
-        app = str(vis.get("appearance") or "").strip()
-        cos = str(vis.get("costume") or "").strip()
-        if app and "轮廓立体、极具辨识度" not in app:
-            repl = "原创角色（%s%s）" % (app[:45], ("，" + cos[:24]) if cos else "")
-        elif cn_s in _KNOWN_IP_VISUAL_MAP:
-            repl = _KNOWN_IP_VISUAL_MAP[cn_s]
+        is_known_ip = (cn_s in _KNOWN_IP_VISUAL_MAP) or (
+            "·" in cn_s and cn_s.split("·", 1)[0].strip() in _KNOWN_IP_VISUAL_MAP
+        )
+        if not is_known_ip and cn_s in slots and str(slots.get(cn_s) or "").strip():
+            # V4.0 紧凑槽位绑定：原创角色已有参考定妆图时，直接用「图1人物A」替代 70 字重复外貌括号
+            repl = str(slots[cn_s]).strip()
         else:
-            repl = "原创虚构角色"
+            bib = bibles.get(cn_s) or {}
+            vis = bib.get("visual") or {}
+            raw_app = str(vis.get("appearance") or "").strip()
+            raw_cos = str(vis.get("costume") or "").strip()
+            app = aes_mod.sanitize_character_appeal(raw_app, preset_key=aesthetic_preset_key) if raw_app else ""
+            cos = aes_mod.sanitize_character_appeal(raw_cos, preset_key=aesthetic_preset_key) if raw_cos else ""
+            if app and "轮廓立体、极具辨识度" not in app:
+                repl = "原创角色（%s%s）" % (app[:45], ("，" + cos[:24]) if cos else "")
+            elif cn_s in _KNOWN_IP_VISUAL_MAP:
+                repl = _KNOWN_IP_VISUAL_MAP[cn_s]
+            else:
+                repl = "原创虚构角色"
         out = out.replace("@" + cn_s, repl).replace(cn_s, repl)
         if "·" in cn_s:
             short = cn_s.split("·", 1)[0].strip()
@@ -104,9 +125,7 @@ def scrub_ip_names(text, characters=None, character_bibles=None):
                 out = out.replace(short, _KNOWN_IP_VISUAL_MAP[short])
 
     # 2. 兜底替换已知高危经典 IP 人名
-    for k in sorted(_KNOWN_IP_VISUAL_MAP.keys(), key=len, reverse=True):
-        if k in out:
-            out = out.replace(k, _KNOWN_IP_VISUAL_MAP[k])
+    out = scrub_known_ip_only(out)
 
     # 清理旧占位锁定词与多余逗号
     out = re.sub(r"角色锁定：轮廓立体、极具辨识度[^，,]*[，,]?\s*", "", out)

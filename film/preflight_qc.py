@@ -287,16 +287,18 @@ def run_preflight_qc(
 
         speaker = str(cont.get("speaker") or "").strip()
         voice_over = bool(cont.get("voice_over"))
+        # V4.0 显式 L-Cut 听者反应镜白名单：仅当同时显式标记 is_lcut_reaction=True 且 mouth_closed_listener=True 时允许画外说话人声带延续
+        is_explicit_lcut = bool(cont.get("is_lcut_reaction")) and bool(cont.get("mouth_closed_listener"))
         if dialogue:
-            if not voice_over and not speaker and not sh_chars:
+            if not voice_over and not is_explicit_lcut and not speaker and not sh_chars:
                 _block("Q3", "Q3_SPEAKER_MISSING", "shot",
                        "镜 #%d 有台词但既无 speaker 也无出场角色，无法对齐配音与画面" % sno,
                        "请指定本镜说话人并加入出场角色",
                        shot_no=sno, shot_id=sid, field="speaker")
-            if speaker and not voice_over and sh_chars and not _match_char_name(speaker, sh_chars):
+            if speaker and not voice_over and not is_explicit_lcut and sh_chars and not _match_char_name(speaker, sh_chars):
                 _block("Q3", "Q3_SPEAKER_MISMATCH", "shot",
                        "镜 #%d 说话人「%s」不在本镜出场角色 %s 中（音画错位）" % (sno, speaker, sh_chars),
-                       "将说话人加入本镜出场角色或标记 voice_over=true",
+                       "将说话人加入本镜出场角色或标记 voice_over=true / 显式 L-Cut 反应镜",
                        shot_no=sno, shot_id=sid, field="speaker")
             eff_sp = speaker or (sh_chars[0] if sh_chars else "")
             if action == "voice" and eff_sp:

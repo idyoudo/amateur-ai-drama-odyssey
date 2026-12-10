@@ -283,8 +283,9 @@ def judge_keyframe_continuity(
     portrait_paths: Optional[Sequence[Tuple[str, str]]] = None,
     shot_meta: Optional[Dict[str, Any]] = None,
     text_cfg: Optional[Dict[str, Any]] = None,
+    prop_img_path: str = "",
 ) -> Dict[str, Any]:
-    """门禁 2（K2-K5）：关键帧生视频前拼对照图审片（场景一致、精确人数、防裁边、无文字）。"""
+    """门禁 2（K2-K6）：关键帧生视频前拼对照图审片（场景一致、精确人数、道具匹配、动作表情还原、防裁边、无文字）。"""
     if not kf_path or not os.path.isfile(kf_path):
         return _normalize_vlm_verdict(None, "关键帧文件不存在", "K2-K5:keyframe_vlm")
     panels: List[Tuple[str, str]] = []
@@ -293,6 +294,8 @@ def judge_keyframe_continuity(
     for i, (_cname, ppath) in enumerate((portrait_paths or [])[:2], 1):
         if ppath and os.path.isfile(ppath):
             panels.append(("REF:C%d" % i, ppath))
+    if prop_img_path and os.path.isfile(prop_img_path):
+        panels.append(("REF:P", prop_img_path))
     panels.append(("CHECK", kf_path))
     strip = stitch_comparison_strip(panels)
     if strip is None:
@@ -300,24 +303,150 @@ def judge_keyframe_continuity(
 
     sm = shot_meta or {}
     exp_chars = [str(c) for c in (sm.get("characters") or []) if str(c).strip()]
+    action_txt = str(sm.get("action") or "").strip()[:96]
     sys_p = (
-        "电影连续性质检官。左为REF参考图，最右CHECK为待审关键帧。只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
+        "电影连续性质检官。左为REF参考图(REF:S场景/REF:C角色/REF:P核心道具)，最右CHECK为待审关键帧。"
+        "只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
-        '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP"],'
+        '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP|K7_ACTION_PROP_MISMATCH"],'
         '"reasons":["简短缺陷"],"rewrite_hint":"若fail给一句修正提示词，否则空串"}'
     )
     user_p = (
-        "审CHECK：景别%s｜预期%d人(%s)｜时段%s。\n"
-        "K2场景尺度与REF:S一致(水面不缩沟);K3人数=%d(无分身路人)且脸衣对齐REF:C;K4主角脸/半身无粗暴裁边;K5无文字水印;K6无晴日跳夕阳。"
+        "审CHECK：景别%s｜预期%d人(%s)｜时段%s｜剧情动作:%s。\n"
+        "K2场景尺度与REF:S一致(水面不缩沟);K3人数=%d(无分身路人)且脸衣对齐REF:C;"
+        "K4主角脸/半身无粗暴裁边;K5无文字水印;K6无晴日跳夕阳;K7动作表情与REF:P道具形态符合剧情要求。"
     ) % (
         str(sm.get("size") or "MCU"),
         len(exp_chars),
         "、".join(exp_chars)[:24] if exp_chars else "空镜",
         str(sm.get("time_of_day") or "日"),
+        action_txt or "自然演戏",
         len(exp_chars),
     )
     parsed, err, usage = _call_vlm_json(strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=640)
     return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm", usage=usage)
+
+
+def judge_keyframe_pairwise(
+    cand_paths: Sequence[str],
+    loc_img_path: str = "",
+    portrait_paths: Optional[Sequence[Tuple[str, str]]] = None,
+    prop_img_path: str = "",
+    shot_meta: Optional[Dict[str, Any]] = None,
+    text_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """V4.0 Wave 2 Pairwise VLM Best-of-2 审片择优器：
+    拼装 `[REF:S, REF:C1, REF:P, CAND_A, CAND_B]` 对照长图，由 VLM 一次调用完成：
+    1. 语义+审美+脸部/服装/道具相似度+动作表情还原度二选一（彻底取代纯拉普拉斯清晰度盲选）；
+    2. 同步给出胜出图的 `verdict`（pass/fail）与 `rewrite_hint`，若两张均不合格则 fail-closed 触发返工。
+    """
+    valid_cands = [str(p) for p in (cand_paths or [])[:2] if p and os.path.isfile(str(p))]
+    if len(valid_cands) < 2:
+        return {
+            "gate": "K2-K5:pairwise_vlm",
+            "verified": False,
+            "winner_idx": 0,
+            "verdict": "not_verified",
+            "ok": None,
+            "score": None,
+            "scores": [None] * len(cand_paths or []),
+            "defects": [],
+            "reasons": ["候选关键帧不足 2 张"],
+            "rewrite_hint": "",
+            "usage": {},
+        }
+    panels: List[Tuple[str, str]] = []
+    if loc_img_path and os.path.isfile(loc_img_path):
+        panels.append(("REF:S", loc_img_path))
+    for i, (_cname, ppath) in enumerate((portrait_paths or [])[:2], 1):
+        if ppath and os.path.isfile(ppath):
+            panels.append(("REF:C%d" % i, ppath))
+    if prop_img_path and os.path.isfile(prop_img_path):
+        panels.append(("REF:P", prop_img_path))
+    panels.append(("CAND_A", valid_cands[0]))
+    panels.append(("CAND_B", valid_cands[1]))
+    strip = stitch_comparison_strip(panels)
+    if strip is None:
+        return {
+            "gate": "K2-K5:pairwise_vlm",
+            "verified": False,
+            "winner_idx": 0,
+            "verdict": "not_verified",
+            "ok": None,
+            "score": None,
+            "scores": [None, None],
+            "defects": [],
+            "reasons": ["双候选对照图拼接失败"],
+            "rewrite_hint": "",
+            "usage": {},
+        }
+    sm = shot_meta or {}
+    exp_chars = [str(c) for c in (sm.get("characters") or []) if str(c).strip()]
+    action_txt = str(sm.get("action") or "").strip()[:96]
+    sys_p = (
+        "顶级影视视觉总监。左侧为REF参考图，右侧为同一镜头的两张候选图 CAND_A 与 CAND_B。"
+        "请比较 CAND_A 与 CAND_B 在人物脸衣一致性、场景光影连贯、核心道具还原、剧情动作表情准确度与画面美学上的优劣，"
+        "选出更优的一张（winner: A 或 B），并判断胜出图是否达到上线放行标准（verdict: pass 或 fail）。"
+        "只输出单个精简JSON对象（禁止数组/Markdown）："
+        '{"winner":"A|B","score_a":0-100,"score_b":0-100,"verdict":"pass|fail",'
+        '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP|K7_ACTION_PROP_MISMATCH"],'
+        '"reasons":["简短理由<=25字"],"rewrite_hint":"若fail给一句修正提示词，否则空串"}'
+    )
+    user_p = (
+        "二选一评判 CAND_A vs CAND_B：景别%s｜预期%d人(%s)｜时段%s｜剧情动作:%s。\n"
+        "优先淘汰出现分身路人、脸衣崩坏、道具畸形、画面文字水印或情绪僵硬的候选；若两张均有硬伤则 verdict=fail。"
+    ) % (
+        str(sm.get("size") or "MCU"),
+        len(exp_chars),
+        "、".join(exp_chars)[:24] if exp_chars else "空镜",
+        str(sm.get("time_of_day") or "日"),
+        action_txt or "自然演戏",
+    )
+    parsed, err, usage = _call_vlm_json(strip, sys_p, user_p, text_cfg, max_tokens=420, max_side=800)
+    if parsed is None:
+        return {
+            "gate": "K2-K5:pairwise_vlm",
+            "verified": False,
+            "winner_idx": 0,
+            "verdict": "not_verified",
+            "ok": None,
+            "score": None,
+            "scores": [None, None],
+            "defects": [],
+            "reasons": [err] if err else ["VLM 未返回有效二选一结果"],
+            "rewrite_hint": "",
+            "usage": usage or {},
+        }
+    raw_w = str(parsed.get("winner") or "").strip().upper()
+    sa = parsed.get("score_a")
+    sb = parsed.get("score_b")
+    sa_i = int(max(0, min(100, round(float(sa))))) if isinstance(sa, (int, float)) else None
+    sb_i = int(max(0, min(100, round(float(sb))))) if isinstance(sb, (int, float)) else None
+    if raw_w in ("B", "1", "CAND_B", "2"):
+        winner_idx = 1
+    elif raw_w in ("A", "0", "CAND_A"):
+        winner_idx = 0
+    elif sa_i is not None and sb_i is not None:
+        winner_idx = 1 if sb_i > sa_i else 0
+    else:
+        winner_idx = 0
+    norm = _normalize_vlm_verdict(parsed, err, "K2-K5:pairwise_vlm", usage=usage)
+    win_score = (sb_i if winner_idx == 1 else sa_i)
+    if win_score is None:
+        win_score = norm.get("score")
+    return {
+        "gate": "K2-K5:pairwise_vlm",
+        "verified": True,
+        "winner_idx": winner_idx,
+        "verdict": norm["verdict"],
+        "ok": norm["ok"],
+        "score": win_score,
+        "scores": [sa_i, sb_i],
+        "defects": norm["defects"],
+        "reasons": norm["reasons"],
+        "rewrite_hint": norm["rewrite_hint"],
+        "usage": usage or {},
+    }
 
 
 def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, batch_size=6, cols=3, max_side=1080):

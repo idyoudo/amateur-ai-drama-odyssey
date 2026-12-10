@@ -18,11 +18,11 @@ AESTHETIC_PRESETS = {
         ),
         "child_directive": (
             "3.2头身超可爱萌童比例，圆润饱满带微红苹果肌的小圆脸，超大明亮灵动眼睛带清晰高光眼神光，"
-            "干净白嫩微暖次表面光皮肤，蓬松整齐清爽黑短发，天真元气灿烂笑容，干净鲜亮童装，极具观众缘的萌娃主角"
+            "干净白嫩微暖次表面光皮肤，蓬松整齐清爽黑短发，自然温和灵动神态（避免僵硬大笑），干净鲜亮童装，极具观众缘的萌娃主角"
         ),
         "adult_directive": (
-            "皮克斯动画电影风亲切讨喜成年配角，柔和圆润反差萌面部轮廓，干净暖光质感皮肤，眼神和善带笑意，"
-            "色彩明快利落服饰，气质爽朗幽默，绝不写实糙老或阴沉苦大仇深"
+            "皮克斯动画电影风亲切讨喜成年配角，柔和圆润反差萌面部轮廓，干净暖光质感皮肤，神态自然沉稳温和（中性微表情），"
+            "色彩明快利落服饰，气质爽朗亲切，绝不写实糙老或阴沉苦大仇深"
         ),
         "prop_directive": (
             "皮克斯/追光高精 3D 电影动画级主体资产图，色彩鲜活亮丽、材质晶莹通透带柔和暖高光，"
@@ -160,8 +160,9 @@ def build_portrait_appeal_prompt(
     bible: Dict[str, Any],
     preset: Optional[Dict[str, Any]] = None,
     aspect_hint: str = "9:16 竖构图",
+    view: str = "front_neutral",
 ) -> str:
-    """编译商业顶流级高颜值/萌系单人净版定妆照提示词。"""
+    """编译商业顶流级高颜值/萌系单人净版定妆照提示词（支持 front_neutral 正面中性定妆与 full_body 全身装束立绘）。"""
     ps = preset or AESTHETIC_PRESETS["pixar_cute_3d"]
     vis = (bible or {}).get("visual") or {}
     per = (bible or {}).get("persona") or {}
@@ -171,9 +172,21 @@ def build_portrait_appeal_prompt(
     prop_txt = str(vis.get("signature_prop") or "").strip()
     is_child = is_child_character(char_name, raw_app, str(per.get("archetype") or ""))
     role_dir = ps["child_directive"] if is_child else ps["adult_directive"]
+    v = str(view or "front_neutral").strip().lower()
+    if v == "full_body":
+        framing_clause = (
+            "严格保持参考图人物五官、发型与服化道完全一致，"
+            "单人正面自然站姿全身立绘定妆板（头顶至双脚鞋履完整入画无裁切），"
+            "中性平和表情、双手自然垂落或轻持道具，纯浅暖白柔和影棚背景，无分格、无文字、无拼贴、无多余路人"
+        )
+    else:
+        framing_clause = (
+            "单人正面居中胸像至半身清晰中性表情定妆锚点照（嘴唇自然轻合、眼神平静清澈，绝不做夸张咧嘴大笑以便后续任意喜怒哀乐演戏迁移），"
+            "纯浅暖白柔和影棚背景，无分格、无文字、无拼贴、无多余路人"
+        )
     parts = [
         ps["style_clause"],
-        "单人正面居中半身至七分身清晰定妆锚点照，纯浅暖白柔和影棚背景，无分格、无文字、无拼贴、无多余路人",
+        framing_clause,
         role_dir,
         clean_app,
         ("身穿" + cos_txt) if cos_txt else "",
