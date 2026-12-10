@@ -100,6 +100,19 @@ def build_script_messages(logline, mode="half_hour", genre="", formula="",
             user_parts.append("全剧既有核心场景（复现旧场景必须沿用原 location_id，新增场景请递增编号避免撞号）：%s。" % "；".join(loc_tags))
     if memory_context:
         user_parts.append("本集原著正文/前情记忆（请紧扣其中真实事件、人物与细节改编）：\n%s" % str(memory_context)[:6400])
+    if mode == "short_drama":
+        user_parts.append(
+            "【输出格式铁律】必须返回单个顶层 JSON 对象（必须以 { 开头，严禁输出顶层数组 [...]，严禁把键名翻译成中文如 场景编号/画面描述/台词/旁白）。"
+            "顶层必含英文键 opening_hook、ending_cliffhanger、characters（2–4名角色含 name/archetype/appearance/costume/signature_prop/voice_key）、"
+            "locations（含 location_id/name/time_of_day/weather/lighting/visual_anchor/ambient_sound）、"
+            "scenes（4–5场，每场必含 number/location_id/location/time_of_day/weather/ambient_sound/bgm_mood/beat_role/event/goal/conflict/result/characters/dialogue_turns[2–4轮含speaker/line/emotion/vocal_delivery/physical_beat]）。"
+            "所有台词必须是角色口语交锋对白，严禁使用旁白替代！"
+        )
+    else:
+        user_parts.append(
+            "【输出格式铁律】必须返回单个顶层 JSON 对象（以 { 开头，严禁输出顶层数组或中文键名），"
+            "顶层必含英文键 characters 与 scenes（12–15场，每场必含 number/event/goal/conflict/result/beats/characters/speaker/dialogue_sample）。"
+        )
     user_prompt = "\n".join(user_parts)
     return sys_prompt, user_prompt
 
@@ -174,6 +187,12 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
                 if isinstance(sub_d, dict) and isinstance(sub_d.get("scenes"), list):
                     data = sub_d
                     break
+            if not isinstance(data.get("scenes"), list):
+                for _lk in ("场次", "分场", "剧本"):
+                    if isinstance(data.get(_lk), list):
+                        data = dict(data)
+                        data["scenes"] = data[_lk]
+                        break
         scenes_raw = (data or {}).get("scenes")
     if not isinstance(scenes_raw, list) or not scenes_raw:
         return None
@@ -200,12 +219,17 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
 
     scenes = []
     seen_char_names = []
+    seen_char_hints = {}
     substantive = 0
     for i, sc in enumerate(scenes_raw[:25], 1):
         if not isinstance(sc, dict):
             continue
         ev_raw = (sc.get("event") or sc.get("action") or sc.get("visual")
-                  or sc.get("事件") or sc.get("画面") or sc.get("描述") or "")
+                  or sc.get("visual_event") or sc.get("scene_description")
+                  or sc.get("description") or sc.get("summary")
+                  or sc.get("事件") or sc.get("画面") or sc.get("画面描述")
+                  or sc.get("场景描述") or sc.get("剧情") or sc.get("情节")
+                  or sc.get("描述") or "")
         ev_txt = str(ev_raw).strip()
         if ev_txt and not ev_txt.startswith("余波与悬念延伸"):
             substantive += 1
@@ -219,16 +243,20 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
             conf_txt = ""
         if res_txt in ("", "结果"):
             res_txt = ""
-        num_val = sc.get("number") or sc.get("scene_no") or sc.get("场次") or i
+        num_val = sc.get("number") or sc.get("scene_no") or sc.get("场次") or sc.get("场景编号") or i
         try:
-            num_val = int(num_val)
+            if isinstance(num_val, str):
+                _dm = _re.search(r"\d+", num_val)
+                num_val = int(_dm.group(0)) if _dm else i
+            else:
+                num_val = int(num_val)
         except Exception:
             num_val = i
         lid = str(sc.get("location_id") or ("LOC_%02d" % i)).strip()
         lmeta = loc_by_id.get(lid) or {}
-        loc_name = str(sc.get("location") or lmeta.get("name") or "").strip()
-        tod = str(sc.get("time_of_day") or lmeta.get("time_of_day") or "日").strip()
-        weather = str(sc.get("weather") or lmeta.get("weather") or "阴").strip()
+        loc_name = str(sc.get("location") or sc.get("地点") or sc.get("场景") or sc.get("场景名") or lmeta.get("name") or "").strip()
+        tod = str(sc.get("time_of_day") or sc.get("时间") or sc.get("时段") or lmeta.get("time_of_day") or "日").strip()
+        weather = str(sc.get("weather") or sc.get("天气") or sc.get("天气/光线") or lmeta.get("weather") or "阴").strip()
         amb = str(sc.get("ambient_sound") or lmeta.get("ambient_sound") or "").strip()
         if not amb or amb == "indoor_hum":
             _lp = loc_name + " " + str(lmeta.get("visual_anchor") or "")
@@ -284,7 +312,8 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
                 item["speaker"] = turns[0]["speaker"]
         else:
             dlg_raw = (sc.get("dialogue_sample") or sc.get("dialogue")
-                       or sc.get("line") or sc.get("台词") or "")
+                       or sc.get("line") or sc.get("台词") or sc.get("台词/旁白")
+                       or sc.get("对白") or sc.get("对话") or "")
             if isinstance(dlg_raw, str) and dlg_raw.strip():
                 item["dialogue_sample"] = dlg_raw.strip()
             spk_raw = sc.get("speaker") or sc.get("character") or sc.get("说话人") or ""
@@ -293,10 +322,24 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
 
         if sc.get("hook"):
             item["hook"] = str(sc["hook"]).strip()
-        chars_raw_sc = sc.get("characters") or sc.get("角色")
+        chars_raw_sc = sc.get("characters") or sc.get("角色") or sc.get("出场人物") or sc.get("人物") or sc.get("登场角色")
         sc_chars = []
         if isinstance(chars_raw_sc, list) and chars_raw_sc:
-            sc_chars = [str(c).strip() for c in chars_raw_sc if str(c).strip()][:4]
+            for _cr in chars_raw_sc:
+                _cs = str(_cr).strip()
+                if not _cs:
+                    continue
+                _cm = _re.match(r"^([^（(]+)[（(]([^）)]+)[）)]", _cs)
+                if _cm:
+                    _base_n = _cm.group(1).strip()
+                    _hint_n = _cm.group(2).strip()
+                    if _base_n:
+                        _cs = _base_n
+                        if _hint_n and _base_n not in seen_char_hints:
+                            seen_char_hints[_base_n] = _hint_n
+                if _cs and _cs not in sc_chars:
+                    sc_chars.append(_cs)
+            sc_chars = sc_chars[:4]
         for t in turns:
             sp_t = t.get("speaker") or ""
             if sp_t and sp_t not in sc_chars and sp_t not in ("主角", "配角", "旁白"):
@@ -355,7 +398,10 @@ def _parse_llm_outline(text, episode=1, mode="half_hour"):
             and str(c.get("name") or "").strip() not in _BAD_CHAR_NAMES
         ][:10]
     elif seen_char_names:
-        ol["extracted_characters"] = [{"name": cn} for cn in seen_char_names if cn not in _BAD_CHAR_NAMES][:8]
+        ol["extracted_characters"] = [
+            ({"name": cn, "archetype": seen_char_hints[cn]} if cn in seen_char_hints else {"name": cn})
+            for cn in seen_char_names if cn not in _BAD_CHAR_NAMES
+        ][:8]
     if extracted_locations:
         ol["extracted_locations"] = extracted_locations
     elif mode == "short_drama":
@@ -421,7 +467,7 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
         "prompt": user_prompt,
         "enable_thinking": False,
         "json_mode": True,
-        "max_tokens": 4096,
+        "max_tokens": 6144,
     })
     result = adapter.query(sub["task_id"])
     text = _extract_llm_text(sub, result)
@@ -433,13 +479,15 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
         if mode == "short_drama":
             retry_prompt = (
                 user_prompt
-                + "\n【格式强约束】请完整输出 4–5 场合法 JSON，包含 characters/locations/scenes，"
-                "每场含 location_id/location/time_of_day/weather/ambient_sound/characters/dialogue_turns（2–4 轮对话）。"
+                + "\n【格式强约束】上次输出不符合英文 JSON 对象结构（可能误用了中文键名或顶层数组）。"
+                "请严格输出单个顶层 JSON 对象 {...}，包含 opening_hook/ending_cliffhanger/characters/locations/scenes（4–5 场），"
+                "每场严格使用英文键名 number/location_id/location/time_of_day/weather/ambient_sound/bgm_mood/beat_role/"
+                "event/goal/conflict/result/characters/dialogue_turns（2–4 轮含 speaker/line/emotion/vocal_delivery/physical_beat）。"
             )
         else:
             retry_prompt = (
                 user_prompt
-                + "\n【格式强约束】上次输出不完整或键名缺失，请完整输出 12-15 场合法 JSON，每场严格使用英文键名 "
+                + "\n【格式强约束】上次输出不完整或键名缺失，请完整输出 12-15 场合法英文 JSON 对象，每场严格使用英文键名 "
                 "number/event/goal/conflict/result/beats/characters/speaker/dialogue_sample，禁止提前截断。"
             )
         sub2 = adapter.submit({
@@ -447,7 +495,7 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
             "prompt": retry_prompt,
             "enable_thinking": False,
             "json_mode": True,
-            "max_tokens": 4096,
+            "max_tokens": 6144,
         })
         result2 = adapter.query(sub2["task_id"])
         total_usage = _merge_usage(total_usage, sub2.get("usage") if isinstance(sub2, dict) else {})
@@ -470,7 +518,7 @@ def generate_outline(logline, adapter, episode=1, mode="half_hour",
                     "prompt": user_prompt + "\n\n" + repair_hint,
                     "enable_thinking": False,
                     "json_mode": True,
-                    "max_tokens": 4096,
+                    "max_tokens": 6144,
                 })
                 res_fix = adapter.query(sub_fix["task_id"])
                 total_usage = _merge_usage(total_usage, sub_fix.get("usage") if isinstance(sub_fix, dict) else {})

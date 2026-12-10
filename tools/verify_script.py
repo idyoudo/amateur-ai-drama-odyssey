@@ -141,6 +141,32 @@ _flaky = _FlakyTextAdapter()
 _ol_r, _cp_r = script_gen.generate_outline("一句话", _flaky, episode=4)
 check("真实 LLM 截断自动重试 1 次成功", _flaky.calls == 2 and _cp_r["real_llm"] is True and len(_ol_r["scenes"]) == 12)
 
+# 回归：qwen4-max 在 short_drama 下输出中文键名顶层数组（画面描述/出场人物/地点/台词/旁白/场景编号）也能正确解析不退化为 Mock
+_cn_arr_sd = _j.dumps([
+    {
+        "集数": 1,
+        "场景编号": "S0%d" % (i + 1),
+        "时间": "七月晴朗午后",
+        "地点": "村口宽阔大河边·百年老柳树下",
+        "天气/光线": "晴朗烈日",
+        "出场人物": ["林小天（8岁萌娃）", "林爷爷（慈祥老人）"],
+        "画面描述": "八岁萌娃林小天在宽阔大河老柳树下甩出细竹竿钓大鱼第%d场" % (i + 1),
+        "台词/旁白": "哇！这条金红大鲤鱼比我还重！",
+    }
+    for i in range(4)
+])
+ol_cnsd = _parse_llm_outline(_cn_arr_sd, episode=1, mode="short_drama")
+check("兼容 qwen4-max 中文键名数组（画面描述/出场人物/场景编号）",
+      ol_cnsd is not None and ol_cnsd["form"] == "short_drama" and len(ol_cnsd["scenes"]) == 4
+      and ol_cnsd["scenes"][0]["number"] == 1
+      and ol_cnsd["scenes"][0]["location"] == "村口宽阔大河边·百年老柳树下"
+      and ol_cnsd["scenes"][0]["ambient_sound"] == "river_cicada"
+      and ol_cnsd["extracted_characters"][0]["name"] == "林小天"
+      and ol_cnsd["extracted_characters"][0].get("archetype") == "8岁萌娃")
+_sys_m, _usr_m = script_gen.build_script_messages("钓鱼故事", mode="short_drama", episode=1)
+check("short_drama user_prompt 显式强约束英文顶层 JSON 对象",
+      "严禁把键名翻译成中文" in _usr_m and "dialogue_turns" in _usr_m and "opening_hook" in _usr_m)
+
 # ---------------- 汇总 ----------------
 total = _total[0]
 passed = total - len(_failed)
