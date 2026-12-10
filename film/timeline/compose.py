@@ -1001,6 +1001,8 @@ def compose_episode_mp4(
 
         seg_v_paths = []
         seg_dlg_paths = []
+        per_seg_local_cues = {}
+        has_any_sub = bool(burn_subtitles and any(str(c.get("dialogue") or "").strip() for c in valid))
 
         for idx, clip in enumerate(valid):
             vpath = clip["video_path"]
@@ -1111,11 +1113,15 @@ def compose_episode_mp4(
                 voice_count += 1
                 delay_ms = int(round(voice_offset * 1000))
                 tempo_flt = ("atempo=%.4f," % a_tempo) if abs(a_tempo - 1.0) >= 0.01 else ""
+                # L-Cut 真音频余韵：若配音尾部超出单镜视频时长，保留最多 1.2s 自然余韵供 Master EDL 跨入下一反应镜，绝不硬砍！
+                eff_v_tail = (voice_offset + (voice_dur / max(0.5, a_tempo)) + 0.12) if voice_dur > 0.1 else out_dur
+                dlg_out_dur = min(out_dur + 1.2, max(out_dur, eff_v_tail))
+                n_dlg_samples = int(round(dlg_out_dur * 48000.0))
                 af_dlg = (
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                     "%s%s,adelay=%d|%d,apad=whole_len=%d,atrim=end_sample=%d,"
                     "afade=t=in:st=0:d=0.008,afade=t=out:st=%.4f:d=0.008"
-                ) % (tempo_flt, space_flt, delay_ms, delay_ms, n_samples, n_samples, max(0.0, out_dur - 0.008))
+                ) % (tempo_flt, space_flt, delay_ms, delay_ms, n_dlg_samples, n_dlg_samples, max(0.0, dlg_out_dur - 0.008))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", apath, "-af", af_dlg, "-ar", "48000", "-ac", "2", seg_dlg,
@@ -1168,10 +1174,8 @@ def compose_episode_mp4(
             else:
                 vf_parts.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h))
                 vf_parts.append("crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h))
-            # 光学质感弥合：720P 超分 I2V 加强锐化（0.55），1080P 原生动态漫轻柔微焦匹配（sigma=0.30）+ 共享胶片颗粒，消除锐度断层
-            if is_hybrid_anim and hybrid_i2v_clips > 0:
-                vf_parts.append("gblur=sigma=0.30")
-            elif enable_unsharp:
+            # 光学质感弥合：保持 1080P 动态漫母图原锐清晰（移除 gblur 降质），仅对 720P→1080P 超分 I2V 做针对性锐化 + 共享胶片颗粒向上对齐
+            if (not is_hybrid_anim) and enable_unsharp:
                 is_upscaled_i2v = (int(v_info.get("width") or 0) > 0 and int(v_info.get("width") or 0) < w)
                 vf_parts.append("unsharp=5:5:0.55:3:3:0.0" if is_upscaled_i2v else "unsharp=3:3:0.35:3:3:0.0")
             vf_parts.append("setsar=1")
@@ -1218,15 +1222,15 @@ def compose_episode_mp4(
                 ass_txt = _write_clip_ass(
                     ass_file, dialogue, sub_start, sub_end, w, h,
                     pauses=pauses, is_voice_over=bool(clip.get("voice_over")),
-                    asr_words=asr_words, max_end=max(0.25, out_dur - 0.04),
+                    asr_words=asr_words, max_end=max(0.25, out_dur + 0.8),
                     emotion_tier=emotion_tier, pop_in=True,
                 )
                 from film.qc import clip_qc as _cqc
                 if not _cqc.check_ass_non_overlap(ass_txt, min_gap_sec=0.04)["ok"]:
                     sub_audit_failed.append(clip.get("shot_no") or (idx + 1))
-                esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
-                vf_parts.append("ass='%s'" % esc_ass)
+                # Wave 0 Master EDL 零错位字幕：单镜阶段不再提前硬烧 ass=，改收集本镜相对时间轴后按 EDL 精确对齐 J/L-Cut 统一烧录
                 sub_count += 1
+                seg_cues = []
                 for _ev_line in ass_txt.splitlines():
                     if _ev_line.startswith("Dialogue:"):
                         _ev_parts = _ev_line.split(",", 9)
@@ -1236,17 +1240,19 @@ def compose_episode_mp4(
                                 if len(_hm) == 3:
                                     return float(_hm[0]) * 3600.0 + float(_hm[1]) * 60.0 + float(_hm[2])
                                 return 0.0
-                            _c_st = round(global_t_acc + _parse_ass_ts(_ev_parts[1]), 3)
-                            _c_ed = round(global_t_acc + _parse_ass_ts(_ev_parts[2]), 3)
-                            _c_tx = _re_sub.sub(r"\{[^}]*\}", "", _ev_parts[9]).replace("\\N", " ").strip()
-                            if _c_tx and _c_ed > _c_st:
-                                global_sub_cues.append({
-                                    "start": _c_st,
-                                    "end": _c_ed,
+                            _l_st = _parse_ass_ts(_ev_parts[1])
+                            _l_ed = _parse_ass_ts(_ev_parts[2])
+                            _c_tx = _re_sub.sub(r"\{[^}]*\}", "", _ev_parts[9]).strip()
+                            if _c_tx and _l_ed > _l_st:
+                                seg_cues.append({
+                                    "local_start": _l_st,
+                                    "local_end": _l_ed,
                                     "text": _c_tx,
                                     "shot_no": clip.get("shot_no") or (idx + 1),
                                     "emotion_tier": emotion_tier,
+                                    "is_voice_over": bool(clip.get("voice_over")),
                                 })
+                per_seg_local_cues[idx] = seg_cues
 
             if trans_in in ("fade_from_black", "dip_to_black"):
                 vf_parts.append("fade=t=in:st=0:d=0.22:color=black")
@@ -1259,13 +1265,15 @@ def compose_episode_mp4(
 
             vf_str = ",".join(vf_parts)
             seg_v = os.path.join(tmpdir, "seg_v_%04d.mp4" % idx)
+            seg_preset = "veryfast" if has_any_sub else str(preset or "medium")
+            seg_crf = 15 if has_any_sub else int(crf if crf is not None else 17)
             vcmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", vpath,
                 "-vf", vf_str,
                 "-frames:v", str(n_frames),
                 "-an",
-                "-c:v", "libx264", "-preset", str(preset or "medium"), "-crf", str(int(crf if crf is not None else 17)),
+                "-c:v", "libx264", "-preset", seg_preset, "-crf", str(seg_crf),
                 "-bf", "0", "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
                 seg_v,
             ]
@@ -1331,8 +1339,51 @@ def compose_episode_mp4(
         if enable_sfx:
             sfx_count = _snd.synthesize_cinematic_sfx(segments_meta, sfx_full, sr=48000)
 
-        global_sub_cues = _edl.normalize_global_subtitle_cues(global_sub_cues, min_gap_sec=0.045)
+        # Wave 0 Master EDL 全局字幕对齐：按每条对白事件的真实落点 (v_start - j_cut_lead) 精确平移字幕，彻底消灭 J-Cut 220-280ms 音字错位，并启用唯一商业 ASS 编译器
+        ev_by_idx = {ev["idx"]: ev for ev in (edl_doc.get("dialogue_events") or [])}
+        vc_by_idx = {vc["idx"]: vc for vc in (edl_doc.get("video_clips") or [])}
+        raw_global_cues = []
+        for s_idx in sorted(per_seg_local_cues.keys()):
+            ev_m = ev_by_idx.get(s_idx)
+            vc_m = vc_by_idx.get(s_idx)
+            anchor_t = (
+                float(ev_m.get("v_start") or 0.0) - float(ev_m.get("j_cut_lead") or 0.0)
+                if ev_m is not None
+                else float((vc_m or {}).get("v_start") or 0.0)
+            )
+            for lc in per_seg_local_cues[s_idx]:
+                g_st = max(0.0, round(anchor_t + float(lc["local_start"]), 3))
+                g_ed = min(mux_dur - 0.02, round(anchor_t + float(lc["local_end"]), 3))
+                if g_ed <= g_st + 0.05:
+                    g_ed = min(mux_dur, g_st + 0.18)
+                raw_global_cues.append({
+                    "start": g_st,
+                    "end": g_ed,
+                    "text": lc["text"].replace("\\N", " ").strip(),
+                    "ass_text": lc["text"],
+                    "shot_no": lc["shot_no"],
+                    "emotion_tier": lc["emotion_tier"],
+                    "is_voice_over": lc["is_voice_over"],
+                })
+        global_sub_cues = _edl.normalize_global_subtitle_cues(raw_global_cues, min_gap_sec=0.045)
         edl_doc["subtitle_cues"] = global_sub_cues
+
+        master_ass_path = ""
+        if global_sub_cues:
+            master_ass_path = os.path.join(tmpdir, "master.ass")
+            ass_lines = [_edl.build_commercial_ass_header(w, h, font_name=_detect_cjk_font())]
+            for gc in global_sub_cues:
+                ass_lines.append(
+                    _edl.format_commercial_ass_event(
+                        gc["start"], gc["end"],
+                        gc.get("ass_text") or gc["text"],
+                        emotion_tier=gc.get("emotion_tier") or "calm",
+                        is_voice_over=bool(gc.get("is_voice_over")),
+                        pop_in=True,
+                    )
+                )
+            with open(master_ass_path, "w", encoding="utf-8") as mf:
+                mf.write("\n".join(ass_lines) + "\n")
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         mcmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_v, "-i", dlg_full]
@@ -1357,8 +1408,11 @@ def compose_episode_mp4(
             "aresample=48000,atrim=end_sample=%d,asetpts=PTS-STARTPTS,"
             "alimiter=limit=0.72:attack=2:release=40:level=disabled"
         ) % (lufs_i, max(1024, total_samples - 1024))
+        esc_master_ass = master_ass_path.replace("\\", "/").replace(":", "\\:") if master_ass_path else ""
         if idx_map:
             fc_parts = []
+            if esc_master_ass:
+                fc_parts.append("[0:v]ass='%s'[vout]" % esc_master_ass)
             mix_labels = []
             if "bgm" in idx_map:
                 fc_parts.append("[1:a]asplit=2[dlg_main][dlg_sc_raw]")
@@ -1379,12 +1433,21 @@ def compose_episode_mp4(
                 "%samix=inputs=%d:duration=first:dropout_transition=0:normalize=0,%s[aout]"
                 % ("".join(mix_labels), len(mix_labels), loud_chain)
             )
-            mcmd += ["-filter_complex", ";".join(fc_parts), "-map", "0:v:0", "-map", "[aout]"]
+            mcmd += ["-filter_complex", ";".join(fc_parts), "-map", "[vout]" if esc_master_ass else "0:v:0", "-map", "[aout]"]
         else:
+            if esc_master_ass:
+                mcmd += ["-vf", "ass='%s'" % esc_master_ass]
             mcmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", loud_chain]
 
+        if esc_master_ass:
+            mcmd += [
+                "-c:v", "libx264", "-preset", str(preset or "medium"),
+                "-crf", str(int(crf if crf is not None else 17)),
+                "-bf", "0", "-pix_fmt", "yuv420p",
+            ]
+        else:
+            mcmd += ["-c:v", "copy"]
         mcmd += [
-            "-c:v", "copy",
             "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart",
             "-t", "%.4f" % mux_dur,

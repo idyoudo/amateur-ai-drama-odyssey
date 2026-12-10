@@ -274,30 +274,51 @@ class AsyncTaskProvider:
         import httpx
         url = _join(self.api_url, self.create_path)
         body = {"model": self.model, "prompt": payload.get("prompt", "")}
+        for k in ("video_url", "audio_url", "image_url", "reference_images", "aspect_ratio", "duration"):
+            if payload.get(k):
+                body[k] = payload[k]
         if payload.get("fingerprint"):
             body["idempotency_key"] = payload["fingerprint"]
         try:
             r = httpx.post(url, json=body, timeout=self.timeout,
                            headers={"Authorization": "Bearer " + self.api_key})
         except Exception as e:  # noqa: BLE001
-            raise ProviderError("%s 提交失败：%s" % (self.kind, e), retryable=True)
+            raise ProviderError("%s 提交失败：%s" % (self.kind, e), retryable=_is_connect_only_exc(e))
+        if r.status_code == 429 and _is_balance_exhausted(r.text):
+            raise ProviderError("%s 供应商余额/配额不足：%s" % (self.kind, r.text[:200]), retryable=False, status_code=402)
         if r.status_code >= 500 or r.status_code == 429:
-            raise ProviderError("%s 供应商 %d" % (self.kind, r.status_code), retryable=True)
+            raise ProviderError("%s 供应商 %d" % (self.kind, r.status_code), retryable=True, status_code=r.status_code, retry_after=_parse_retry_after(r))
         if r.status_code >= 400:
-            raise ProviderError("%s 供应商 %d：%s" % (self.kind, r.status_code, r.text[:200]), retryable=False)
+            raise ProviderError("%s 供应商 %d：%s" % (self.kind, r.status_code, r.text[:200]), retryable=False, status_code=r.status_code)
         d = r.json()
-        return {"task_id": d.get("id") or d.get("task_id"), "status": "submitted"}
+        out = d.get("output") or d.get("result") or {}
+        url_sync = (out.get("url") if isinstance(out, dict) else None) or d.get("url") or d.get("video_url") or ""
+        res = {"task_id": d.get("id") or d.get("task_id"), "status": "done" if url_sync else "submitted"}
+        if url_sync:
+            res["url"] = url_sync
+        return res
 
     def query(self, task_id):
         import httpx
         url = _join(self.api_url, self.create_path + "/%s" % task_id)
         r = httpx.get(url, timeout=self.timeout, headers={"Authorization": "Bearer " + self.api_key})
+        if r.status_code >= 500 or r.status_code == 429:
+            raise ProviderError("%s 轮询 %d" % (self.kind, r.status_code), retryable=True, status_code=r.status_code)
+        if r.status_code >= 400:
+            raise ProviderError("%s 轮询失败 %d：%s" % (self.kind, r.status_code, r.text[:200]), retryable=False, status_code=r.status_code)
         d = r.json()
-        status = d.get("status", "running")
+        status = str(d.get("status", "running") or "running").strip().lower()
         done = status in ("succeeded", "done", "complete", "completed")
+        failed = status in ("failed", "error", "canceled", "cancelled", "rejected")
         out = d.get("output") or d.get("result") or {}
-        url_out = out.get("url") if isinstance(out, dict) else d.get("url")
-        return {"task_id": task_id, "status": "done" if done else status, "url": url_out}
+        url_out = (out.get("url") if isinstance(out, dict) else None) or d.get("url") or d.get("video_url")
+        err_msg = d.get("error") or (out.get("error") if isinstance(out, dict) else "") or d.get("message") or ""
+        return {
+            "task_id": task_id,
+            "status": "done" if done else ("failed" if failed else status),
+            "url": url_out,
+            "error": str(err_msg)[:200] if failed else "",
+        }
 
     def download(self, result):
         return {"object_key": "%s/out.bin" % self.kind, "url": result.get("url")}
@@ -307,6 +328,8 @@ class AsyncTaskProvider:
             q = self.query(task_id)
             if q["status"] == "done":
                 return q
+            if q["status"] == "failed":
+                raise ProviderError("%s 任务 %s 失败：%s" % (self.kind, task_id, q.get("error") or "供应商返回 failed"), retryable=False)
             time.sleep(self.poll_sec)
         raise ProviderError("%s 任务 %s 轮询超时" % (self.kind, task_id), retryable=True)
 
@@ -616,14 +639,26 @@ class DashScopeTTSProvider:
                 raise ProviderError("百炼语音供应商 %d：%s" % (r.status_code, r.text[:200]), retryable=False)
             return r.json()
 
+        def _gender_safe_fallback_voice(cur_v):
+            """绝不跨性别回退音色（防男主角 400 降级后开口变温柔女声 longanlingxin）。"""
+            cv_l = str(cur_v or "").strip().lower()
+            male_hints = (
+                "longlaotie", "longshu", "longcheng", "longhua", "longfei",
+                "longshuo", "longjing", "longzhe", "longxiaochun_m", "ethan",
+            )
+            if any(cv_l.startswith(m) for m in male_hints):
+                return acting_mod.resolve_compatible_voice("longshu", self.model)
+            return acting_mod.resolve_compatible_voice(self.voice, self.model)
+
         actual_voice = compat_voice
         acting_applied = bool(params.get("instruction") or params.get("rate") is not None)
         fallback_reason = ""
         try:
             data = _with_retry(lambda: _do(body), retries=2)
         except ProviderError as e:
-            # 独立阶梯降级（E1）：先仅降 instruction（保留 rate），仍 400 再降 rate，最后才回退音色
+            # 独立阶梯降级（E1）：先仅降 instruction（保留 rate），仍 400 再降 rate，最后才同性别回退音色
             fallback_reason = str(e)[:180]
+            safe_fb_v = _gender_safe_fallback_voice(req_voice or compat_voice)
             if "400" in str(e) and params.get("instruction"):
                 fb_p1 = {k: v for k, v in params.items() if k != "instruction"}
                 try:
@@ -635,19 +670,19 @@ class DashScopeTTSProvider:
                     try:
                         data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": fb_p2}), retries=1)
                     except ProviderError as e2:
-                        if "400" in str(e2) and fb_p2.get("voice") != self.voice:
-                            actual_voice = self.voice
-                            data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": dict(fb_p2, voice=self.voice)}), retries=1)
+                        if "400" in str(e2) and fb_p2.get("voice") != safe_fb_v:
+                            actual_voice = safe_fb_v
+                            data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": dict(fb_p2, voice=safe_fb_v)}), retries=1)
                         else:
                             raise e2
             elif "400" in str(e) and params.get("rate") is not None:
                 fb_p2 = {k: v for k, v in params.items() if k != "rate"}
                 acting_applied = False
                 data = _with_retry(lambda: _do({"model": self.model, "input": body["input"], "parameters": fb_p2}), retries=1)
-            elif "400" in str(e) and params.get("voice") != self.voice:
-                actual_voice = self.voice
+            elif "400" in str(e) and params.get("voice") != safe_fb_v:
+                actual_voice = safe_fb_v
                 fallback_body = dict(body)
-                fallback_body["parameters"] = dict(params, voice=self.voice)
+                fallback_body["parameters"] = dict(params, voice=safe_fb_v)
                 data = _with_retry(lambda: _do(fallback_body), retries=1)
             else:
                 raise
@@ -1345,30 +1380,57 @@ def _load_ref_as_gemini_inline_data(ref, timeout=30):
         hdr, b64 = s.split(";base64,", 1)
         mime = hdr[len("data:"):].strip() or "image/png"
         return {"mimeType": mime, "data": b64}
+    from film.storage import media_cache as _mc
     local_p = None
     if s.startswith("/media/"):
-        from film.storage import media_cache as _mc
-        local_p = _mc.local_media_path(s)
-    elif os.path.isfile(s):
+        cand = _mc.local_media_path(s)
+        if cand and _mc.is_path_within_media_dir(cand):
+            local_p = cand
+    elif _mc.is_path_within_media_dir(s):
+        # LFI 护栏：严禁读取 media_dir 之外的任意宿主机路径（如 /etc/passwd / .env）
         local_p = s
     if local_p and os.path.isfile(local_p):
         try:
+            if os.path.getsize(local_p) > 8 * 1024 * 1024:
+                return None
             with open(local_p, "rb") as f:
-                raw = f.read()
-            if raw:
+                raw = f.read(8 * 1024 * 1024 + 1)
+            if raw and len(raw) <= 8 * 1024 * 1024:
                 mime = mimetypes.guess_type(local_p)[0] or "image/png"
-                return {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}
+                if mime.startswith("image/"):
+                    return {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}
         except Exception:  # noqa: BLE001
             return None
     if s.startswith(("http://", "https://")):
+        if not _mc.is_safe_remote_url(s):
+            return None
         try:
             import httpx
+            max_b = 8 * 1024 * 1024
             with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as _cl:
-                r = _cl.get(s)
-            if r.status_code == 200 and r.content and len(r.content) <= 8 * 1024 * 1024:
-                mime = (r.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                if mime.startswith("image/"):
-                    return {"mimeType": mime, "data": base64.b64encode(r.content).decode("ascii")}
+                if hasattr(_cl, "stream"):
+                    with _cl.stream("GET", s) as r:
+                        if r.status_code != 200:
+                            return None
+                        mime = (r.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if not mime.startswith("image/"):
+                            return None
+                        cl_h = r.headers.get("content-length")
+                        if cl_h and cl_h.isdigit() and int(cl_h) > max_b:
+                            return None
+                        buf = bytearray()
+                        for ch in r.iter_bytes():
+                            buf.extend(ch)
+                            if len(buf) > max_b:
+                                return None
+                        if buf:
+                            return {"mimeType": mime, "data": base64.b64encode(bytes(buf)).decode("ascii")}
+                else:
+                    r = _cl.get(s)
+                    if r.status_code == 200 and r.content and len(r.content) <= max_b:
+                        mime = (r.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if mime.startswith("image/"):
+                            return {"mimeType": mime, "data": base64.b64encode(r.content).decode("ascii")}
         except Exception:  # noqa: BLE001
             return None
     return None

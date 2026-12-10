@@ -49,7 +49,10 @@ async function api(path, opt) {
   const timeoutMs = opt.timeoutMs || (method === "GET" ? API_TIMEOUT_MS : API_LONG_TIMEOUT_MS);
   const fetchOpt = Object.assign({}, opt);
   delete fetchOpt.timeoutMs;
-  fetchOpt.headers = Object.assign({}, opt.headers || {}, hasToken() ? { Authorization: "Bearer " + localStorage.getItem(TK) } : {});
+  const baseHeaders = Object.assign({}, opt.headers || {});
+  const hasCT = Object.keys(baseHeaders).some(k => k.toLowerCase() === "content-type");
+  if (!hasCT && typeof opt.body === "string") baseHeaders["Content-Type"] = "application/json";
+  fetchOpt.headers = Object.assign(baseHeaders, hasToken() ? { Authorization: "Bearer " + localStorage.getItem(TK) } : {});
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const p = (async () => {
@@ -142,10 +145,12 @@ function confirmDialog(title, desc, onOk, okLabel, bullets) {
   m.onclick = (e) => { if (e.target === m) closeSelf(); };
   m.querySelector("#cfm_ok").onclick = () => { closeSelf(); onOk(); };
 }
-function toast(msg) {
+function toast(msg, level) {
   let t = $("#toast"); if (t) t.remove();
   t = document.createElement("div"); t.id = "toast"; t.className = "toast"; t.textContent = msg;
-  document.body.appendChild(t); setTimeout(() => t.remove(), 2200);
+  if (level === "bad") { t.style.borderColor = "var(--bad)"; t.style.color = "var(--bad)"; }
+  else if (level === "ok") { t.style.borderColor = "var(--ok)"; }
+  document.body.appendChild(t); setTimeout(() => t.remove(), level === "bad" ? 3600 : 2200);
 }
 
 /* ---------- 鉴权 ---------- */
@@ -1663,7 +1668,7 @@ async function toggleShotRenderMode(shotId, targetMode) {
     _apiCache.clear();
     if (CUR && CUR.id) {
       loadEpisodeProgress(CUR.id, CUR_EP || 1);
-      if (STAGE === "M5 摄影" || STAGE === "M4 分镜") await renderStage();
+      if (CUR.stage === "M5 摄影" || CUR.stage === "M4 分镜") await refreshShotView();
     }
   } catch (e) { toast("切换渲染模式失败：" + e.message, "bad"); }
 }
@@ -1753,7 +1758,7 @@ async function loadEpisodeProgress(pid, epNo) {
              <div class="ep-todo-item">
                <span><b>🎨 Gate 1 四资产包已就绪（定妆 + 3s试音 + 场景 + 道具）：</b>${esc(ap.message || "请先确认角色颜值、3 秒试音与场景道具造型")}</span>
                <span style="display:flex;gap:6px;flex-wrap:wrap">
-                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="pickStage('M3 角色')">查看定妆与试音</button>
+                 <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="pickStage('M3 选角')">查看定妆与试音</button>
                  <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)">🎬 进入 Gate 2 零费动态漫预演</button>
                  <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">▶ 直接放行视频出片</button>
                </span>
@@ -1789,7 +1794,7 @@ async function loadEpisodeProgress(pid, epNo) {
             ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
                  <div class="ep-todo-item">
                    <span style="color:var(--bad)"><b>⛔ 发版门禁已阻断交付（BLOCK）：</b>${esc(ap.error || ap.message || "存在质量门禁阻断项")}</span>
-                   <button class="btn sm" style="height:24px;font-size:11px" onclick="pickStage('M11 审片')">查看门禁阻断明细</button>
+                   <button class="btn sm" style="height:24px;font-size:11px" onclick="pickStage('M11 母版')">查看门禁阻断明细</button>
                  </div>
                </div>`
             : (ap.status === "failed" && ap.error
@@ -1888,9 +1893,13 @@ async function loadEpisodeProgress(pid, epNo) {
           <select style="height:28px;font-size:12px;padding:0 8px;max-width:280px" title="选择本剧画质与成本控制档位（默认商业混动）" onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
             ${qualityTierOpts.map(([k, lbl]) => `<option value="${k}" ${curQualityTier === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
           </select>
-          <select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">
-            ${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
-          </select>
+          ${(() => {
+            const audioLocked = pol.video_coverage_mode === "hybrid_hero" || pol.video_coverage_mode === "none_animatic";
+            if (audioLocked) {
+              return `<select style="height:28px;font-size:12px;padding:0 8px;max-width:250px;opacity:.85" disabled title="商业混动/动态漫档强制统一单声源（tts_r2v），避免同一角色在 I2V 与动态漫镜间换声优；切全高清档可自由切换"><option selected>统一角色配音（混动锁单声源）</option></select>`;
+            }
+            return `<select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}</select>`;
+          })()}
           <button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新进度</button>
           ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true,false)" title="Gate 1：仅花 5% 成本先锁定角色定妆+3秒试音+场景+道具">🎨 Gate 1 锁资产+试音</button>` : ""}
           ${!d.is_complete && !apRunning ? `<button class="btn ghost sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)" title="Gate 2：零视频费合成 1080P 关键帧推拉+真实配音+字级字幕动态漫预演">🎬 Gate 2 零费动态漫</button>` : ""}
@@ -1932,7 +1941,11 @@ async function cancelEpisodeAutoProduce(pid, epNo) {
 }
 async function setProjectAudioMode(pid, mode, epNo) {
   try {
-    await api(`/api/dramas/${pid}/audio-mode`, { method: "PUT", body: JSON.stringify({ audio_mode: mode }) });
+    await api(`/api/dramas/${pid}/audio-mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audio_mode: mode }),
+    });
     const labels = {
       first_frame_native: "首帧锁死 · 原生音画",
       first_frame_tts: "首帧锁死 · 独立童声/角色配音",
@@ -2328,11 +2341,12 @@ async function renderMediaGallery() {
   const compH = Number((composedEp && composedEp.height) || 1280);
   const isVerticalEp = compH >= compW;
   const epDurSec = Number((composedEp && composedEp.duration_sec) || 0);
-  const rawClipDurSum = withVideo.reduce((acc, s) => acc + Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 5)), 0) || 1;
+  const compShots = shots.filter(s => isMediaUrl((s.continuity || {}).video_url) || isMediaUrl(s.image_key));
+  const rawClipDurSum = compShots.reduce((acc, s) => acc + Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 3)), 0) || 1;
   const compChapters = (() => {
     let acc = 0;
-    return withVideo.map((s, idx) => {
-      const d = Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 5));
+    return compShots.map((s, idx) => {
+      const d = Math.max(1, Number((s.continuity || {}).video_duration_req || s.duration || 3));
       const start = epDurSec > 0 ? (acc / rawClipDurSum) * epDurSec : acc;
       acc += d;
       const end = epDurSec > 0 ? (acc / rawClipDurSum) * epDurSec : acc;
@@ -2649,7 +2663,11 @@ function epPlayerJump(i, autoplay) {
 async function runSurgicalLipsync(shotId, shotNo) {
   toast(`正在为镜 ${shotNo} 执行手术级口型对齐修复…`, "info");
   try {
-    const res = await api(`/api/shots/${shotId}/lipsync`, { method: "POST", body: JSON.stringify({}) });
+    const res = await api(`/api/shots/${shotId}/lipsync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
     toast(`镜 ${shotNo} 口型修复完成${res.real ? "（已替换高清口型视频）" : "（模拟验证模式）"}`, "ok");
     await renderMediaGallery();
   } catch (e) {
@@ -2790,6 +2808,7 @@ async function refreshAllPendingVideos() {
 /* ---------- 分镜工作台（参考 LumenX Storyboard / Toonflow 批量网格） ---------- */
 const SBSEL = new Set();
 let SBCUR = null;
+let SB_SHOTS = [];
 async function renderStoryboard() {
   const box = $("#sbwork"); if (!box) return;
   let shots = [], qc = null, loadErr = null;
@@ -2799,6 +2818,7 @@ async function renderStoryboard() {
       api("/api/dramas/" + CUR.id + "/preflight-qc?episode=" + CUR_EP + "&strict=false").catch(() => null),
     ]);
     shots = Array.isArray(shRes) ? shRes : [];
+    SB_SHOTS = shots;
     qc = qcRes;
   } catch (e) { loadErr = e; }
   if (loadErr) {

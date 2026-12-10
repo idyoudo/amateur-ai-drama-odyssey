@@ -5,8 +5,10 @@
 """
 import base64
 import hashlib
+import ipaddress
 import mimetypes
 import os
+import socket
 import tempfile
 from urllib.parse import urlparse
 
@@ -38,6 +40,61 @@ def media_dir():
 def is_media_url(u):
     s = str(u or "").strip()
     return s.startswith(("http://", "https://", "/media/"))
+
+
+_MAX_REMOTE_MEDIA_BYTES = 200 * 1024 * 1024  # 200 MB 流式防 OOM 上限
+_BLOCKED_HOSTS = frozenset({
+    "localhost", "localhost.localdomain", "metadata.google.internal",
+    "metadata.goog", "instance-data",
+})
+
+
+def _is_private_or_local_ip(ip_str):
+    try:
+        ip = ipaddress.ip_address(str(ip_str).strip("[]"))
+    except ValueError:
+        return False
+    return bool(
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def is_safe_remote_url(u):
+    """SSRF 护栏：仅允许公网 http(s) URL，拒绝 localhost / 私有网段 / 云元数据 169.254.169.254。"""
+    s = str(u or "").strip()
+    try:
+        p = urlparse(s)
+    except Exception:  # noqa: BLE001
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    host = p.hostname.strip().lower()
+    if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    if _is_private_or_local_ip(host):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, p.port or (443 if p.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            if _is_private_or_local_ip(addr):
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def is_path_within_media_dir(path):
+    """LFI 护栏：严格校验路径经 realpath 归一化后位于 media_dir() 内。"""
+    if not path:
+        return False
+    try:
+        root = os.path.realpath(media_dir())
+        target = os.path.realpath(str(path))
+        return os.path.commonpath([root, target]) == root and os.path.isfile(target)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def is_remote_url(u):
@@ -78,17 +135,42 @@ def persist_remote_media(url, kind="image", default_ext=".png", timeout=90, retr
             data = b""
     elif not is_remote_url(s):
         return s
+    elif not is_safe_remote_url(s):
+        last_err = "拒绝访问内网/本地或非法远程 URL（SSRF 拦截）"
     else:
         for att in range(max(1, int(retries))):
             try:
                 import httpx
                 with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as client:
-                    r = client.get(s)
-                    if r.status_code == 200 and r.content:
-                        data = r.content
-                        ext = _guess_ext(s, r.headers.get("content-type", ""), default_ext)
-                        break
-                    last_err = "HTTP %d (bytes=%d)" % (r.status_code, len(r.content or b""))
+                    if hasattr(client, "stream"):
+                        with client.stream("GET", s) as r:
+                            if r.status_code == 200:
+                                cl_hdr = r.headers.get("content-length")
+                                if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > _MAX_REMOTE_MEDIA_BYTES:
+                                    last_err = "远程文件超过大小上限(%dMB)" % (_MAX_REMOTE_MEDIA_BYTES // (1024 * 1024))
+                                    break
+                                buf = bytearray()
+                                too_big = False
+                                for chunk in r.iter_bytes():
+                                    buf.extend(chunk)
+                                    if len(buf) > _MAX_REMOTE_MEDIA_BYTES:
+                                        too_big = True
+                                        break
+                                if too_big:
+                                    last_err = "远程文件流超过大小上限(%dMB)" % (_MAX_REMOTE_MEDIA_BYTES // (1024 * 1024))
+                                    break
+                                if buf:
+                                    data = bytes(buf)
+                                    ext = _guess_ext(s, r.headers.get("content-type", ""), default_ext)
+                                    break
+                            last_err = "HTTP %d" % r.status_code
+                    else:
+                        r = client.get(s)
+                        if r.status_code == 200 and r.content and len(r.content) <= _MAX_REMOTE_MEDIA_BYTES:
+                            data = r.content
+                            ext = _guess_ext(s, r.headers.get("content-type", ""), default_ext)
+                            break
+                        last_err = "HTTP %d (bytes=%d)" % (r.status_code, len(r.content or b""))
             except Exception as e:  # noqa: BLE001
                 last_err = str(e)[:120]
             if att + 1 < retries:

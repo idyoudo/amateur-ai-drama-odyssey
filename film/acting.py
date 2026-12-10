@@ -341,6 +341,8 @@ def compile_performance_video_prompt(
 
     if not dl:
         parts = [one_shot_guard]
+        if bridge_clause:
+            parts.append(bridge_clause)
         if physical_beat:
             parts.append(safety_mod.scrub_ip_names(str(physical_beat).strip().rstrip("。"))[:100])
         if is_locked_cam:
@@ -367,7 +369,11 @@ def compile_performance_video_prompt(
     if is_locked_cam:
         perf_parts.append("固定机位稳拍")
     if audio_driven:
-        # 零串词 + 单口型锁定第一性原理：明确仅说话人张嘴，双人镜头对手背对或全程闭嘴，杜绝张错嘴！
+        # 零串词 + 单口型锁定 + 跨镜动作桥接：默认 tts_r2v 商业混动模式必须真正承接 prev_state/end_state！
+        if ps and "开场建立" not in ps:
+            perf_parts.append("承接%s顺滑起步" % ps[:36])
+        if es:
+            perf_parts.append("收尾稳定定格于%s" % es[:36])
         speaker_lock = ("画面中仅%s面向镜头精准对口型" % spk_label) if has_listener else "说话人面向镜头精准对口型"
         perf_parts.append(
             "保持图1人物外貌服装与场景光影不变，%s，跟随音频1（Audio 1）只说这一句：“%s”，说完立刻闭口做表情，绝不念其他任何字词"

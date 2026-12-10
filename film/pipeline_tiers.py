@@ -288,7 +288,7 @@ def select_hybrid_video_shots(
         cont = sh.get("continuity") or {}
         sz_raw = str(sh.get("size") or "MCU").strip()
         sz_up = sz_raw.upper()
-        is_closeup = (sz_up in ("CU", "ECU")) or any(k in sz_raw for k in ("特写", "大特写", "极特写", "近景"))
+        is_closeup = (sz_up in ("CU", "ECU", "MCU")) or any(k in sz_raw for k in ("特写", "大特写", "极特写", "近景", "中近景"))
         is_wide = (sz_up in ("WS", "LS", "EWS")) or any(k in sz_raw for k in ("全景", "远景", "大远景", "空镜"))
         ang_raw = str(sh.get("angle") or "").strip()
         ang = ang_raw.lower()
@@ -298,7 +298,14 @@ def select_hybrid_video_shots(
         pr_txt = str(sh.get("prompt") or "")
         is_vo = bool(cont.get("voice_over")) or any(k in dlg for k in ("画外音", "旁白", "内心独白", "（OS", "(OS"))
         is_lcut = bool(cont.get("is_lcut_reaction"))
-        is_ots_or_back = (ang == "over_shoulder") or ("过肩" in ang_raw) or any(k in pr_txt for k in ("过肩", "背影", "侧影", "背对"))
+        # 修正 OTS 误杀：导演分镜把双人正脸对白也标为 over_shoulder（焦点给说话人正脸），仅在背影/后脑/听者反应时才视为藏嘴镜头
+        is_back_or_hidden_mouth = (
+            any(k in pr_txt for k in ("背影", "背对镜头", "侧背影", "后脑", "看不见嘴", "听者反应"))
+            or (
+                (ang == "over_shoulder" or "过肩" in ang_raw)
+                and (not dlg or is_vo or is_lcut or ("背影" in pr_txt) or ("听者" in pr_txt))
+            )
+        )
         score = 0.0
         why = []
 
@@ -314,11 +321,11 @@ def select_hybrid_video_shots(
         if cont.get("matched_props"):
             score += 35.0
             why.append("核心活体/道具互动")
-        # 导演口型可见度法则：正面露嘴说话特写/近景优先给真视频，杜绝「大脸闭嘴腹语感」
-        if dlg and (not is_vo) and (not is_lcut) and (not is_ots_or_back) and is_closeup:
+        # 导演口型可见度法则：正面露嘴说话特写/中近景优先给真视频，杜绝「大脸闭嘴腹语感」
+        if dlg and (not is_vo) and (not is_lcut) and (not is_back_or_hidden_mouth) and is_closeup:
             score += 45.0
             why.append("正面露嘴特写口型优先")
-        elif is_vo or is_lcut or is_ots_or_back:
+        elif is_vo or is_lcut or is_back_or_hidden_mouth:
             score -= 22.0
         if sfx in ("impact_boom", "slap_hit", "riser_drop", "cliff_sting", "water_splash"):
             score += 24.0

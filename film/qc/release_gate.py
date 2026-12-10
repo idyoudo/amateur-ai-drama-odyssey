@@ -873,7 +873,7 @@ def run_episode_release_gate(
     return {
         "gate_version": "1.0",
         "verdict": verdict,
-        "deliverable": (len(failed_gates) == 0 and len(passed_gates) > 0),
+        "deliverable": (verdict == "PASS"),
         "summary": {
             "passed": len(passed_gates),
             "failed": len(failed_gates),

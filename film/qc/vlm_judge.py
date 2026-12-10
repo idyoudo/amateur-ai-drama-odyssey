@@ -258,7 +258,20 @@ def _normalize_vlm_verdict(
         passed = ok_flag
     else:
         sc_try = parsed.get("score")
-        passed = (int(sc_try) >= 70) if isinstance(sc_try, (int, float)) else True
+        if isinstance(sc_try, (int, float)):
+            passed = int(sc_try) >= 70
+        else:
+            # Fail-Closed：无 verdict/pass/score 字段的畸形 JSON 绝不静默放行
+            return {
+                "gate": gate_name,
+                "ok": None,
+                "verdict": "not_verified",
+                "score": None,
+                "defects": [],
+                "reasons": ["VLM 返回缺少 verdict/pass/score 字段（Fail-Closed 未验证）"],
+                "rewrite_hint": "",
+                "usage": usage or {},
+            }
     defects = [str(x).strip() for x in (parsed.get("defects") or []) if str(x).strip()]
     reasons = [str(x).strip() for x in (parsed.get("reasons") or defects) if str(x).strip()]
     if not passed and not reasons:
@@ -503,11 +516,13 @@ def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, bat
     tot_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     any_verified = False
     any_fail = False
+    unverified_batches = 0
     last_err = ""
     for b in batches:
         grid = stitch_contact_grid([("#%02d" % sn, p) for sn, p in b], cols=min(cols, len(b)))
         if grid is None:
             last_err = "网格图拼接失败"
+            unverified_batches += 1
             continue
         parsed, err, usage = _call_vlm_json(
             grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=max_side, timeout=60, gate_name=gate_name
@@ -518,6 +533,7 @@ def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, bat
                 tot_usage[k] += int(usage.get(k) or 0)
         if res.get("verdict") == "not_verified":
             last_err = str(res.get("error") or err or "VLM 未验证")
+            unverified_batches += 1
             continue
         any_verified = True
         if res.get("score") is not None:
@@ -535,6 +551,20 @@ def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, bat
             merged_hints.append(str(res["rewrite_hint"]))
     if not any_verified:
         return _normalize_vlm_verdict(None, last_err or "VLM 批次均未完成验证", gate_name, usage=tot_usage)
+    if (not any_fail) and unverified_batches > 0:
+        return {
+            "ok": None,
+            "verdict": "not_verified",
+            "gate": gate_name,
+            "score": int(min(scores)) if scores else None,
+            "defects": merged_defects,
+            "reasons": ["共有 %d/%d 批分镜未完成 VLM 终审（Fail-Closed：%s）" % (unverified_batches, len(batches), last_err or "超时")] + merged_reasons[:6],
+            "shot_issues": merged_issues[:16],
+            "rewrite_hint": "；".join(merged_hints[:2])[:180],
+            "batches_checked": len(batches) - unverified_batches,
+            "shots_covered": len(valid_frames),
+            "usage": tot_usage,
+        }
     return {
         "ok": not any_fail,
         "verdict": "fail" if any_fail else "pass",

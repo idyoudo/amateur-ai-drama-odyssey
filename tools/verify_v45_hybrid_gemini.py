@@ -72,52 +72,53 @@ def test_gemini_image_provider():
         def json(self):
             return self._data
 
-    # 1) 多图参考 inlineData（接受合法 PNG，自动过滤非图像 MIME）+ data URI 返回
+    # 1) 多图参考 inlineData（接受 media_dir 内的合法 PNG，自动过滤非图像 MIME）+ data URI 返回
     with tempfile.TemporaryDirectory() as td:
-        png_path = os.path.join(td, "anchor_koi.png")
-        with open(png_path, "wb") as f:
-            f.write(_PNG_1X1)
-        b64_out = base64.b64encode(_PNG_1X1).decode("ascii")
-        captured = []
-
-        def _fake_get(ref_url, **kwargs):
-            return _FakeResp(200, headers={"content-type": "text/html"}, content=b"<html>404</html>")
-
-        def _fake_post(req_url, json=None, timeout=None, headers=None):
-            captured.append((req_url, dict(json or {})))
-            return _FakeResp(200, {
-                "candidates": [{
-                    "content": {
-                        "parts": [
-                            {"inlineData": {"mimeType": "image/png", "data": b64_out}}
-                        ]
-                    }
-                }]
-            })
-
-        with mock.patch("httpx.get", side_effect=_fake_get), \
-             mock.patch("httpx.post", side_effect=_fake_post):
-            res = ad.submit({
-                "prompt": "阳光河岸五斤大红锦鲤",
-                "size": "1080*1920",
-                "n": 1,
-                "reference_images": [png_path, "https://bad.example/not-an-image.html"],
-            })
-
-        req_parts = captured[0][1]["contents"][0]["parts"]
-        inline_parts = [p for p in req_parts if "inlineData" in p]
-        check("Gemini :generateContent 端点与 imageConfig.aspectRatio 正确，且仅注入合法 image/* 参考图",
-              captured[0][0].endswith("/models/gemini-2.5-flash-image:generateContent")
-              and captured[0][1].get("generationConfig", {}).get("imageConfig", {}).get("aspectRatio") == "9:16"
-              and len(inline_parts) == 1 and inline_parts[0]["inlineData"]["mimeType"] == "image/png",
-              captured[0])
-        check("Gemini 返回标准 data:image/png;base64 URI",
-              str(res.get("url") or "").startswith("data:image/png;base64,"))
-
-        # 原子落盘 data URI 至 media_cache（不泄漏 base64 到 DB）
         orig_env = os.environ.get("MEDIA_DIR")
+        os.environ["MEDIA_DIR"] = os.path.join(td, "media_cache")
         try:
-            os.environ["MEDIA_DIR"] = os.path.join(td, "media_cache")
+            png_src = os.path.join(td, "anchor_koi.png")
+            with open(png_src, "wb") as f:
+                f.write(_PNG_1X1)
+            staged_ref = media_cache.persist_local_media(png_src, kind="image", default_ext=".png")
+            b64_out = base64.b64encode(_PNG_1X1).decode("ascii")
+            captured = []
+
+            def _fake_get(ref_url, **kwargs):
+                return _FakeResp(200, headers={"content-type": "text/html"}, content=b"<html>404</html>")
+
+            def _fake_post(req_url, json=None, timeout=None, headers=None):
+                captured.append((req_url, dict(json or {})))
+                return _FakeResp(200, {
+                    "candidates": [{
+                        "content": {
+                            "parts": [
+                                {"inlineData": {"mimeType": "image/png", "data": b64_out}}
+                            ]
+                        }
+                    }]
+                })
+
+            with mock.patch("httpx.get", side_effect=_fake_get), \
+                 mock.patch("httpx.post", side_effect=_fake_post):
+                res = ad.submit({
+                    "prompt": "阳光河岸五斤大红锦鲤",
+                    "size": "1080*1920",
+                    "n": 1,
+                    "reference_images": [staged_ref, "https://bad.example/not-an-image.html"],
+                })
+
+            req_parts = captured[0][1]["contents"][0]["parts"]
+            inline_parts = [p for p in req_parts if "inlineData" in p]
+            check("Gemini :generateContent 端点与 imageConfig.aspectRatio 正确，且仅注入合法 image/* 参考图",
+                  captured[0][0].endswith("/models/gemini-2.5-flash-image:generateContent")
+                  and captured[0][1].get("generationConfig", {}).get("imageConfig", {}).get("aspectRatio") == "9:16"
+                  and len(inline_parts) == 1 and inline_parts[0]["inlineData"]["mimeType"] == "image/png",
+                  captured[0])
+            check("Gemini 返回标准 data:image/png;base64 URI",
+                  str(res.get("url") or "").startswith("data:image/png;base64,"))
+
+            # 原子落盘 data URI 至 media_cache（不泄漏 base64 到 DB）
             local_url = media_cache.persist_remote_media(res["url"], kind="image")
             disk_file = media_cache.local_media_path(local_url)
             check("media_cache.persist_remote_media 将 Gemini data URI 原子落盘为 /media/image/...",
@@ -301,17 +302,21 @@ def test_release_gate_and_optical_compose():
             )
 
         vf_args = []
+        fc_args = []
         for c in cmds:
             if "-vf" in c:
                 vf_args.append(c[c.index("-vf") + 1])
+            if "-filter_complex" in c:
+                fc_args.append(c[c.index("-filter_complex") + 1])
         has_i2v_unsharp = any("unsharp=5:5:0.55" in v for v in vf_args)
-        has_anim_gblur = any("gblur=sigma=0.30" in v and "unsharp=" not in v for v in vf_args)
+        no_anim_gblur = all("gblur=" not in v for v in vf_args)
         has_zoompan = any("zoompan=" in v for v in vf_args)
+        has_master_ass = any("master.ass" in fc for fc in fc_args)
         check("混动合成自动预渲染 animatic_hybrid 关键帧并与 I2V 拼接成同一条 1080P MP4",
               cres.get("ok") is True and cres.get("hybrid_i2v_clips") == 1
               and cres.get("hybrid_animatic_clips") == 1 and has_zoompan, cres)
-        check("光学质感拉齐：720P→1080P I2V 轻锐化(unsharp=5:5:0.55)，1080P 动态漫微柔化(gblur=sigma=0.30)防割裂",
-              has_i2v_unsharp and has_anim_gblur, vf_args)
+        check("光学质感向上对齐：720P→1080P I2V 轻锐化(unsharp=5:5:0.55)，1080P 动态漫保持原锐无 gblur，且字幕走全局 master.ass",
+              has_i2v_unsharp and no_anim_gblur and has_master_ass, (vf_args, fc_args))
 
 
 def test_api_3hop_fallback_and_endpoints():

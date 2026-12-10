@@ -335,14 +335,19 @@ def compile_kinetic_end_frame_prompt(
     start_prompt: str,
     matched_props: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
-    """为强动势动作镜编译「大位移尾帧（last_frame）」提示词，物理强制活鱼甩尾/水花炸裂/动作推进。"""
+    """为强动势动作镜编译「大位移尾帧（last_frame）」提示词，按实际题材与道具动态推进动作，严禁跨题材硬编码水花。"""
     kinetic_bits = []
     for p in (matched_props or []):
         if isinstance(p, dict) and p.get("kinetic_cue"):
             kinetic_bits.append(str(p["kinetic_cue"])[:70])
-    extra = "；".join(kinetic_bits) or "主体姿态产生大幅物理位移与动态张力，水花/衣角/光影剧烈飞扬"
     base = re.sub(r"【多图参考强锁定：[^】]*】", "", str(start_prompt or "")).strip()[:160]
+    ctx = ("%s %s" % (" ".join(kinetic_bits), base)).lower()
+    is_aquatic = any(k in ctx for k in ("水", "鱼", "鲤", "河", "湖", "海", "雨", "浪", "池", "溪", "泳", "splash", "water", "fish", "river"))
+    extra = "；".join(kinetic_bits) or (
+        "主体姿态产生大幅物理位移与动态张力，水花与光影剧烈飞扬" if is_aquatic else "主体姿态产生大幅物理位移与动作推进，衣角发丝与空间动势清晰展现"
+    )
+    motion_tail = "画面充满晶莹飞溅水花与速度张力" if is_aquatic else "动作幅度和肢体位移清晰推进、衣角发丝自然随惯性飘动"
     return (
-        "【首尾帧动作推进尾帧】严格继承图1的场景光影、角色造型与核心生物花色尺寸完全不变，"
-        "但时间为2.5秒后的动态高潮瞬间：%s。%s。画面充满晶莹飞溅水花与速度张力，绝不静止僵硬，纯净无文字。"
-    ) % (extra, base)
+        "【首尾帧动作推进尾帧】严格继承图1的场景光影、角色造型与核心道具/生物外观尺寸完全不变，"
+        "但时间为2.5秒后的动态高潮瞬间：%s。%s。%s，绝不静止僵硬，纯净无文字。"
+    ) % (extra, base, motion_tail)

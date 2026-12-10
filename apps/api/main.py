@@ -364,7 +364,30 @@ def _load_model_config():
     return cfg
 
 
+import time as _mod_time
+
+_MODEL_CONFIG_TTL_SEC = 5.0
+_model_config_lock = threading.Lock()
 _model_config = _load_model_config()
+_model_config_loaded_at = _mod_time.monotonic()
+
+
+def _get_fresh_model_config(force=False):
+    """跨进程配置同步：每 5 秒自动从 DB 刷新活跃 ModelProfile，消除 API 换 Key/方案后 Worker 容器永久脑裂。"""
+    global _model_config, _model_config_loaded_at
+    now = _mod_time.monotonic()
+    if (not force) and (now - _model_config_loaded_at < _MODEL_CONFIG_TTL_SEC):
+        return _model_config
+    with _model_config_lock:
+        now2 = _mod_time.monotonic()
+        if (not force) and (now2 - _model_config_loaded_at < _MODEL_CONFIG_TTL_SEC):
+            return _model_config
+        try:
+            _model_config = _load_model_config()
+            _model_config_loaded_at = now2
+        except Exception:  # noqa: BLE001
+            pass
+    return _model_config
 
 
 def _persistence_info():
@@ -930,12 +953,22 @@ def _resolve_project_image_cfg(project_id: int, quality_tier: str = None):
 
 
 def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
-    """提交生图任务；支持 3 跳完整降级链（Gemini → Seedream → 主方案），前序遇 4xx/429/503 自动无缝降级。"""
+    """提交生图任务；支持 3 跳完整降级链（Gemini → Seedream → 主方案），前序遇确定性拒绝/配额不足自动无缝降级；
+    严格遵守零双扣铁律：对 ReadTimeout 等「请求已发出、结果不明」超时绝不跨商重提，避免重复付费。
+    """
     from film.suppliers import adapter as sup_adapter, adapters as sup_adapters
     try:
         sub = img_ad.submit(payload)
         return sub, img_cfg, ""
     except sup_adapters.ProviderError as first_err:
+        err_low = str(first_err).lower()
+        is_post_send_timeout = (
+            getattr(first_err, "status_code", None) is None
+            and any(k in err_low for k in ("readtimeout", "read timed out", "timed out", "timeout"))
+            and ("connect" not in err_low)
+        )
+        if is_post_send_timeout:
+            raise first_err
         fb_list = []
         if isinstance(fallback_cfg, (list, tuple)):
             fb_list = [x for x in fallback_cfg if isinstance(x, dict) and sup_config.is_configured(x)]
@@ -950,6 +983,9 @@ def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
                 lbl = "降级主方案" if idx_fb == len(fb_list) - 1 else "降级备选"
                 return sub_fb, fb, ("旗舰生图(%s)%s(%s)：%s" % (prev_model, lbl, fb.get("model") or "fallback", str(last_err)[:110]))
             except sup_adapters.ProviderError as e_fb:
+                e_fb_low = str(e_fb).lower()
+                if getattr(e_fb, "status_code", None) is None and ("timeout" in e_fb_low or "timed out" in e_fb_low) and ("connect" not in e_fb_low):
+                    raise e_fb
                 last_err = e_fb
                 prev_model = fb.get("model") or prev_model
                 continue
@@ -1005,8 +1041,7 @@ def _resolve_shot_video_cfg(sh, explicit_profile_id=None, force_primary=False):
 
 
 def _reload_models():
-    global _model_config
-    _model_config = _load_model_config()
+    _get_fresh_model_config(force=True)
     return _models_payload()
 
 
@@ -3359,23 +3394,27 @@ def batch_shots(project_id: int, body: dict):
                         slot_lbl = slot_labels[c_idx] if c_idx < len(slot_labels) else ("人物%d" % (c_idx + 1))
                         char_slot_map[cn] = "图%d%s" % (idx_ref, slot_lbl)
                         bind_clauses.append("图%d为%s唯一外貌发型与服装参考" % (idx_ref, slot_lbl))
-                if not loc_img:
-                    prev_ref = scene_last_frame.get(sc_key)
-                    if not prev_ref:
-                        prev_row = s.scalars(select(jobs_db.Shot).where(
-                            jobs_db.Shot.project_id == project_id,
-                            jobs_db.Shot.episode_id == r.episode_id,
-                            jobs_db.Shot.scene_no == r.scene_no,
-                            jobs_db.Shot.shot_no < r.shot_no,
-                        ).order_by(jobs_db.Shot.shot_no.desc())).first()
-                        if prev_row:
-                            pcont = prev_row.continuity or {}
-                            cand_ref = pcont.get("extracted_tail_frame") or prev_row.image_key or ""
-                            if media_cache.is_media_url(cand_ref):
-                                prev_ref = cand_ref
-                    if prev_ref and prev_ref not in ordered_raw_refs:
+                # 同场视觉接力：取消 if not loc_img 互斥短路，在参考图配额内同时吸收同场上一镜尾帧/关键帧锁衣褶与道具状态
+                prev_ref = scene_last_frame.get(sc_key)
+                if not prev_ref:
+                    prev_row = s.scalars(select(jobs_db.Shot).where(
+                        jobs_db.Shot.project_id == project_id,
+                        jobs_db.Shot.episode_id == r.episode_id,
+                        jobs_db.Shot.scene_no == r.scene_no,
+                        jobs_db.Shot.shot_no < r.shot_no,
+                    ).order_by(jobs_db.Shot.shot_no.desc())).first()
+                    if prev_row:
+                        pcont = prev_row.continuity or {}
+                        cand_ref = pcont.get("extracted_tail_frame") or prev_row.image_key or ""
+                        if media_cache.is_media_url(cand_ref):
+                            prev_ref = cand_ref
+                if prev_ref and prev_ref not in ordered_raw_refs and len(ordered_raw_refs) < 4:
+                    if not loc_img:
                         ordered_raw_refs.insert(0, prev_ref)
                         bind_clauses.insert(0, "图1为同场上一镜环境背景参考，保持空间与光线连续")
+                    else:
+                        ordered_raw_refs.append(prev_ref)
+                        bind_clauses.append("图%d为同场上一镜画面接力参考，严格延续服装褶皱、持握道具与光影状态" % len(ordered_raw_refs))
 
                 if bound_chars:
                     bind_clauses.append("画面严格仅含本镜指定的 %d 位人物，每人仅出现一次，严禁克隆分身或凭空新增背景路人" % len(bound_chars))
@@ -3831,6 +3870,8 @@ def auto_cast_project_voices(project_id: int, body: dict = None):
             per = bib.get("persona") or {}
             info = {
                 "name": c.name,
+                "gender": (c.source_meta or {}).get("gender") or per.get("gender") or bib.get("gender") or "",
+                "age": (c.source_meta or {}).get("age") or per.get("age") or bib.get("age") or "",
                 "archetype": per.get("archetype") or bib.get("archetype") or "",
                 "appearance": vis.get("appearance") or "",
                 "speech_style": per.get("speech_style") or bib.get("speech_style") or "",
@@ -4439,9 +4480,12 @@ def surgical_shot_lipsync(shot_id: int, body: dict = None):
                         "audio_url": pub_aud,
                         "prompt": str(sh.dialogue or sh.prompt or "")[:120],
                     })
+                    raw_v = str((sub or {}).get("url") or "").strip()
+                    if (not raw_v) and (sub or {}).get("task_id") and hasattr(ls_ad, "wait"):
+                        q_res = ls_ad.wait(sub["task_id"])
+                        raw_v = str((q_res or {}).get("url") or "").strip()
             except Exception as e:  # noqa: BLE001
                 raise HTTPException(status_code=502, detail="单镜口型修复失败：%s" % e)
-            raw_v = str(sub.get("url") or "").strip()
             if not raw_v:
                 raise HTTPException(status_code=502, detail="口型修复供应商未返回有效视频 URL")
             new_v = media_cache.persist_remote_media(raw_v, kind="video", default_ext=".mp4", strict=True)
@@ -5685,8 +5729,9 @@ def delete_subtitle(track_id: int):
 
 
 def _project_model_config(project_id):
-    """全局模型配置 + 项目级覆盖（model/api_url；Key 仍取全局）。"""
-    cfg = {k: dict(v) for k, v in _model_config.items()}
+    """全局模型配置（5s TTL 自动与 DB 同步，消弭跨容器脑裂）+ 项目级覆盖（model/api_url；Key 仍取全局）。"""
+    fresh_cfg = _get_fresh_model_config()
+    cfg = {k: dict(v) for k, v in fresh_cfg.items()}
     with Session() as s:
         rows = s.scalars(select(jobs_db.ProjectModelRoute).where(
             jobs_db.ProjectModelRoute.project_id == project_id)).all()
@@ -7099,7 +7144,12 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             if not apath and media_cache.is_remote_url(aurl):
                 cached_a = media_cache.persist_remote_media(aurl, kind="audio", default_ext=".mp3")
                 apath = media_cache.local_media_path(cached_a)
-            render_mode = "i2v" if vpath else "animatic_hybrid"
+            pin_rm = str(cont.get("pin_render_mode") or "").strip().lower()
+            if pin_rm == "animatic_hybrid" and ipath:
+                render_mode = "animatic_hybrid"
+                vpath = ""
+            else:
+                render_mode = "i2v" if vpath else "animatic_hybrid"
             clips.append({
                 "shot_no": sh.shot_no,
                 "scene_no": sh.scene_no,
@@ -8652,6 +8702,9 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             rg_blocked = True
             rg_blockers = list(full_rg.get("blockers") or [])
     except Exception as _rg_exc:  # noqa: BLE001
+        # Fail-Closed：发版门禁本身运行异常时严禁静默标记 deliverable=True 放行
+        rg_blocked = True
+        rg_blockers.append("发版门禁运行异常（Fail-Closed 阻断）：%s" % str(_rg_exc)[:120])
         rg_summary_txt = " · 门禁异常(%s)" % str(_rg_exc)[:60]
 
     if rg_blocked:
