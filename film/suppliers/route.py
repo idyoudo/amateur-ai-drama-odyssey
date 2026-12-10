@@ -98,15 +98,20 @@ def classify_shot_tier(shot):
     cont = shot.get("continuity") if isinstance(shot.get("continuity"), dict) else {}
     action_text = (prompt + " " + str(cont.get("physical_beat") or "") + " " + str(cont.get("visual_action") or "")).lower()
     move = str(shot.get("move") or "")
-    if bool(cont.get("is_kinetic")) or any(kw in action_text for kw in _ACTION_KEYWORDS) or any(mv in move for mv in _ACTION_MOVES):
+    size = str(shot.get("size") or "").upper()
+    dialogue = str(shot.get("dialogue") or "").strip()
+    audio_mode = str(shot.get("audio_mode") or cont.get("audio_mode") or "").strip().lower()
+    is_kinetic_sig = bool(cont.get("is_kinetic")) or any(kw in action_text for kw in _ACTION_KEYWORDS) or any(mv in move for mv in _ACTION_MOVES)
+    # R2 声画耦合保护：tts_r2v 模式下，近景/中近景正脸对白镜（口型清晰可见）不派给无 audio_url 的静音物理模型（Kling），
+    # 而是把纯静音爆发镜、ECU 道具动作插入镜与中远/全景动作镜专派 Kling 4.0，兼得物理爆发力与 100% 唇形耦合！
+    is_talking_closeup_r2v = (audio_mode == "tts_r2v" and bool(dialogue) and size in ("CU", "ECU", "MCU", "OTS"))
+    if is_kinetic_sig and not is_talking_closeup_r2v:
         return "action", "含高动量物理/活体爆发动作（推荐 Kling 4.0）"
     chars = [c for c in (shot.get("characters") or []) if str(c or "").strip()]
     matched_props = [p for p in (cont.get("matched_props") or []) if str(p or "").strip()]
     if len(chars) >= 2 or (len(chars) >= 1 and len(matched_props) >= 1):
         return "multi_character", "%d 人+%d 道具多主体强锁（推荐 Seedance 2.5）" % (len(chars), len(matched_props))
     shot_no = int(shot.get("shot_no") or 0)
-    size = str(shot.get("size") or "").upper()
-    dialogue = str(shot.get("dialogue") or "").strip()
     if shot_no in (1, 2):
         return "dialogue_closeup", "开场黄金 3 秒钩子镜（推荐 Seedance 2.5 / Wan 3.0）"
     if dialogue and size in ("CU", "ECU", "MCU", "OTS"):

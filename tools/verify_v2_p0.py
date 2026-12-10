@@ -385,6 +385,63 @@ def main():
               bal_caught is not None and bal_caught.retryable is False and bal_caught.status_code == 402 and "402" in str(bal_caught),
               str(bal_caught))
 
+    # 11) V2.1 工程加固 5 项验收（R2 防静音对白路由 / Whisper 尾段幻觉过滤 / M1 字幕尾段驻留 / fast_hook 节奏与 ECU 插入镜 / 场景 QC 重算端点）
+    r_r2_dlg = sup_route.resolve_video_route({
+        "shot_no": 5, "size": "MCU", "characters": ["林小天"],
+        "dialogue": "救命啊！水里有怪兽！",
+        "prompt": "林小天急得大喊猛拉竹竿", "audio_mode": "tts_r2v",
+        "continuity": {"is_kinetic": True},
+    }, def_wan, {}, profs_3)
+    check("V2.1 R2耦合护栏: tts_r2v 近景对白动作镜不再派给静音 Kling 4.0，避免 R2 音画解耦",
+          r_r2_dlg["tier"] != "action" and r_r2_dlg["vendor"] != "kling", str(r_r2_dlg))
+
+    r_r2_ecu = sup_route.resolve_video_route({
+        "shot_no": 6, "size": "ECU", "characters": [], "dialogue": "",
+        "prompt": "金红大鲤鱼破水跃出甩尾炸起水花", "audio_mode": "tts_r2v",
+        "continuity": {"is_kinetic": True},
+    }, def_wan, {}, profs_3)
+    check("V2.1 R2耦合护栏: 纯静音物理/ECU 道具爆发镜专派 Kling 4.0",
+          r_r2_ecu["tier"] == "action" and r_r2_ecu["vendor"] == "kling", str(r_r2_ecu))
+
+    w_hal = [
+        {"start": 0.1, "end": 0.4, "word": "真品"},
+        {"start": 0.4, "end": 0.8, "word": "在我手里"},
+        {"start": 2.1, "end": 2.8, "word": "字幕製作曲"},
+    ]
+    w_clean, t_clean = audio_align.strip_whisper_hallucinations(w_hal, "真品在我手里，字幕製作曲", "真品在我手里")
+    check("V2.1 R5 幻觉过滤: 自动剥离尾段「字幕製作曲」并同步裁掉污染时间戳的词",
+          "字幕" not in t_clean and len(w_clean) == 2 and w_clean[-1]["end"] == 0.8, str((t_clean, w_clean)))
+    _, t_keep = audio_align.strip_whisper_hallucinations(w_hal, "这行字幕写错了", "这行字幕写错了")
+    check("V2.1 R5 幻觉过滤: 剧本台词真含「字幕」时绝不误删", "字幕" in t_keep, t_keep)
+
+    tail_map = audio_align.map_clauses_to_asr_words(
+        ["真正的传家宝，从来都在我手里。"],
+        [{"start": 0.10, "end": 1.40, "word": "真正的传家宝"}, {"start": 1.45, "end": 2.60, "word": "从来都在我手里"}],
+        fallback_start=0.10, fallback_end=3.45,
+    )
+    check("V2.1 M1 尾段驻留: ASR 尾词早落(2.60s)时字幕仍覆盖至语音尾端(>=3.45s)不提前消失",
+          len(tail_map) == 1 and tail_map[0][1] >= 3.45, str(tail_map))
+
+    from film import director_storyboard as dir_sb
+    sb_scenes = [
+        {"number": 1, "location_id": "LOC_01", "location": "拍卖大厅", "event": "摔假玉挑衅",
+         "dialogue_turns": [{"speaker": "顾辰", "line": "拿假货糊弄我？"}, {"speaker": "沈清瓷", "line": "你砸的才是真货！"}]},
+        {"number": 2, "location_id": "LOC_01", "location": "拍卖大厅", "event": "紫光照防伪码反转",
+         "dialogue_turns": [{"speaker": "沈清瓷", "line": "看清楚上面的激光码！"}, {"speaker": "顾辰", "line": "不可能！"}]},
+    ]
+    fh_shots, _ = dir_sb.generate_continuous_storyboard(
+        sb_scenes, {"style_key": "guoman_3d"}, ["沈清瓷", "顾辰"], {},
+        [{"location_id": "LOC_01", "name": "拍卖大厅"}],
+        text_adapter=None, aspect="9:16",
+        narrative_pacing="fast_hook",
+        props=[{"prop_id": "PROP_01", "name": "翡翠龙纹玉佩", "visual_anchor": "通透翠绿盘龙古玉", "kinetic_cue": "紫光扫过玉佩显现激光防伪码"}],
+    )
+    ecu_inserts = [s for s in fh_shots if s.get("size") == "ECU" and not (s.get("dialogue") or "").strip()]
+    dlg_durs_fh = [float((s.get("continuity") or {}).get("duration_target_ms") or 0) for s in fh_shots if (s.get("dialogue") or "").strip()]
+    check("V2.1 红果 fast_hook 导演分镜: 自动插满 >=3 个 2s 静音 ECU 道具极特写且对白镜目标时长 <=3600ms",
+          len(ecu_inserts) >= 3 and all(d <= 3600 for d in dlg_durs_fh) and all(s["characters"] == [] for s in ecu_inserts),
+          str({"ecu": len(ecu_inserts), "max_dlg_ms": max(dlg_durs_fh or [0])}))
+
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:
         for f in failed:

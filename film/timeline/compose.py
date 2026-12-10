@@ -1037,7 +1037,8 @@ def compose_episode_mp4(
                             if asr_res.get("available") and asr_res.get("words"):
                                 asr_words = asr_res["words"]
                                 sub_start = max(0.01, float(asr_res["speech_start"]))
-                                sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.25, sub_start + 0.45))
+                                # M1 尾段阅读驻留：不早于实测语音尾段 fb_end+0.18s 且不早于 ASR 尾词+0.30s，严格限幅在切镜前 0.04s 内
+                                sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.30, fb_end + 0.18, sub_start + 0.55))
                                 asr_aligned_clips += 1
                     except Exception:  # noqa: BLE001
                         asr_words = None

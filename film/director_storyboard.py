@@ -125,13 +125,20 @@ def resolve_lighting_script(bgm_mood, tod="", weather="", loc_name="", loc_light
     return base
 
 
-def _estimate_shot_ms(dialogue: str, is_establishing: bool = False, is_climax: bool = False) -> int:
-    """按台词字数（4.2 字/秒 + 气口）与戏剧位置计算目标净时长（1800–4500ms）。"""
+def _estimate_shot_ms(dialogue: str, is_establishing: bool = False, is_climax: bool = False, narrative_pacing: str = "") -> int:
+    """按台词字数（4.2 字/秒 + 气口）、叙事节奏（fast_hook/warm_engaging/cinematic_beat）与戏剧位置计算目标净时长。"""
     t = str(dialogue or "").strip()
+    is_fast = (str(narrative_pacing or "").strip().lower() == "fast_hook")
     if t:
         core_len = len(re.sub(r"[\s，。！？；：、,.!?;:\"“”'…\-]+", "", t))
-        est = int((core_len / 4.2 + 0.75) * 1000)
-        return max(2400, min(4500, est))
+        rate = 4.6 if is_fast else 4.2
+        pad = 0.55 if is_fast else 0.75
+        est = int((core_len / rate + pad) * 1000)
+        hi = 3600 if is_fast else 4300
+        lo = 2000 if is_fast else 2400
+        return max(lo, min(hi, est))
+    if is_fast:
+        return 2000 if not is_establishing else 2200
     if is_climax:
         return 3000
     if is_establishing:
@@ -452,6 +459,8 @@ def _llm_scene_shots(
     aspect: str = "9:16",
     anti_celebrity: bool = True,
     is_last_scene: bool = False,
+    narrative_pacing: str = "",
+    props: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any], int]:
     """调用真实大模型按单场物理时间轴一次性产出 4–6 个高度连贯分镜 JSON。"""
     sc_no = int(sc.get("number") or (scene_idx + 1))
@@ -478,13 +487,29 @@ def _llm_scene_shots(
     if not turns and str(sc.get("dialogue_sample") or "").strip():
         turns = [{"speaker": str(sc.get("speaker") or (sc_chars[0] if sc_chars else "")), "line": str(sc["dialogue_sample"]).strip()}]
 
+    pacing_key = str(narrative_pacing or "").strip().lower()
+    pacing_rule = ""
+    if pacing_key == "fast_hook":
+        pacing_rule = (
+            "5) 【红果极速强反转节奏（fast_hook）硬要求】：单镜台词严控 <=16 字（超过则拆给正反打两镜，确保对白镜平均 <=3.5s 不拖沓）；"
+            "本场必须包含至少 1 个无人物、无台词（characters=[], dialogue=''）的 2 秒核心道具/证据/物理撞击 ECU 大特写插入镜（如碎裂仿品、紫光防伪码、拍案瞬间），打破双人中景舞台感。"
+        )
+    elif pacing_key == "warm_engaging":
+        pacing_rule = (
+            "5) 【萌系治愈灵动节奏（warm_engaging）】：单镜台词精炼 <=18 字，关键物理爆发（如跃水甩尾）尽量独立成无台词动作特写镜增强张力。"
+        )
+    prop_briefs = [
+        {"prop_id": pr.get("prop_id"), "name": pr.get("name"), "visual_anchor": str(pr.get("visual_anchor") or "")[:48]}
+        for pr in (props or [])[:3] if isinstance(pr, dict) and pr.get("name")
+    ]
+
     sys_p = (
         "你是好莱坞与头部竖屏短剧总导演。任务：把给定的【单场戏】按严格物理时间先后顺序，拆解为 **4–6 个连贯电影分镜**，"
         "输出严格 JSON（禁止 Markdown 包裹）：\n"
         "{\"shots\": [\n"
         "  {\"size\": \"WS或MS或MCU或CU或ECU\", \"angle\": \"eye_level或low或high或over_shoulder\",\n"
         "   \"move\": \"固定或推或摇或跟或移\",\n"
-        "   \"characters\": [\"画面中真实可见的角色真名(0-3人)\"],\n"
+        "   \"characters\": [\"画面中真实可见的角色真名(0-3人，道具/证据插入极特写填空数组[])\"],\n"
         "   \"speaker\": \"本镜台词说话人真名(无台词填空串，有台词时必须包含在characters中)\",\n"
         "   \"dialogue\": \"本镜台词(必须原样复用剧本dialogue_turns，无台词填空串)\",\n"
         "   \"prev_state\": \"承接上一镜结束时的物理画面与道具状态\",\n"
@@ -495,8 +520,9 @@ def _llm_scene_shots(
         "]}\n"
         "铁律：1) 物理因果严格单向推进，绝不可时间倒序或重复演同一动作；"
         "2) 必须把剧本中的每一轮 dialogue_turns 依次分配到对应说话人的正反打镜头中，保证声画人物 100% 匹配；"
-        "3) 景别交替递进（开场建立空间 → 正反打冲突推进 → 情绪反应/悬念特写），严禁连续 3 镜同景别；"
+        "3) 景别交替递进（开场建立空间 → 正反打冲突推进 → 道具/证据极特写 → 情绪反应/悬念特写），严禁连续 3 镜同景别；"
         "4) 全场锁定同一空间与光照方向，严禁擅自改换房间或昼夜。"
+        + ("\n" + pacing_rule if pacing_rule else "")
     )
     usr_p = json.dumps({
         "scene_no": sc_no,
@@ -508,6 +534,8 @@ def _llm_scene_shots(
         "is_flashback": is_flashback,
         "prev_scene_end": prev_scene_end,
         "scene_characters": sc_chars,
+        "hero_props": prop_briefs,
+        "narrative_pacing": pacing_key or "warm_engaging",
         "event": sc.get("event") or "",
         "goal": sc.get("goal") or "",
         "conflict": sc.get("conflict") or "",
@@ -574,7 +602,8 @@ def _llm_scene_shots(
             speaker = _match_in_pool(str(rs.get("speaker") or "").strip(), sc_chars + all_chars) if dialogue else ""
             if dialogue and speaker:
                 sh_chars = [speaker] + [x for x in sh_chars if x != speaker][:2]
-            if not sh_chars and sc_chars:
+            # 允许无台词的 ECU 道具/证据极特写镜保持空人物列表（避免强行塞主角脸破坏道具特写）
+            if not sh_chars and sc_chars and not (size == "ECU" and not dialogue):
                 sh_chars = [sc_chars[0]]
 
             visual_action = str(rs.get("visual_action") or "").strip() or (sc.get("event") or "人物对峙")
@@ -594,7 +623,10 @@ def _llm_scene_shots(
             if is_ep_cliff and size in ("WS", "LS", "MLS", "MS"):
                 size = "CU"
 
-            dur_ms = _estimate_shot_ms(dialogue, is_establishing=(bi == 0), is_climax=(bi == len(capped_shots) - 1))
+            dur_ms = _estimate_shot_ms(
+                dialogue, is_establishing=(bi == 0), is_climax=(bi == len(capped_shots) - 1),
+                narrative_pacing=pacing_key,
+            )
             if is_ep_hook:
                 dur_ms = max(2200, min(3000, dur_ms))
 
@@ -686,6 +718,82 @@ def _llm_scene_shots(
         return None, {}, 0
 
 
+def _enforce_fast_hook_inserts(
+    all_shots: List[Dict[str, Any]],
+    props: Optional[List[Dict[str, Any]]],
+    style_preset: Dict[str, Any],
+    aspect: str = "9:16",
+) -> List[Dict[str, Any]]:
+    """红果 fast_hook 确定性视觉冲击护栏：若整集缺少无台词 ECU 道具/动作极特写插入镜，自动在高潮/反转节点插入 2–3 个 2s 极特写，既打破双人中景舞台感，又自然为 Kling 4.0 提供纯静音物理镜。"""
+    if len(all_shots) < 4:
+        return all_shots
+    existing_ecu = sum(
+        1 for s in all_shots
+        if str(s.get("size") or "").upper() == "ECU" and not str(s.get("dialogue") or "").strip()
+    )
+    need = max(0, 3 - existing_ecu)
+    if need <= 0:
+        return all_shots
+    hero_prop = next((p for p in (props or []) if isinstance(p, dict) and p.get("name")), None)
+    p_name = str(hero_prop.get("name") or "关键证物道具").strip() if hero_prop else "关键证物道具"
+    p_vis = str(hero_prop.get("visual_anchor") or p_name).strip()[:56] if hero_prop else "细节纹理锐利清晰的实体关键道具"
+    p_kin = str(hero_prop.get("kinetic_cue") or "光束扫过表面折射出冷冽高光，镜头急推聚焦核心细节").strip()[:56] if hero_prop else "镜头急推聚焦核心物证细节，光影剧烈变化"
+    p_id = str(hero_prop.get("prop_id") or "") if hero_prop else ""
+
+    # 选最多 `need` 个分散的高潮/反转前插位（按集进度 25% / 55% / 80%）
+    anchors = [int(len(all_shots) * f) for f in (0.25, 0.55, 0.80)][:need]
+    cues = [
+        ("冲击物证极特写：%s 骤然特写，%s，纯实体质感无人物入镜" % (p_name, p_vis), "impact_boom"),
+        ("细节反转极特写：%s，%s，高反差硬光凸显瞬间爆点" % (p_name, p_kin), "riser_drop"),
+        ("悬念定格极特写：%s 局部微距质感，镜头急推压迫感拉满" % p_name, "cliff_sting"),
+    ]
+    out: List[Dict[str, Any]] = []
+    inserted = 0
+    for idx, sh in enumerate(all_shots):
+        out.append(sh)
+        if inserted < need and idx in anchors:
+            cue_txt, sfx = cues[inserted % len(cues)]
+            base_c = dict(sh.get("continuity") or {})
+            ins_prompt = "%s。大特写（ECU），急推运镜，%s，%s，%s。纯物体微距画面、无人脸、无文字。" % (
+                style_preset["prompt_clause"],
+                str(base_c.get("location") or "主场景"),
+                cue_txt,
+                str((base_c.get("lighting_script") or {}).get("prompt_clause") or "高反差戏剧侧光"),
+            )
+            ins_cont = dict(base_c)
+            ins_cont.update({
+                "speaker": "",
+                "dialogue": "",
+                "is_kinetic": True,
+                "is_insert_ecu": True,
+                "matched_props": [p_id] if p_id else list(base_c.get("matched_props") or []),
+                "sfx_cue": sfx,
+                "duration_target_ms": 2000,
+                "transition_in": "hard_cut",
+                "visual_action": cue_txt,
+                "physical_beat": p_kin,
+                "aspect": aspect,
+                "ref_policy": "scene_anchor",
+            })
+            out.append({
+                "shot_no": 0,
+                "scene_no": sh.get("scene_no") or 1,
+                "size": "ECU",
+                "angle": "eye_level",
+                "move": "急推",
+                "duration": 2,
+                "characters": [],
+                "dialogue": "",
+                "prompt": ins_prompt,
+                "status": "待生成",
+                "continuity": ins_cont,
+            })
+            inserted += 1
+    for i, sh in enumerate(out, start=1):
+        sh["shot_no"] = i
+    return out
+
+
 def generate_continuous_storyboard(
     scenes: List[Dict[str, Any]],
     visual_constitution: Optional[Dict[str, Any]] = None,
@@ -694,6 +802,8 @@ def generate_continuous_storyboard(
     locations: Optional[List[Dict[str, Any]]] = None,
     text_adapter: Any = None,
     aspect: str = "9:16",
+    narrative_pacing: str = "",
+    props: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """生成整集高度连续分镜表，返回 (shots, meta)。"""
     vc = visual_constitution or {}
@@ -742,6 +852,8 @@ def generate_continuous_storyboard(
                 all_chars, bibles, preset, text_adapter,
                 aspect=aspect, anti_celebrity=anti_celeb,
                 is_last_scene=is_last,
+                narrative_pacing=narrative_pacing,
+                props=props,
             )
             if sc_shots:
                 llm_scenes += 1
@@ -760,6 +872,9 @@ def generate_continuous_storyboard(
         all_shots.extend(sc_shots)
         if sc_shots:
             prev_scene_end = (sc_shots[-1].get("continuity") or {}).get("end_state") or prev_scene_end
+
+    if str(narrative_pacing or "").strip().lower() == "fast_hook":
+        all_shots = _enforce_fast_hook_inserts(all_shots, props, preset, aspect=aspect)
 
     # 同地点同时段调色锁（E2）：同一 (location_id, day_night) 非闪回镜头统一 grade_preset，消除切场 LUT 跳色
     loc_grade_lock: Dict[Tuple[str, str], str] = {}

@@ -849,10 +849,16 @@ def _resolve_shot_video_cfg(sh, explicit_profile_id=None):
                         "routed": True, "fallback": False,
                         "profile_id": prof["id"], "profile_name": prof["name"], "video_cfg": vid}
     pol = _get_routing_policy("project:%d" % sh.project_id)
+    eff_am = str((sh.continuity or {}).get("audio_mode") or "").strip().lower()
+    if not eff_am:
+        with Session() as _s_am:
+            _p_am = _s_am.get(jobs_db.Project, sh.project_id)
+            eff_am = str(((_p_am.source_meta or {}).get("audio_mode") or "tts_r2v") if _p_am else "tts_r2v").strip().lower()
     shot_dict = {
         "shot_no": sh.shot_no, "size": sh.size, "move": sh.move,
         "characters": sh.characters or [], "dialogue": sh.dialogue or "",
         "prompt": sh.prompt or "", "continuity": sh.continuity or {},
+        "audio_mode": eff_am,
     }
     return sup_route.resolve_video_route(shot_dict, default_vid, pol, profs)
 
@@ -3424,16 +3430,19 @@ def gen_shot_video(shot_id: int, body: dict = None):
             is_wan3_v = _vid_m_low.startswith("wan3")
             is_kling4_v = ("kling-4" in _vid_m_low) or ("kling-v4" in _vid_m_low) or ("kling-video-v4" in _vid_m_low)
             is_seedance25_v = ("seedance" in _vid_m_low)
-            # 按实测配音时长紧贴请求秒数（Wan 3.0 & Kling 4.0: 3..8s；Seedance 2.5: 4..8s；其他: 5..10s），省 Token 且消灭静音空窗
+            # 按实测配音时长紧贴请求秒数（Wan 3.0 & Kling 4.0: 3..8s；Seedance 2.5: 4..8s；其他: 5..10s），省 Token 且消灭静音尾窗串词
+            _pad_s = 0.25 if bool(body.get("tight_duration")) else 0.35
             if is_wan3_v or is_kling4_v:
                 min_d = 3 if is_wan3_v else 4
-                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0 if is_kling4_v else 3.0)
+                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0 if is_kling4_v else 3.0)
                 dur = min(max(int(_math.ceil(tight_sec)), min_d), 8)
             elif is_seedance25_v:
-                tight_sec = (voice_dur_sec + 0.55) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0)
+                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0)
                 dur = min(max(int(_math.ceil(tight_sec)), 4), 8)
             else:
                 dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
+            if bool(body.get("anti_adlib")) and has_dlg_v:
+                prompt = (prompt + "。严格按原台词说完后立即闭嘴保持静默，严禁尾段加词、重复或自言自语。").strip("。")
             aspec_v = _project_aspect_spec(p_row)
             vid_ratio = aspec_v["vid_ratio"]
             submit_payload = {
@@ -7333,6 +7342,67 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
     except Exception:  # noqa: BLE001
         pass
 
+    # 6.6) 闭环自愈红线 R5：烧录字幕前对单镜实听台词做 ASR 听写核验，拦截 Wan 3.0 尾段串词多念（如「这些东西都不认识」），自动收紧秒数+防加词重拍（最多 1 轮，最多修 3 镜）
+    _abort_if_cancelled()
+    try:
+        from film.qc import release_gate as _rg_r5
+        _beat(step="video_qc", message="正在执行红线 R5 语音听写保真核验（防模型尾段串词/漏句）…")
+        with Session() as s:
+            _sh_rows_r5 = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            ).order_by(jobs_db.Shot.shot_no)).all()
+            _r5_inputs = [
+                {
+                    "shot_no": sh.shot_no,
+                    "dialogue": sh.dialogue or "",
+                    "duration": sh.duration or 3,
+                    "video_path": media_cache.local_media_path((sh.continuity or {}).get("video_url") or "") or "",
+                    "voice_path": media_cache.local_media_path((sh.continuity or {}).get("voice_url") or "") or "",
+                    "use_native_audio": bool((sh.continuity or {}).get("use_native_audio")),
+                }
+                for sh in _sh_rows_r5
+            ]
+            _sno_to_id_r5 = {sh.shot_no: sh.id for sh in _sh_rows_r5}
+        r5_res = _rg_r5.check_asr_speech_fidelity(_r5_inputs)
+        if r5_res.get("verdict") == "fail" and r5_res.get("failed_shots"):
+            r5_targets = []
+            for fitem in (r5_res.get("failed_shots") or [])[:3]:
+                sno_i = int(fitem.get("shot_no") or 0)
+                if sno_i in _sno_to_id_r5:
+                    r5_targets.append((_sno_to_id_r5[sno_i], sno_i))
+            if r5_targets:
+                _beat(step="video_qc", message="R5 拦截 %d 镜串词/听写不符（%s），自动收紧秒数防加词重拍中…" % (
+                    len(r5_targets), "、".join("镜%d" % x[1] for x in r5_targets)
+                ))
+                r5_running = []
+                for h_sid, h_sno in r5_targets:
+                    _abort_if_cancelled()
+                    try:
+                        hv = gen_shot_video(h_sid, {
+                            "force": True, "audio_mode": audio_mode,
+                            "tight_duration": True, "anti_adlib": True,
+                        })
+                        if hv.get("status") == "生成中":
+                            r5_running.append((h_sid, h_sno))
+                    except Exception:  # noqa: BLE001
+                        pass
+                r5_deadline = _t.time() + 10 * 60.0
+                while r5_running and _t.time() < r5_deadline:
+                    _abort_if_cancelled()
+                    _t.sleep(6.0)
+                    still_r5 = []
+                    for h_sid, h_sno in r5_running:
+                        try:
+                            hrq = refresh_shot_video(h_sid)
+                            if hrq.get("status") == "生成中":
+                                still_r5.append((h_sid, h_sno))
+                        except Exception:  # noqa: BLE001
+                            still_r5.append((h_sid, h_sno))
+                    r5_running = still_r5
+    except Exception:  # noqa: BLE001
+        pass
+
     # 7) 合成完整 4 轨 MP4 成片 + 自动回写 SubtitleTrack
     _abort_if_cancelled()
     _beat(step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片并同步字幕轨…" % episode_no)
@@ -7597,12 +7667,13 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 scale_clause = (
                     "电影级广角全景大景深构图：前、中、远三层空间纵深开阔大气，环境尺度舒展留白充裕，严禁压缩成狭窄局促角落"
                 )
-                loc_neg = _DEFAULT_NEG_PROMPT + ", 狭窄局促, 空间逼仄"
+                loc_neg = _DEFAULT_NEG_PROMPT + ", 狭窄局促, 空间逼仄, 牌匾文字, 招牌汉字, 墙面文字"
             else:
                 scale_clause = (
-                    "电影级广角室内全景构图：完整展现房间纵深、建筑结构、道具陈设与固定主光方向，留足人物调度空间，严禁贴墙压迫"
+                    "电影级广角室内全景构图：完整展现房间纵深、建筑结构、道具陈设与固定主光方向，留足人物调度空间，严禁贴墙压迫；"
+                    "墙面、牌匾与展台严禁出现任何汉字或英文字母标牌，统一用抽象几何/浮雕纹理装饰（彻底杜绝跨镜文字畸变与 S2 违规）"
                 )
-                loc_neg = _DEFAULT_NEG_PROMPT
+                loc_neg = _DEFAULT_NEG_PROMPT + ", 牌匾文字, 招牌汉字, 墙面文字, 烫金字体, 霓虹字"
             prompt = (
                 "%s。纯空镜建筑与环境定景设定图（无人、无文字、无分格），%s。%s。"
                 "场景：%s。环境陈设：%s。光照与时段：%s，%s/%s。"
@@ -7670,6 +7741,37 @@ def generate_location_anchors(project_id: int, body: dict = None):
     return {"generated": generated, "locations": locs, "real": real_mode}
 
 
+@app.post("/api/dramas/{project_id}/locations/recheck-qc")
+def recheck_location_anchors_qc(project_id: int, body: dict = None):
+    """无需重绘定景图，按当前规范刷新所有已有定景母图的 Tier-1 与 S1–S3 VLM 质检缓存（清除旧版误报缓存）。"""
+    from film.qc import clip_qc as _cqc_loc, vlm_judge as _vlm_loc
+    body = body or {}
+    run_vlm = bool(body.get("run_vlm", True))
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        sm = dict(p.source_meta or {})
+        locs = [dict(x) for x in (sm.get("locations") or []) if isinstance(x, dict)]
+        aspec = _project_aspect_spec(p)
+        loc_expected_aspect = "9:16" if aspec["is_vertical"] else "16:9"
+        text_cfg_loc = _project_model_config(project_id).get("text", {}) if run_vlm else None
+        checked = 0
+        for loc in locs:
+            lp_loc = media_cache.local_media_path(loc.get("image_key") or "")
+            if not lp_loc:
+                continue
+            t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
+            vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if run_vlm else {"verdict": "not_verified"}
+            loc["anchor_qc"] = {"tier1": t1_loc, "vlm": vlm_loc_res}
+            checked += 1
+        sm["locations"] = locs
+        p.source_meta = sm
+        flag_modified(p, "source_meta")
+        s.commit()
+    return {"project_id": project_id, "checked": checked, "locations": locs}
+
+
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/director-storyboard")
 def generate_director_storyboard_ep(project_id: int, episode_no: int, body: dict = None):
     """M4 AI 导演连续分镜引擎：整场物理时间轴一次性生成连贯分镜，自动跑 Pre-Flight Q1–Q6 门禁校验。"""
@@ -7693,6 +7795,8 @@ def generate_director_storyboard_ep(project_id: int, episode_no: int, body: dict
             jobs_db.Character.project_id == project_id)).all()
         char_names = [c.name for c in char_rows if c.name not in ("主角", "配角")]
         locs = (p.source_meta or {}).get("locations") or []
+        proj_props = (p.source_meta or {}).get("props") or []
+        proj_pacing = str(body.get("narrative_pacing") or (p.source_meta or {}).get("narrative_pacing") or "").strip()
         proj_cfg = _project_model_config(project_id)
         text_ad = sup_adapter.make_adapter("text", proj_cfg.get("text", {})) if use_llm else None
         is_short = (p.episode_seconds or 1800) <= 300
@@ -7701,6 +7805,7 @@ def generate_director_storyboard_ep(project_id: int, episode_no: int, body: dict
         new_shots, meta = dir_sb.generate_continuous_storyboard(
             sc.scenes, vc, char_names, bibles, locs,
             text_adapter=text_ad, aspect=aspect,
+            narrative_pacing=proj_pacing, props=proj_props,
         )
         if meta.get("usage", {}).get("total_tokens"):
             _record_usage(s, "text", "director_storyboard", (proj_cfg.get("text") or {}).get("model", ""),

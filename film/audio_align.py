@@ -18,6 +18,68 @@ if not os.environ.get("HF_ENDPOINT"):
 _PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:…—\-—\"'“”‘’（）()【】\[\]《》<>~·]+")
 _MODEL_CACHE: Dict[str, Any] = {}
 
+# Whisper 在静音尾段经典字幕训练集幻觉短语（仅当剧本预期台词中不含这些短语时才剥离，绝不误删真实台词）
+_WHISPER_HALLUCINATION_PHRASES = (
+    "字幕製作曲", "字幕制作曲", "字幕製作", "字幕制作", "中文字幕", "字幕提供", "字幕由",
+    "請訂閱", "请订阅", "请不吝点赞", "請不吝點讚", "点赞订阅", "點讚訂閱",
+    "謝謝觀看", "谢谢观看", "感谢观看", "感謝觀看", "优优独播", "優優獨播",
+    "明鏡與點點", "明镜与点点", "amara.org", "subtitles by", "mbc",
+)
+
+
+def strip_whisper_hallucinations(
+    words: Sequence[Dict[str, Any]],
+    asr_text: str,
+    expected_dialogue: str = "",
+) -> Tuple[List[Dict[str, Any]], str]:
+    """剔除 Whisper 在静音尾段偶发的经典字幕集幻觉词（如「字幕製作曲」「请订阅」），且仅在剧本台词不含该短语时生效。"""
+    exp_norm = normalize_zh_text(expected_dialogue)
+    cleaned_text = str(asr_text or "").strip()
+    active_phrases = [p for p in _WHISPER_HALLUCINATION_PHRASES if normalize_zh_text(p) not in exp_norm]
+    if not active_phrases or not cleaned_text:
+        return list(words or []), cleaned_text
+
+    # 1) 剥离尾段或独立幻觉短语
+    removed_norm_chunks: List[str] = []
+    for ph in active_phrases:
+        ph_norm = normalize_zh_text(ph)
+        if ph_norm and ph_norm in normalize_zh_text(cleaned_text):
+            # 允许短语前后带标点空白，区分大小写不敏感
+            pat = re.compile(r"[\s，。！？；：、,.!?;:]*" + re.escape(ph) + r"[\s，。！？；：、,.!?;:]*", re.IGNORECASE)
+            new_txt = pat.sub("", cleaned_text).strip()
+            if new_txt != cleaned_text:
+                cleaned_text = new_txt
+                removed_norm_chunks.append(ph_norm)
+            else:
+                # 兼容简繁/字间插空格：若归一化末尾正好是该幻觉短语，从尾部裁剪对应字符数
+                if normalize_zh_text(cleaned_text).endswith(ph_norm):
+                    need = len(ph_norm)
+                    idx_cut = len(cleaned_text)
+                    while idx_cut > 0 and need > 0:
+                        idx_cut -= 1
+                        if normalize_zh_text(cleaned_text[idx_cut]):
+                            need -= 1
+                    cleaned_text = cleaned_text[:idx_cut].rstrip(" ，。！？；：、,.!?;:")
+                    removed_norm_chunks.append(ph_norm)
+
+    if not removed_norm_chunks or not words:
+        return list(words or []), cleaned_text
+
+    # 2) 同步从 words 尾部裁剪掉落入被删幻觉短语的词，避免污染 speech_end 时间戳
+    w_list = list(words)
+    target_len = len(normalize_zh_text(cleaned_text))
+    if target_len == 0:
+        return [], ""
+    kept: List[Dict[str, Any]] = []
+    acc = 0
+    for w in w_list:
+        wn = normalize_zh_text(w.get("word") or "")
+        if acc >= target_len:
+            break
+        kept.append(w)
+        acc += len(wn)
+    return kept, cleaned_text
+
 
 def normalize_zh_text(text: str) -> str:
     """去除标点与空白并统一简体小写，用于准确计算台词听写保真率（CER）。"""
@@ -175,6 +237,7 @@ def align_dialogue_audio(
                         "word": wt,
                     })
         asr_text = "".join(texts).strip()
+        words, asr_text = strip_whisper_hallucinations(words, asr_text, expected_dialogue)
     except Exception as e:  # noqa: BLE001
         return {"available": False, "verdict": "not_verified", "reason": "ASR 推理失败：%s" % str(e)[:120]}
 
@@ -268,8 +331,8 @@ def map_clauses_to_asr_words(
         if i > 0:
             c_st = max(c_st, prev_ed + gap)
         if i == len(cls_list) - 1:
-            # 最后一句保留 0.25s 阅读驻留但不越界
-            c_ed = min(max(fallback_end, c_ed + 0.25), c_ed + 0.30)
+            # 最后一句保留 >=0.22s 阅读驻留且绝不早于 fallback_end（由调用方限幅在 out_dur-0.04s 内），彻底杜绝尾帧字幕提前消失
+            c_ed = max(c_ed + 0.22, float(fallback_end))
         if c_ed <= c_st + 0.12:
             c_ed = c_st + 0.12
         out_spans.append((round(max(0.01, c_st), 3), round(c_ed, 3), cl))
