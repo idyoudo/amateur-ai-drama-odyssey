@@ -246,6 +246,7 @@ const ICONS = {
   monitor:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
   logout:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
   eye:'<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+  refresh:'<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
 };
 function ico(name, cls) {
   const p = ICONS[name] || ICONS.box;
@@ -253,10 +254,10 @@ function ico(name, cls) {
     `stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;flex-shrink:0"${cls ? ` class="${cls}"` : ""}>${p}</svg>`;
 }
 
-/* ---------- 外壳（精简 6 项真实核心菜单，清除伪壳与孤岛噪音） ---------- */
+/* ---------- 外壳（核心导航菜单，独立呈现调用日志分析模块） ---------- */
 const NAV = [
   ["制作", [["overview","概览","home"],["projects","项目","film"],["assets","资产库","layers"],["playground","试片台","lab"]]],
-  ["系统", [["models","模型与预算","sliders"],["settings","设置与团队","gear"]]],
+  ["系统", [["models","模型与预算","sliders"],["model-logs","调用日志","pulse"],["settings","设置与团队","gear"]]],
 ];
 function shell(active) {
   let sb = $("#sidebar");
@@ -391,8 +392,8 @@ function openLearnMenu() {
   modal.querySelector("#lm_help").onclick = () => { closeSelf(); openHelp(); };
 }
 /* E1：hash 深链（#/project/12/M4%20%E5%88%86%E9%95%9C），刷新/分享/前进后退不丢视图 */
-const ROUTE_NAMES = new Set(["guide", "overview", "projects", "project", "new-project", "hits", "hit-analyze", "assets", "subtitles", "templates", "playground", "distribution", "reviews", "settlements", "marketing", "jobs", "tools", "team", "models", "model-add", "model-guide", "academy", "videos", "help", "settings"]);
-const SKELETON_ROUTES = new Set(["overview", "projects", "project", "new-project", "hits", "hit-analyze", "assets", "subtitles", "templates", "playground", "distribution", "reviews", "settlements", "marketing", "jobs", "team", "models"]);
+const ROUTE_NAMES = new Set(["guide", "overview", "projects", "project", "new-project", "hits", "hit-analyze", "assets", "subtitles", "templates", "playground", "distribution", "reviews", "settlements", "marketing", "jobs", "tools", "team", "models", "model-logs", "model-add", "model-guide", "academy", "videos", "help", "settings"]);
+const SKELETON_ROUTES = new Set(["overview", "projects", "project", "new-project", "hits", "hit-analyze", "assets", "subtitles", "templates", "playground", "distribution", "reviews", "settlements", "marketing", "jobs", "team", "models", "model-logs"]);
 let _settingHash = false;
 function hashFor(name, param, stage) {
   if (name === "project") return "#/project/" + encodeURIComponent(param) + (stage ? "/" + encodeURIComponent(stage) : "");
@@ -477,6 +478,7 @@ async function routeView(name, param) {
   if (name === "tools") return viewTools();
   if (name === "team") return viewTeam();
   if (name === "models") return viewModels();
+  if (name === "model-logs") return viewModelLogs();
   if (name === "model-add") return viewModelAdd(param);
   if (name === "model-guide") return viewModelGuide();
   if (name === "academy") return viewAcademy();
@@ -3353,13 +3355,95 @@ async function renderCost() {
       <div id="costprev"><button class="btn ghost sm" onclick="costPreview()">预估本项目生成成本（C6 确认闸）</button></div>
     </details>
 
-    <h2 style="font-size:var(--fs-table);margin-top:20px">大模型接口调用日志与多维分析 <span class="hint">按起止时间、日期、项目 ID 与受控关键结果摘要自动记录</span></h2>
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:20px;margin-bottom:8px">
+      <h2 style="font-size:var(--fs-table);margin:0">大模型接口调用日志与多维分析 <span class="hint">按起止时间、日期、项目 ID 与受控关键结果摘要自动记录</span></h2>
+      <button class="btn ghost sm" onclick="openStandaloneModelLogs(${CUR.id})">打开独立调用日志模块 →</button>
+    </div>
     <div id="proj_model_logs_panel"><div class="muted" style="font-size:var(--fs-sm)">正在加载本项目调用日志分析…</div></div>`;
   loadModelLogsPanel("proj_model_logs_panel", { projectId: CUR.id });
 }
 
-/* ---------- 大模型接口调用日志分析面板（项目内 + 全站复用） ---------- */
+/* ---------- 独立大模型调用日志模块（侧栏一级入口 #/model-logs） ---------- */
+let _MLOG_INITIAL_PROJECT = "";
+function openStandaloneModelLogs(projectId) {
+  _MLOG_INITIAL_PROJECT = projectId != null && projectId !== "" ? String(projectId) : "";
+  go("model-logs");
+}
+async function viewModelLogs() {
+  window._CURRENT_VIEW = "model-logs";
+  let projects = [];
+  try {
+    const res = await api("/api/dramas?fields=brief");
+    projects = Array.isArray(res) ? res : ((res && res.items) || []);
+  } catch (e) { projects = []; }
+  const initPid = _MLOG_INITIAL_PROJECT || "";
+  _MLOG_INITIAL_PROJECT = "";
+  setMain({
+    title: "调用日志",
+    top: `<div class="right">
+      <button class="btn ghost sm" onclick="loadModelLogsPanel('standalone_model_logs_panel',{preserveState:true})">${ico("refresh")} 刷新</button>
+      <button class="btn sm" onclick="exportModelLogsCsv('standalone_model_logs_panel')">导出 CSV</button>
+    </div>`,
+    body: `<div style="margin-bottom:16px">
+      <div class="muted" style="font-size:var(--fs-sm)">全站大模型接口调用可观测中心：记录每次文本、视觉审片、出图、视频、配音、配乐与口型接口的起止时间、日期、项目归因、耗时与受控关键结果摘要（严控体积，不存音视频原文件）。</div>
+    </div>
+    <div id="standalone_model_logs_panel"><div class="card empty"><div class="muted">正在加载全站调用日志分析…</div></div></div>`,
+  }, true);
+  loadModelLogsPanel("standalone_model_logs_panel", {
+    standalone: true,
+    projects,
+    initialProjectId: initPid,
+    limit: 50,
+  });
+}
+
+/* ---------- 大模型接口调用日志分析面板（独立模块 + 项目内 + 模型页共用） ---------- */
 const _MLOG_STATE = {};
+function _mlogLocalDateStr(offsetDays) {
+  const d = new Date(Date.now() + Number(offsetDays || 0) * 86400000);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function setModelLogsQuickRange(targetId, preset) {
+  const st = _MLOG_STATE[targetId] || {};
+  if (preset === "today") {
+    const t = _mlogLocalDateStr(0);
+    st.dateFrom = t; st.dateTo = t;
+  } else if (preset === "7d") {
+    st.dateFrom = _mlogLocalDateStr(-6); st.dateTo = _mlogLocalDateStr(0);
+  } else if (preset === "30d") {
+    st.dateFrom = _mlogLocalDateStr(-29); st.dateTo = _mlogLocalDateStr(0);
+  } else {
+    st.dateFrom = ""; st.dateTo = "";
+  }
+  st.quickRange = preset;
+  st.offset = 0;
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
+function resetModelLogsFilter(targetId) {
+  const st = _MLOG_STATE[targetId] || {};
+  if (st.fixedProjectId == null) st.projectId = "";
+  st.dateFrom = ""; st.dateTo = ""; st.kind = ""; st.status = ""; st.model = "";
+  st.quickRange = "all"; st.offset = 0;
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
+function drillModelLogsProject(targetId, projectId) {
+  const st = _MLOG_STATE[targetId] || {};
+  if (st.fixedProjectId != null) return;
+  st.projectId = projectId != null ? String(projectId) : "";
+  st.tab = "logs";
+  st.offset = 0;
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true });
+}
+function switchModelLogsTab(targetId, tabName) {
+  const st = _MLOG_STATE[targetId] || {};
+  st.tab = tabName || "logs";
+  _MLOG_STATE[targetId] = st;
+  loadModelLogsPanel(targetId, { preserveState: true, reuseData: true });
+}
 function _mlogStatusPill(st) {
   const s = String(st || "");
   if (s === "success") return `<span class="pill ok">成功</span>`;
@@ -3465,30 +3549,39 @@ async function loadModelLogsPanel(targetId, opts) {
   if (!opts.preserveState) {
     const prevSeq = (_MLOG_STATE[targetId] && _MLOG_STATE[targetId].reqSeq) || 0;
     _MLOG_STATE[targetId] = {
+      standalone: !!opts.standalone,
+      projects: Array.isArray(opts.projects) ? opts.projects : [],
       fixedProjectId: opts.projectId != null ? opts.projectId : null,
-      projectId: opts.projectId != null ? String(opts.projectId) : "",
-      dateFrom: "", dateTo: "", kind: "", status: "", model: "", offset: 0, limit: 30,
+      projectId: opts.projectId != null ? String(opts.projectId) : String(opts.initialProjectId || ""),
+      dateFrom: "", dateTo: "", kind: "", status: "", model: "",
+      quickRange: "all", tab: "logs",
+      offset: 0, limit: Number(opts.limit || 30),
       reqSeq: prevSeq,
+      lastAn: null, lastLs: null,
     };
   }
   const st = _MLOG_STATE[targetId];
-  st.reqSeq = (st.reqSeq || 0) + 1;
-  const mySeq = st.reqSeq;
-  const qsAn = _mlogQueryParams(targetId);
-  const qsLs = _mlogQueryParams(targetId, { limit: st.limit || 30, offset: st.offset || 0 });
-  const anUrl = "/api/model-logs/analytics" + (qsAn ? "?" + qsAn : "");
-  const lsUrl = "/api/model-logs" + (qsLs ? "?" + qsLs : "");
-  let an, ls;
-  try {
-    _apiCache.delete(anUrl);
-    _apiCache.delete(lsUrl);
-    [an, ls] = await Promise.all([api(anUrl), api(lsUrl)]);
-  } catch (e) {
+  let an = st.lastAn, ls = st.lastLs;
+  if (!(opts.reuseData && an && ls)) {
+    st.reqSeq = (st.reqSeq || 0) + 1;
+    const mySeq = st.reqSeq;
+    const qsAn = _mlogQueryParams(targetId);
+    const qsLs = _mlogQueryParams(targetId, { limit: st.limit || 30, offset: st.offset || 0 });
+    const anUrl = "/api/model-logs/analytics" + (qsAn ? "?" + qsAn : "");
+    const lsUrl = "/api/model-logs" + (qsLs ? "?" + qsLs : "");
+    try {
+      _apiCache.delete(anUrl);
+      _apiCache.delete(lsUrl);
+      [an, ls] = await Promise.all([api(anUrl), api(lsUrl)]);
+    } catch (e) {
+      if ((_MLOG_STATE[targetId] || {}).reqSeq !== mySeq) return;
+      box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">调用日志加载失败：${esc(e.message)}</div>`;
+      return;
+    }
     if ((_MLOG_STATE[targetId] || {}).reqSeq !== mySeq) return;
-    box.innerHTML = `<div class="muted" style="font-size:var(--fs-sm)">调用日志加载失败：${esc(e.message)}</div>`;
-    return;
+    st.lastAn = an;
+    st.lastLs = ls;
   }
-  if ((_MLOG_STATE[targetId] || {}).reqSeq !== mySeq) return;
   const ov = (an && an.overview) || {};
   const byDate = (an && an.by_date) || [];
   const byModel = (an && an.by_model) || [];
@@ -3500,37 +3593,56 @@ async function loadModelLogsPanel(targetId, opts) {
   const off = Number(st.offset || 0);
   const lim = Number(st.limit || 30);
   const isGlobal = st.fixedProjectId == null;
+  const isStandalone = !!st.standalone;
 
-  const filterBar = `<div class="card" style="padding:12px 14px;margin-bottom:12px">
+  const projectPickerHtml = !isGlobal ? "" : (
+    (st.projects && st.projects.length)
+      ? `<select data-mlf="project_id" onchange="applyModelLogsFilter('${esc(targetId)}')" style="min-width:170px;max-width:240px;padding:6px 10px;font-size:var(--fs-sm)">
+          <option value="">全部项目</option>
+          ${st.projects.map(p => `<option value="${p.id}" ${String(st.projectId) === String(p.id) ? "selected" : ""}>#${p.id} ${esc(p.title || "未命名项目")}</option>`).join("")}
+        </select>`
+      : `<input data-mlf="project_id" type="number" min="1" placeholder="项目 ID" value="${esc(st.projectId)}" style="width:96px;padding:5px 8px;font-size:var(--fs-sm)">`
+  );
+
+  const quickRangeBar = isStandalone ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+    <span class="muted" style="font-size:var(--fs-meta);margin-right:2px">快捷时间：</span>
+    ${[["all","全部"],["today","今天"],["7d","近 7 天"],["30d","近 30 天"]].map(([k, lbl]) =>
+      `<button type="button" class="btn ${st.quickRange === k ? "acc" : "ghost"} sm" onclick="setModelLogsQuickRange('${esc(targetId)}','${k}')">${lbl}</button>`
+    ).join("")}
+    ${st.projectId ? `<span class="pill ok" style="margin-left:8px">当前已筛选项目 #${esc(st.projectId)}</span>` : ""}
+    ${(st.projectId || st.dateFrom || st.dateTo || st.kind || st.status || st.model)
+      ? `<button type="button" class="btn ghost sm" style="margin-left:auto" onclick="resetModelLogsFilter('${esc(targetId)}')">重置筛选</button>` : ""}
+  </div>` : "";
+
+  const filterBar = `<div class="card" style="padding:${isStandalone ? "14px 16px" : "12px 14px"};margin-bottom:${isStandalone ? "16px" : "12px"}">
+    ${quickRangeBar}
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      ${isGlobal ? `<input data-mlf="project_id" type="number" min="1" placeholder="项目 ID" value="${esc(st.projectId)}" style="width:96px;padding:5px 8px;font-size:var(--fs-sm)">` : ""}
-      <input data-mlf="date_from" type="date" value="${esc(st.dateFrom)}" title="开始日期" style="width:136px;padding:5px 8px;font-size:var(--fs-sm)">
+      ${projectPickerHtml}
+      <input data-mlf="date_from" type="date" value="${esc(st.dateFrom)}" title="开始日期" style="width:138px;padding:5px 8px;font-size:var(--fs-sm)">
       <span class="muted" style="font-size:var(--fs-meta)">至</span>
-      <input data-mlf="date_to" type="date" value="${esc(st.dateTo)}" title="结束日期" style="width:136px;padding:5px 8px;font-size:var(--fs-sm)">
-      <select data-mlf="kind" style="width:110px;padding:5px 8px;font-size:var(--fs-sm)">
+      <input data-mlf="date_to" type="date" value="${esc(st.dateTo)}" title="结束日期" style="width:138px;padding:5px 8px;font-size:var(--fs-sm)">
+      <select data-mlf="kind" style="width:116px;padding:5px 8px;font-size:var(--fs-sm)">
         <option value="">全部类型</option>
         ${["text","vlm","image","video","tts","music","lipsync"].map(k => `<option value="${k}" ${st.kind === k ? "selected" : ""}>${k}</option>`).join("")}
       </select>
-      <select data-mlf="status" style="width:104px;padding:5px 8px;font-size:var(--fs-sm)">
+      <select data-mlf="status" style="width:108px;padding:5px 8px;font-size:var(--fs-sm)">
         <option value="">全部结果</option>
         ${[["success","成功"],["submitted","已提交"],["failed","失败"],["timeout","超时"]].map(([k, lbl]) => `<option value="${k}" ${st.status === k ? "selected" : ""}>${lbl}</option>`).join("")}
       </select>
-      <input data-mlf="model" type="text" placeholder="按模型名筛选…" value="${esc(st.model)}" style="width:160px;padding:5px 8px;font-size:var(--fs-sm)">
+      <input data-mlf="model" type="text" placeholder="按模型名筛选…" value="${esc(st.model)}" style="width:170px;padding:5px 8px;font-size:var(--fs-sm)">
       <button class="btn sm" onclick="applyModelLogsFilter('${esc(targetId)}')">查询分析</button>
-      <button class="btn ghost sm" style="margin-left:auto" onclick="exportModelLogsCsv('${esc(targetId)}')">导出 CSV</button>
+      ${!isStandalone ? `<button class="btn ghost sm" style="margin-left:auto" onclick="exportModelLogsCsv('${esc(targetId)}')">导出 CSV</button>` : ""}
     </div>
   </div>`;
 
-  const ovStrip = `<div class="stats" style="margin-bottom:12px">
+  const ovStrip = `<div class="stats" style="margin-bottom:${isStandalone ? "18px" : "12px"}">
     <div class="stat"><div class="k">${ov.total_calls || 0}</div><div class="l">总调用次数（成功 ${ov.success_calls || 0} · 提交 ${ov.submitted_calls || 0} · 异常 ${ov.error_calls || 0}）</div></div>
     <div class="stat"><div class="k">${ov.success_rate_pct != null ? ov.success_rate_pct : 0}%</div><div class="l">接口成功率（失败 ${ov.failed_calls || 0} · 超时 ${ov.timeout_calls || 0}）</div></div>
     <div class="stat"><div class="k">${_mlogFmtDur(ov.avg_duration_ms || 0)}</div><div class="l">平均耗时（P95 ${_mlogFmtDur(ov.p95_duration_ms || 0)} · 最长 ${_mlogFmtDur(ov.max_duration_ms || 0)}）</div></div>
     <div class="stat"><div class="k">${fmtTokens(ov.total_tokens || 0)}</div><div class="l">Token（缓命中 ${ov.cache_hit_rate_pct || 0}%）· ${ov.image_count || 0} 图 · ${ov.video_seconds || 0}s 视频${ov.audio_chars ? ` · ${ov.audio_chars} 字配音` : ""}</div></div>
   </div>`;
 
-  const byModelHtml = byModel.length ? `<details class="meta-fold" open style="margin-bottom:10px">
-    <summary><b>按模型 / 厂商维度分析</b><span>${byModel.length} 个模型</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
-    <div class="table-scroll" style="margin-top:8px"><table>
+  const modelTable = byModel.length ? `<div class="table-scroll"><table>
       <thead><tr><th>模型</th><th>厂商 / 类型</th><th>调用数</th><th>成功率</th><th>平均 / 最长耗时</th><th>Token / 媒体产出</th></tr></thead><tbody>
       ${byModel.map(m => `<tr>
         <td><code>${esc(m.model)}</code></td>
@@ -3540,11 +3652,9 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="num">${_mlogFmtDur(m.avg_duration_ms)} / ${_mlogFmtDur(m.max_duration_ms)}</td>
         <td>${m.total_tokens ? fmtTokens(m.total_tokens) + " tok " : ""}${m.image_count ? m.image_count + " 张 " : ""}${m.video_seconds ? m.video_seconds + "s " : ""}${m.audio_chars ? m.audio_chars + " 字" : ""}${(!m.total_tokens && !m.image_count && !m.video_seconds && !m.audio_chars) ? "—" : ""}</td>
       </tr>`).join("")}
-      </tbody></table></div></details>` : "";
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">暂无按模型维度的调用记录。</div>`;
 
-  const byDateHtml = byDate.length ? `<details class="meta-fold" style="margin-bottom:10px">
-    <summary><b>按日期趋势分析</b><span>${byDate.length} 天</span><span style="margin-left:auto">展开 ▾</span></summary>
-    <div class="table-scroll" style="margin-top:8px"><table>
+  const dateTable = byDate.length ? `<div class="table-scroll"><table>
       <thead><tr><th>日期</th><th>调用次数</th><th>成功率</th><th>异常数</th><th>平均耗时</th><th>Token / 媒体</th></tr></thead><tbody>
       ${byDate.map(d => `<tr>
         <td><b>${esc(d.call_date)}</b></td><td class="num">${d.calls}</td><td class="num">${d.success_rate_pct}%</td>
@@ -3552,11 +3662,9 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="num">${_mlogFmtDur(d.avg_duration_ms)}</td>
         <td>${d.total_tokens ? fmtTokens(d.total_tokens) + " tok " : ""}${d.image_count ? d.image_count + " 张 " : ""}${d.video_seconds ? d.video_seconds + "s " : ""}${d.audio_chars ? d.audio_chars + " 字" : ""}${(!d.total_tokens && !d.image_count && !d.video_seconds && !d.audio_chars) ? "—" : ""}</td>
       </tr>`).join("")}
-      </tbody></table></div></details>` : "";
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">暂无按日期维度的调用记录。</div>`;
 
-  const byActionHtml = byAction.length ? `<details class="meta-fold" style="margin-bottom:10px">
-    <summary><b>按业务环节分析</b><span>${byAction.length} 个环节</span><span style="margin-left:auto">展开 ▾</span></summary>
-    <div class="table-scroll" style="margin-top:8px"><table>
+  const actionTable = byAction.length ? `<div class="table-scroll"><table>
       <thead><tr><th>业务环节</th><th>类型</th><th>调用次数</th><th>异常数</th><th>平均 / 最长耗时</th><th>产出 / Token</th></tr></thead><tbody>
       ${byAction.map(a => `<tr>
         <td><code>${esc(a.action)}</code></td><td><span class="pill" style="font-size:var(--fs-micro)">${esc(a.kind)}</span></td>
@@ -3564,12 +3672,10 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="num">${_mlogFmtDur(a.avg_duration_ms)} / ${_mlogFmtDur(a.max_duration_ms)}</td>
         <td>${a.total_tokens ? fmtTokens(a.total_tokens) + " tok " : ""}${a.image_count ? a.image_count + " 张 " : ""}${a.video_seconds ? a.video_seconds + "s" : ""}${(!a.total_tokens && !a.image_count && !a.video_seconds) ? "—" : ""}</td>
       </tr>`).join("")}
-      </tbody></table></div></details>` : "";
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">暂无按业务环节的调用记录。</div>`;
 
-  const byProjectHtml = (isGlobal && byProject.length) ? `<details class="meta-fold" open style="margin-bottom:10px">
-    <summary><b>按项目分布分析</b><span>${byProject.length} 个项目</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
-    <div class="table-scroll" style="margin-top:8px"><table>
-      <thead><tr><th>项目 ID</th><th>项目名称</th><th>调用次数</th><th>成功率</th><th>累计耗时</th><th>Token / 媒体</th><th>最近调用</th></tr></thead><tbody>
+  const projectTable = byProject.length ? `<div class="table-scroll"><table>
+      <thead><tr><th>项目 ID</th><th>项目名称</th><th>调用次数</th><th>成功率</th><th>累计耗时</th><th>Token / 媒体</th><th>最近调用</th>${isStandalone ? "<th>操作</th>" : ""}</tr></thead><tbody>
       ${byProject.map(p => `<tr>
         <td class="num">${p.project_id != null ? "#" + p.project_id : "—"}</td>
         <td><b>${esc(p.project_title)}</b></td>
@@ -3578,34 +3684,33 @@ async function loadModelLogsPanel(targetId, opts) {
         <td class="num">${_mlogFmtDur(p.total_duration_ms)}</td>
         <td>${p.total_tokens ? fmtTokens(p.total_tokens) + " tok " : ""}${p.image_count ? p.image_count + " 张 " : ""}${p.video_seconds ? p.video_seconds + "s " : ""}${p.audio_chars ? p.audio_chars + " 字" : ""}${(!p.total_tokens && !p.image_count && !p.video_seconds && !p.audio_chars) ? "—" : ""}</td>
         <td class="muted">${fmtTime(p.last_call_at)}</td>
+        ${isStandalone ? `<td>${p.project_id != null ? `<button class="btn ghost sm" onclick="drillModelLogsProject('${esc(targetId)}', ${p.project_id})">只看此项目</button>` : `<span class="muted" style="font-size:var(--fs-micro)">全局</span>`}</td>` : ""}
       </tr>`).join("")}
-      </tbody></table></div></details>` : "";
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">暂无按项目维度的调用记录。</div>`;
 
-  const errsHtml = errs.length ? `<details class="meta-fold" style="margin-bottom:10px">
-    <summary><b style="color:var(--bad)">最近失败与超时记录</b><span>${errs.length} 条</span><span style="margin-left:auto">展开 ▾</span></summary>
-    <div class="table-scroll" style="margin-top:8px"><table>
+  const errsTable = errs.length ? `<div class="table-scroll"><table>
       <thead><tr><th>日期 / 时间</th>${isGlobal ? "<th>项目</th>" : ""}<th>模型 / 环节</th><th>状态</th><th>错误码与摘要</th></tr></thead><tbody>
       ${errs.map(e => `<tr>
-        <td class="muted">${esc(e.call_date)} ${_mlogFmtHms(e.started_at)}</td>
+        <td class="muted" style="white-space:nowrap">${esc(e.call_date)} ${_mlogFmtHms(e.started_at)}</td>
         ${isGlobal ? `<td class="num">${e.project_id != null ? "#" + e.project_id : "—"}</td>` : ""}
         <td><code>${esc(e.model)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(e.action)} · ${_mlogFmtDur(e.duration_ms)}</div></td>
         <td>${_mlogStatusPill(e.status)}${e.http_status ? ` <span class="muted" style="font-size:var(--fs-micro)">${e.http_status}</span>` : ""}</td>
         <td style="color:var(--bad);font-size:var(--fs-sm)">${esc((e.error_code ? "[" + e.error_code + "] " : "") + (e.error_message || ""))}</td>
       </tr>`).join("")}
-      </tbody></table></div></details>` : "";
+      </tbody></table></div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:12px 0">当前筛选条件下无失败或超时记录。</div>`;
 
-  const listHtml = `<details class="meta-fold" ${items.length ? "open" : ""}>
-    <summary><b>调用日志明细</b><span>共 ${total} 条（当前 ${items.length ? (off + 1) + "-" + (off + items.length) : 0}）</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
-    ${items.length ? `<div class="table-scroll" style="margin-top:8px"><table>
-      <thead><tr><th>日期 / 起止时间</th><th>耗时</th>${isGlobal ? "<th>项目 ID</th>" : ""}<th>环节 / 类型</th><th>模型 / 厂商</th><th>结果</th><th>关键信息摘要</th></tr></thead><tbody>
+  const logsTable = items.length ? `<div class="table-scroll"><table>
+      <thead><tr><th>日期 / 起止时间</th><th>耗时</th>${isGlobal ? "<th>项目</th>" : ""}<th>环节 / 类型</th><th>模型 / 厂商</th><th>结果</th><th>关键信息摘要</th></tr></thead><tbody>
       ${items.map(r => `<tr>
         <td class="muted" style="white-space:nowrap"><b>${esc(r.call_date)}</b><div style="font-size:var(--fs-micro)">${_mlogFmtHms(r.started_at)} → ${_mlogFmtHms(r.ended_at)}</div></td>
         <td class="num" style="white-space:nowrap">${_mlogFmtDur(r.duration_ms)}</td>
-        ${isGlobal ? `<td class="num">${r.project_id != null ? "#" + r.project_id : "—"}</td>` : ""}
+        ${isGlobal ? `<td style="white-space:nowrap">${r.project_id != null
+          ? `<button type="button" class="linkbtn" style="font-size:var(--fs-sm)" onclick="drillModelLogsProject('${esc(targetId)}', ${r.project_id})">#${r.project_id}</button><div class="muted" style="font-size:var(--fs-micro);max-width:120px;overflow:hidden;text-overflow:ellipsis">${esc(r.project_title || "")}</div>`
+          : `<span class="muted">—</span>`}</td>` : ""}
         <td><code>${esc(r.action || r.operation)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.kind)}/${esc(r.operation)}${r.episode_id ? " · E" + r.episode_id : ""}${r.shot_id ? " · S" + r.shot_id : ""}</div></td>
         <td><code>${esc(r.model)}</code><div class="muted" style="font-size:var(--fs-micro)">${esc(r.vendor)}</div></td>
         <td>${_mlogStatusPill(r.status)}</td>
-        <td style="font-size:var(--fs-sm);max-width:340px">
+        <td style="font-size:var(--fs-sm);max-width:${isStandalone ? "420px" : "340px"}">
           <div>${_mlogBriefResult(r)}</div>
           <details style="margin-top:4px"><summary class="muted" style="font-size:var(--fs-micro);cursor:pointer">查看结构化摘要 JSON</summary>
             <pre style="margin:4px 0 0;padding:6px 8px;background:var(--surface-2);border-radius:var(--radius);font-size:var(--fs-micro);white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto">${esc(JSON.stringify({ request: r.request_summary || {}, result: r.result_summary || {} }, null, 2))}</pre>
@@ -3613,10 +3718,63 @@ async function loadModelLogsPanel(targetId, opts) {
         </td>
       </tr>`).join("")}
       </tbody></table></div>
-      <div style="display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px">
-        ${off > 0 ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${Math.max(0, off - lim)})">上一页</button>` : ""}
-        ${off + items.length < total ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${off + lim})">下一页</button>` : ""}
-      </div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:10px 0">暂无符合条件的大模型调用日志（触发真实文本/出图/视频/配音/VLM 审片接口后将自动落库）。</div>`}
+      <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px">
+        <span class="muted" style="font-size:var(--fs-meta)">共 ${total} 条记录 · 当前显示第 ${off + 1}–${off + items.length} 条</span>
+        <div style="display:flex;gap:8px">
+          ${off > 0 ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${Math.max(0, off - lim)})">上一页</button>` : ""}
+          ${off + items.length < total ? `<button class="btn ghost sm" onclick="pageModelLogs('${esc(targetId)}', ${off + lim})">下一页</button>` : ""}
+        </div>
+      </div>` : `<div class="muted" style="font-size:var(--fs-sm);padding:16px 0">暂无符合条件的大模型调用日志（触发真实文本 / 视觉审片 / 出图 / 视频 / 配音接口后将自动落库）。</div>`;
+
+  if (isStandalone) {
+    const curTab = st.tab || "logs";
+    const tabs = [
+      ["logs", `调用明细 (${total})`],
+      ["projects", `按项目 (${byProject.length})`],
+      ["models", `按模型 (${byModel.length})`],
+      ["dates", `按日期 (${byDate.length})`],
+      ["actions", `按环节 (${byAction.length})`],
+      ["errors", `异常排查 (${errs.length})`],
+    ];
+    const tabBar = `<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px">
+      <div class="seg">${tabs.map(([k, lbl]) =>
+        `<button type="button" class="seg-item ${curTab === k ? "on" : ""}" onclick="switchModelLogsTab('${esc(targetId)}','${k}')">${lbl}</button>`
+      ).join("")}</div>
+      ${ov.last_call_at ? `<span class="muted" style="font-size:var(--fs-meta)">最近一次调用：${fmtTime(ov.last_call_at)}</span>` : ""}
+    </div>`;
+    let tabBody = logsTable;
+    if (curTab === "projects") tabBody = projectTable;
+    else if (curTab === "models") tabBody = modelTable;
+    else if (curTab === "dates") tabBody = dateTable;
+    else if (curTab === "actions") tabBody = actionTable;
+    else if (curTab === "errors") tabBody = errsTable;
+    box.innerHTML = `${filterBar}${ovStrip}${tabBar}<div class="card" style="padding:16px 18px">${tabBody}</div>`;
+    return;
+  }
+
+  const byModelHtml = byModel.length ? `<details class="meta-fold" open style="margin-bottom:10px">
+    <summary><b>按模型 / 厂商维度分析</b><span>${byModel.length} 个模型</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    <div style="margin-top:8px">${modelTable}</div></details>` : "";
+
+  const byDateHtml = byDate.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b>按日期趋势分析</b><span>${byDate.length} 天</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div style="margin-top:8px">${dateTable}</div></details>` : "";
+
+  const byActionHtml = byAction.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b>按业务环节分析</b><span>${byAction.length} 个环节</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div style="margin-top:8px">${actionTable}</div></details>` : "";
+
+  const byProjectHtml = (isGlobal && byProject.length) ? `<details class="meta-fold" open style="margin-bottom:10px">
+    <summary><b>按项目分布分析</b><span>${byProject.length} 个项目</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    <div style="margin-top:8px">${projectTable}</div></details>` : "";
+
+  const errsHtml = errs.length ? `<details class="meta-fold" style="margin-bottom:10px">
+    <summary><b style="color:var(--bad)">最近失败与超时记录</b><span>${errs.length} 条</span><span style="margin-left:auto">展开 ▾</span></summary>
+    <div style="margin-top:8px">${errsTable}</div></details>` : "";
+
+  const listHtml = `<details class="meta-fold" ${items.length ? "open" : ""}>
+    <summary><b>调用日志明细</b><span>共 ${total} 条（当前 ${items.length ? (off + 1) + "-" + (off + items.length) : 0}）</span><span style="margin-left:auto">展开/收起 ▾</span></summary>
+    <div style="margin-top:8px">${logsTable}</div>
   </details>`;
 
   box.innerHTML = `${filterBar}${ovStrip}${byProjectHtml}${byModelHtml}${byDateHtml}${byActionHtml}${errsHtml}${listHtml}`;
@@ -7743,8 +7901,9 @@ function renderModels() {
       <div style="padding-top:10px">${usageStrip}</div>
     </details>
     <details class="meta-fold" style="margin-bottom:12px" ontoggle="if(this.open && !this.dataset.loaded){this.dataset.loaded='1';loadModelLogsPanel('global_model_logs_panel',{});}">
-      <summary><b>全站大模型调用日志分析（按项目 / 日期 / 模型 / 异常）</b><span style="margin-left:auto;font-size:var(--fs-meta)">展开分析与 CSV 导出 ▾</span></summary>
-      <div id="global_model_logs_panel" style="padding-top:10px"><div class="muted" style="font-size:var(--fs-sm)">点击展开加载全站调用日志分析…</div></div>
+      <summary><b>全站大模型调用日志分析（按项目 / 日期 / 模型 / 异常）</b><span style="margin-left:auto;font-size:var(--fs-meta)">展开分析 · 也可走左侧「调用日志」独立模块 ▾</span></summary>
+      <div style="display:flex;justify-content:flex-end;padding-top:10px;margin-bottom:8px"><button class="btn ghost sm" onclick="openStandaloneModelLogs('')">打开独立调用日志模块 →</button></div>
+      <div id="global_model_logs_panel"><div class="muted" style="font-size:var(--fs-sm)">点击展开加载全站调用日志分析…</div></div>
     </details>
     <details class="meta-fold" style="margin-bottom:12px" ${profiles.length ? "" : "open"}>
       <summary><b>高级：按单类独立覆盖（一般无需展开）</b><span style="margin-left:auto;font-size:var(--fs-meta)">核心 ${coreCount}/3 · 进阶 ${optCount}/3 ▾</span></summary>
