@@ -174,7 +174,7 @@ def _subtitle_roi_pixel_count(img_path: str, is_vertical: bool = True) -> int:
     roi = arr[y0:y1, x0:x1]
     if roi.size == 0 or roi.shape[0] < 4 or roi.shape[1] < 4:
         return 0
-    white_mask = (roi[:, :, 0] > 235) & (roi[:, :, 1] > 230) & (roi[:, :, 2] > 180)
+    white_mask = (roi[:, :, 0] > 230) & (roi[:, :, 1] > 220) & (roi[:, :, 2] > 155)
     white_px = int(np.sum(white_mask))
     if white_px == 0:
         return 0

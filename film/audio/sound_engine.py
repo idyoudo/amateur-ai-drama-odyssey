@@ -159,10 +159,13 @@ def _load_stem_wav(path, sr=48000):
 
 def _write_stereo_wav(path, left, right, sr=48000):
     n = min(len(left), len(right))
-    stereo = np.column_stack([
-        np.tanh(left[:n] * 1.05) * 0.94,
-        np.tanh(right[:n] * 1.05) * 0.94,
-    ])
+    stereo = np.nan_to_num(
+        np.column_stack([
+            np.tanh(left[:n] * 1.05) * 0.94,
+            np.tanh(right[:n] * 1.05) * 0.94,
+        ]),
+        nan=0.0, posinf=0.98, neginf=-0.98,
+    )
     pcm = (np.clip(stereo, -0.98, 0.98) * 32767.0).astype("<i2")
     with wave.open(path, "wb") as wf:
         wf.setnchannels(2)
@@ -517,7 +520,7 @@ def _build_sfx_sample(cue, rng, sr=48000):
     if c == "whoosh_cut":
         n = int(sr * 0.36)
         t = np.arange(n, dtype=np.float32) / float(sr)
-        env = np.sin(np.pi * t / max(1e-4, t[-1])) ** 1.6
+        env = np.maximum(0.0, np.sin(np.pi * t / max(1e-4, t[-1]))) ** 1.6
         pan_l = np.linspace(1.0, 0.35, n, dtype=np.float32)
         pan_r = np.linspace(0.35, 1.0, n, dtype=np.float32)
         wind = _shaped_noise(rng, n, exponent=1.1, sr=sr, low_hz=220.0, high_hz=3600.0) * env * 0.26

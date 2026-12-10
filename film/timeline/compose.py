@@ -353,7 +353,7 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H000D0D0D,&H80000000,"
         "-1,0,0,0,100,100,1,0,1,4.2,2.4,2,%d,%d,%d,1\n"
-        "Style: Shout,%s,%d,&H00A8ECFF,&H000000FF,&H000D0D0D,&H88000000,"
+        "Style: Shout,%s,%d,&H00C8F2FF,&H000000FF,&H000D0D0D,&H88000000,"
         "-1,0,0,0,104,104,1.2,0,1,4.6,2.8,2,%d,%d,%d,1\n"
         "Style: VoiceOver,%s,%d,&H00B8EEFF,&H000000FF,&H000D0D0D,&H80000000,"
         "0,-1,0,0,100,100,1,0,1,3.6,2.0,2,%d,%d,%d,1\n"

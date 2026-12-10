@@ -247,7 +247,7 @@ def build_commercial_ass_header(width, height, font_name="Noto Sans CJK SC"):
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         "Style: Default,%s,%d,&H00FFFFFF,&H0000FFFF,&H00121212,&H68000000,-1,0,0,0,100,100,1.2,0,1,%.1f,%.1f,2,%d,%d,%d,1\n"
-        "Style: Shout,%s,%d,&H00A8ECFF,&H0000FFFF,&H00101018,&H78000000,-1,0,0,0,104,104,1.4,0,1,%.1f,%.1f,2,%d,%d,%d,1\n"
+        "Style: Shout,%s,%d,&H00C8F2FF,&H0000FFFF,&H00101018,&H78000000,-1,0,0,0,104,104,1.4,0,1,%.1f,%.1f,2,%d,%d,%d,1\n"
         "Style: VoiceOver,%s,%d,&H00FFE6C8,&H0000FFFF,&H00141414,&H64000000,0,-1,0,0,96,96,1.0,0,1,%.1f,%.1f,2,%d,%d,%d,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
