@@ -29,14 +29,14 @@ def make_handler(model_config, queue=None):
         j_sid = job.get("shot_id") if isinstance(job, dict) else getattr(job, "shot_id", None)
         with sup_call_logger.call_context(project_id=j_pid, episode_id=j_eid, shot_id=j_sid, default_action=job_type or "worker_job", replace=True):
             if job_type == "auto_produce":
-                # M13 真实持久化单集全自动制片任务：读取 DB payload 并委托执行（带心跳与取消检测）
-                from apps.api import main as api_main
+                # M13 真实持久化单集全自动制片任务：直接委托 services.orchestrator（解耦 Worker 对 apps.api.main 的反向依赖）
+                from apps.api.services import orchestrator as auto_orch
                 jid = job.get("id") if isinstance(job, dict) else job.id
                 epoch = job.get("lease_epoch", 0) if isinstance(job, dict) else getattr(job, "lease_epoch", 0)
                 payload = (job.get("payload") if isinstance(job, dict) else getattr(job, "payload", None)) or {}
                 pid = int(payload.get("project_id") or (job.get("project_id") if isinstance(job, dict) else job.project_id))
                 ep = int(payload.get("episode_no") or (job.get("episode_id") if isinstance(job, dict) else getattr(job, "episode_id", 1)) or 1)
-                return api_main.execute_persisted_auto_produce(pid, ep, job_id=jid, lease_epoch=epoch)
+                return auto_orch.execute_persisted_auto_produce(pid, ep, job_id=jid, lease_epoch=epoch)
             # 其余队列项未携带真实业务 prompt/shot 负载，绝不允许用占位词扣真实付费额度
             if job_type in ("adapt", "script_revise"):
                 _, cp = script_gen.generate_outline("默认 logline", _safe_mock_only(adapters.get("text"), "text"))

@@ -9,6 +9,7 @@
 """
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # 必须在首次 import faster_whisper / huggingface_hub 之前设定国内镜像，防止 huggingface_hub.constants.ENDPOINT 被冻结为不可达的 huggingface.co
@@ -17,6 +18,13 @@ if not os.environ.get("HF_ENDPOINT"):
 
 _PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:…—\-—\"'“”‘’（）()【】\[\]《》<>~·]+")
 _MODEL_CACHE: Dict[str, Any] = {}
+_MODEL_LOCK = threading.Lock()
+
+# 常见 Whisper 偶发繁体字 → 简体归一化表（根治繁简混出引发的 R5 CER 误杀）
+_T2S_MAP = str.maketrans(
+    "說這個們來時會魚釣裡麼發對還沒點頭聽見開關門車錢誰別給讓過進邊聲樣真實實現經過為無當問題學長東西機電話請謝錯愛驚衝飛跳抓拉放買賣這點聲響風雲樹鳥貓龍動靜氣話語臉眼嘴手腳身體心裡頭腦紙書畫戲劇鏡頭場景音樂節奏快慢熱冷紅藍綠黃銀鐵條隻個塊張萬億兩歲兒孫爺奶媽爸叔嬸哥姐弟妹師父老闆總裁醫護士警長官兵將軍皇帝皇后公主王子惡壞窮富貴賤強弱贏輸死活哭笑怒罵打殺搶偷騙逃追救護幫對不起沒關係怎麼什麼哪裡為什麼這樣那樣現在以後以前剛才馬上立刻突然終於已經還是應該必須可以能夠願意喜歡討厭害怕擔心緊張興奮激動難過傷心開心高興快樂幸福痛苦絕望希望相信懷疑確認決定放棄堅持努力加油小心注意保護離開回來進去出來上去下來過去過來拿起放下打開關上穿上脫下吃飯喝水睡覺起床工作學習玩耍說話唱歌跳舞看書寫字畫畫拍照錄影厲鯉鱗網桿鉤",
+    "说这个们来时会鱼钓里么发对还没点头听见开关门车钱谁别给让过进边声样真实实现经过为无当问题学长东西机电话请谢错爱惊冲飞跳抓拉放买卖这点声响风云树鸟猫龙动静气话语脸眼嘴手脚身体心里头脑纸书画戏剧镜头场景音乐节奏快慢热冷红蓝绿黄银铁条只个块张万亿两岁儿孙爷奶妈爸叔婶哥姐弟妹师父老板总裁医护士警长官兵将军皇帝皇后公主王子恶坏穷富贵贱强弱赢输死活哭笑怒骂打杀抢偷骗逃追救护帮对不起没关系怎么什么哪里为什么这样那样现在以后以前刚才马上立刻突然终于已经还是应该必须可以能够愿意喜欢讨厌害怕担心紧张兴奋激动难过伤心开心高兴快乐幸福痛苦绝望希望相信怀疑确认决定放弃坚持努力加油小心注意保护离开回来进去出来上去下来过去过来拿起放下打开关上穿上脱下吃饭喝水睡觉起床工作学习玩耍说话唱歌跳舞看书写字画画拍照录影厉鲤鳞网杆钩",
+)
 
 # Whisper 在静音尾段经典字幕训练集幻觉短语（仅当剧本预期台词中不含这些短语时才剥离，绝不误删真实台词）
 _WHISPER_HALLUCINATION_PHRASES = (
@@ -82,8 +90,8 @@ def strip_whisper_hallucinations(
 
 
 def normalize_zh_text(text: str) -> str:
-    """去除标点与空白并统一简体小写，用于准确计算台词听写保真率（CER）。"""
-    return _PUNCT_RE.sub("", str(text or "").strip()).lower()
+    """去除标点与空白、繁转简并统一小写，用于准确计算台词听写保真率（CER）。"""
+    return _PUNCT_RE.sub("", str(text or "").strip().translate(_T2S_MAP)).lower()
 
 
 def compute_cer(expected_text: str, actual_text: str) -> Dict[str, Any]:
@@ -137,23 +145,24 @@ def is_asr_available() -> bool:
 
 
 def _get_whisper_model(model_size: str = "base"):
-    if model_size in _MODEL_CACHE:
-        return _MODEL_CACHE[model_size]
-    if not os.environ.get("HF_ENDPOINT"):
-        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-    try:
-        import huggingface_hub.constants as _hhc
-        _hhc.ENDPOINT = os.environ["HF_ENDPOINT"]
-    except Exception:  # noqa: BLE001
-        pass
-    from faster_whisper import WhisperModel
-    cache_dir = os.environ.get("AADO_ASR_CACHE_DIR") or os.path.join(
-        os.environ.get("AADO_MEDIA_DIR") or os.environ.get("MEDIA_DIR") or "/tmp", "_models", "whisper"
-    )
-    os.makedirs(cache_dir, exist_ok=True)
-    model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=cache_dir)
-    _MODEL_CACHE[model_size] = model
-    return model
+    with _MODEL_LOCK:
+        if model_size in _MODEL_CACHE:
+            return _MODEL_CACHE[model_size]
+        if not os.environ.get("HF_ENDPOINT"):
+            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+        try:
+            import huggingface_hub.constants as _hhc
+            _hhc.ENDPOINT = os.environ["HF_ENDPOINT"]
+        except Exception:  # noqa: BLE001
+            pass
+        from faster_whisper import WhisperModel
+        cache_dir = os.environ.get("AADO_ASR_CACHE_DIR") or os.path.join(
+            os.environ.get("AADO_MEDIA_DIR") or os.environ.get("MEDIA_DIR") or "/tmp", "_models", "whisper"
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=cache_dir)
+        _MODEL_CACHE[model_size] = model
+        return model
 
 
 def _load_audio_16k_float32(audio_path: str):
@@ -327,28 +336,71 @@ def map_clauses_to_asr_words(
             out.append((round(c_st, 3), round(c_ed, 3), cl))
         return out
 
-    # 按每句净汉字占比切分真实语音的 char_spans，精确对齐每个分句的真实起止发声时刻
-    c_lens = [max(1, len(normalize_zh_text(c))) for c in cls_list]
-    total_exp = float(sum(c_lens) or 1)
+    # Wave 1 真实动态规划字符对齐（Needleman-Wunsch DP）：把预期脚本汉字精确吸附到 ASR 实际开口字时间戳
+    # 彻底解决演员前半句哽咽拖长、后半句语速爆发时的比例切卡漂移
+    exp_clauses_norm = [normalize_zh_text(c) for c in cls_list]
+    exp_chars = "".join(exp_clauses_norm)
+    asr_chars = "".join(normalize_zh_text(w.get("word") or "") for w in (words or []))
     total_asr = len(char_spans)
+    total_exp = len(exp_chars)
+
+    exp_to_asr: List[int] = []
+    if 0 < total_exp <= 180 and 0 < total_asr <= 180 and len(asr_chars) == total_asr:
+        n_e, m_a = total_exp, total_asr
+        dp = [[0] * (m_a + 1) for _ in range(n_e + 1)]
+        for i in range(1, n_e + 1):
+            dp[i][0] = i
+        for j in range(1, m_a + 1):
+            dp[0][j] = j
+        for i in range(1, n_e + 1):
+            ce = exp_chars[i - 1]
+            row_i = dp[i]
+            row_prev = dp[i - 1]
+            for j in range(1, m_a + 1):
+                sub_cost = 0 if ce == asr_chars[j - 1] else 1
+                row_i[j] = min(row_prev[j] + 1, row_i[j - 1] + 1, row_prev[j - 1] + sub_cost)
+        mapping = [-1] * n_e
+        i, j = n_e, m_a
+        while i > 0 and j > 0:
+            sub_cost = 0 if exp_chars[i - 1] == asr_chars[j - 1] else 1
+            if dp[i][j] == dp[i - 1][j - 1] + sub_cost:
+                mapping[i - 1] = j - 1
+                i -= 1
+                j -= 1
+            elif dp[i][j] == dp[i - 1][j] + 1:
+                mapping[i - 1] = max(0, min(m_a - 1, j - 1))
+                i -= 1
+            else:
+                j -= 1
+        while i > 0:
+            mapping[i - 1] = 0
+            i -= 1
+        exp_to_asr = mapping
+
+    c_lens = [max(1, len(nc)) for nc in exp_clauses_norm]
     out_spans: List[Tuple[float, float, str]] = []
-    acc_exp = 0.0
+    acc_exp = 0
     prev_ed = 0.0
     for i, cl in enumerate(cls_list):
-        i0 = int(round((acc_exp / total_exp) * total_asr))
-        acc_exp += c_lens[i]
-        i1 = int(round((acc_exp / total_exp) * total_asr))
+        cl_len = len(exp_clauses_norm[i])
+        if exp_to_asr and cl_len > 0:
+            i0 = exp_to_asr[min(len(exp_to_asr) - 1, acc_exp)]
+            i1 = exp_to_asr[min(len(exp_to_asr) - 1, acc_exp + cl_len - 1)] + 1
+            acc_exp += cl_len
+        else:
+            tot_w = float(sum(c_lens) or 1)
+            i0 = int(round((float(acc_exp) / tot_w) * total_asr))
+            acc_exp += c_lens[i]
+            i1 = int(round((float(acc_exp) / tot_w) * total_asr))
         i0 = max(0, min(total_asr - 1, i0))
         i1 = max(i0 + 1, min(total_asr, i1))
         c_st = char_spans[i0][0]
         c_ed = char_spans[i1 - 1][1]
-        if i == 0 and total_asr < total_exp * 0.70:
-            # 仅当 Whisper 明显漏听（听写字数 < 预期 70%）时才防首句迟到；听写完整时严格信任真实开口时间戳（绝不被水花提前触发）
+        if i == 0 and total_asr < max(1, total_exp) * 0.70:
             c_st = min(c_st, float(fallback_start) + 0.18)
         if i > 0:
             c_st = max(c_st, prev_ed + gap)
         if i == len(cls_list) - 1:
-            # 最后一句保留 >=0.22s 阅读驻留且严格限幅 <= cap_end（绝不捅穿下一镜！）
             c_ed = min(cap_end, max(c_ed + 0.22, float(fallback_end)))
         else:
             c_ed = min(cap_end - gap - 0.12, c_ed)

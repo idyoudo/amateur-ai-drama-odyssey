@@ -347,7 +347,31 @@ def judge_keyframe_continuity(
     if prop_img_path and os.path.isfile(prop_img_path):
         panels.append(("REF:P", prop_img_path))
     panels.append(("CHECK", kf_path))
-    strip = stitch_comparison_strip(panels)
+    # Wave 1 人脸/上半身 2× 局部放大面板：消除 640px 横拼图单格仅 ~130px 审不出微变脸的盲区
+    tmp_zoom = ""
+    try:
+        import tempfile as _tf_z
+        from PIL import Image as _ImgZ
+        with _ImgZ.open(kf_path) as _imz:
+            _imz = _imz.convert("RGB")
+            zw, zh = _imz.size
+            if zw >= 120 and zh >= 120:
+                crop_box = (int(zw * 0.15), int(zh * 0.05), int(zw * 0.85), int(zh * 0.62))
+                _zc = _imz.crop(crop_box)
+                _fd, tmp_zoom = _tf_z.mkstemp(prefix="vlm_zoom_", suffix=".jpg")
+                os.close(_fd)
+                _zc.save(tmp_zoom, format="JPEG", quality=85)
+                panels.append(("ZOOM:FACE", tmp_zoom))
+    except Exception:  # noqa: BLE001
+        tmp_zoom = ""
+    try:
+        strip = stitch_comparison_strip(panels)
+    finally:
+        if tmp_zoom:
+            try:
+                os.unlink(tmp_zoom)
+            except OSError:
+                pass
     if strip is None:
         return _normalize_vlm_verdict(None, "对照图拼接失败", "K2-K5:keyframe_vlm")
 
@@ -355,15 +379,15 @@ def judge_keyframe_continuity(
     exp_chars = [str(c) for c in (sm.get("characters") or []) if str(c).strip()]
     action_txt = str(sm.get("action") or "").strip()[:96]
     sys_p = (
-        "电影连续性质检官。左为REF参考图(REF:S场景/REF:C角色/REF:P核心道具)，最右CHECK为待审关键帧。"
+        "电影连续性质检官。左为REF参考图(REF:S场景/REF:C角色/REF:P核心道具)，CHECK为待审关键帧，ZOOM:FACE为其人脸2倍局部放大。"
         "只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
         '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP|K7_ACTION_PROP_MISMATCH"],'
         '"reasons":["简短缺陷"],"rewrite_hint":"若fail给一句修正提示词，否则空串"}'
     )
     user_p = (
-        "审CHECK：景别%s｜预期%d人(%s)｜时段%s｜剧情动作:%s。\n"
-        "K2场景尺度与REF:S一致(水面不缩沟);K3人数=%d(无分身路人)且脸衣对齐REF:C;"
+        "审CHECK与ZOOM:FACE：景别%s｜预期%d人(%s)｜时段%s｜剧情动作:%s。\n"
+        "K2场景尺度与REF:S一致(水面不缩沟);K3人数=%d(无分身路人)且五官衣领严格对齐REF:C;"
         "K4主角脸/半身无粗暴裁边;K5无文字水印;K6无晴日跳夕阳;K7动作表情与REF:P道具形态符合剧情要求。"
     ) % (
         str(sm.get("size") or "MCU"),
@@ -374,7 +398,7 @@ def judge_keyframe_continuity(
         len(exp_chars),
     )
     parsed, err, usage = _call_vlm_json(
-        strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=640, gate_name="K2-K5:keyframe_vlm"
+        strip, sys_p, user_p, text_cfg, max_tokens=360, max_side=800, gate_name="K2-K5:keyframe_vlm"
     )
     return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm", usage=usage)
 

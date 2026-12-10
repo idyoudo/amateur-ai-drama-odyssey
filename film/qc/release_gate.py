@@ -741,8 +741,11 @@ def run_episode_release_gate(
     text_cfg: Optional[Dict[str, Any]] = None,
     run_vlm: bool = True,
     audio_mode: str = "",
+    cached_r3: Optional[Dict[str, Any]] = None,
+    cached_r5: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """执行整集 12+3 条标准自动化验收，返回明确 PASS / BLOCK 判决与逐镜缺陷台账。"""
+    """执行整集 12+3 条标准自动化验收，支持 S1-S3 资产 verified_hash 缓存与 R3/R5 复用，彻底消除重复 VLM/Whisper 税。"""
+    import hashlib as _hl
     shots = list(shots_data or [])
     locs = list(locations_data or [])
     loc_img_map: Dict[str, str] = {}
@@ -752,7 +755,7 @@ def run_episode_release_gate(
 
     gates: Dict[str, Dict[str, Any]] = {}
 
-    # 1) S1-S3: 定景母图验收（VLM）
+    # 1) S1-S3: 定景母图验收（支持 verified_hash 跨集零重复 VLM 审片）
     if run_vlm and locs:
         loc_results = []
         loc_reasons = []
@@ -761,9 +764,28 @@ def run_episode_release_gate(
         for loc in locs[:4]:
             lp = str(loc.get("image_path") or "")
             if lp and os.path.isfile(lp):
-                r_loc = vlm_judge.judge_location_anchor(lp, loc, text_cfg=text_cfg)
-                r_loc["location_id"] = loc.get("location_id")
-                r_loc["name"] = loc.get("name")
+                file_hash = ""
+                try:
+                    with open(lp, "rb") as _lf:
+                        file_hash = _hl.sha256(_lf.read()).hexdigest()[:16]
+                except OSError:
+                    file_hash = ""
+                if file_hash and str(loc.get("verified_hash") or "") == file_hash and str((loc.get("qc") or {}).get("verdict") or "") == "pass":
+                    r_loc = {
+                        "location_id": loc.get("location_id"),
+                        "name": loc.get("name"),
+                        "verdict": "pass",
+                        "ok": True,
+                        "cached": True,
+                        "verified_hash": file_hash,
+                        "reasons": ["复用已认证母图 verified_hash=%s（免重复 VLM 扣费）" % file_hash],
+                    }
+                else:
+                    r_loc = vlm_judge.judge_location_anchor(lp, loc, text_cfg=text_cfg)
+                    r_loc["location_id"] = loc.get("location_id")
+                    r_loc["name"] = loc.get("name")
+                    if file_hash:
+                        r_loc["verified_hash"] = file_hash
                 loc_results.append(r_loc)
                 if r_loc["verdict"] == "fail":
                     any_loc_fail = True
@@ -787,7 +809,7 @@ def run_episode_release_gate(
     gates["K1_video_color_continuity"] = check_rendered_video_color_continuity(shots)
     gates["R6_motion_energy"] = check_episode_motion_energy(shots)
 
-    # 2.5) R1 + R2 + R3: 三条新模型硬红线（节奏字幕密度 / 声画同源耦合 / 原始视频防乱码）
+    # 2.5) R1 + R2 + R3 + R5: 复用 Step 6.5/6.6 已有结论，彻底消除双重 VLM / Whisper 税
     timeline_for_r1 = [
         {
             "shot_no": sh.get("shot_no"),
@@ -800,8 +822,13 @@ def run_episode_release_gate(
     eff_audio_mode = str(audio_mode or (episode_meta or {}).get("audio_mode") or "").strip()
     gates["R2_audio_motion_coupling"] = check_audio_motion_coupling(shots, audio_mode=eff_audio_mode)
     gates["R4_speech_pacing_cleanliness"] = check_speech_pacing_cleanliness(shots)
-    gates["R5_asr_speech_fidelity"] = check_asr_speech_fidelity(shots)
-    if run_vlm and any(sh.get("video_path") for sh in shots):
+    if isinstance(cached_r5, dict) and cached_r5.get("verdict") in ("pass", "fail"):
+        gates["R5_asr_speech_fidelity"] = dict(cached_r5, reused_from_step6=True)
+    else:
+        gates["R5_asr_speech_fidelity"] = check_asr_speech_fidelity(shots)
+    if isinstance(cached_r3, dict) and cached_r3.get("verdict") in ("pass", "fail"):
+        gates["R3_raw_video_clip_vlm"] = dict(cached_r3, reused_from_step6=True)
+    elif run_vlm and any(sh.get("video_path") for sh in shots):
         gates["R3_raw_video_clip_vlm"] = audit_raw_video_clips(shots, episode_meta=episode_meta, text_cfg=text_cfg)
     else:
         gates["R3_raw_video_clip_vlm"] = {"verdict": "not_verified", "reasons": ["未启用 VLM 或无原始单镜视频路径"], "shot_issues": []}

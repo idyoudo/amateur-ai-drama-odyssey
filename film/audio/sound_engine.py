@@ -584,7 +584,15 @@ def synthesize_cinematic_sfx(segments_meta, out_wav, sr=48000):
                 sl, sr_arr = stem[:, 0] * 0.55, stem[:, 1] * 0.55
             else:
                 sl, sr_arr = _build_sfx_sample(cue, rng, sr=sr)
-            offset_sec = max(0.0, d - 0.55) if cue == "cliff_sting" else 0.04
+            if m.get("sfx_offset_ratio") is not None:
+                offset_sec = max(0.0, min(max(0.0, d - 0.12), d * float(m.get("sfx_offset_ratio"))))
+            elif cue == "cliff_sting":
+                offset_sec = max(0.0, d - 0.55)
+            elif cue in ("slap_hit", "gavel_strike", "water_splash", "impact_boom", "glass_clink"):
+                # 动作冲击类拟音落在镜头动作高潮位（约 28% 处，最高 0.65s），不再死锁 0.04s 与动作脱节
+                offset_sec = min(0.65, max(0.08, d * 0.28))
+            else:
+                offset_sec = 0.03
             i0 = max(0, int(round((cur_t + offset_sec) * sr)))
             i1 = min(total_n, i0 + len(sl))
             ln = i1 - i0

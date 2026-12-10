@@ -1402,12 +1402,40 @@ def compose_episode_mp4(
             idx_map["sfx"] = next_in
             next_in += 1
 
+        # Wave 1 标准二遍线性 EBU R128 loudnorm（保留 6-8dB 耳语 vs 怒吼表演动态，消除单遍 AGC 泵浦）
+        loud_filter = "loudnorm=I=%.1f:TP=-1.5:LRA=11" % lufs_i
+        try:
+            p_meas = subprocess.run([
+                "ffmpeg", "-hide_banner", "-i", dlg_full,
+                "-af", "loudnorm=I=%.1f:TP=-1.5:LRA=11:print_format=json" % lufs_i,
+                "-f", "null", "-",
+            ], capture_output=True, text=True, timeout=60)
+            if p_meas.returncode == 0 and p_meas.stderr:
+                jm = _re_sub.search(r"\{[^{}]*\"input_i\"[^{}]*\}", p_meas.stderr, flags=_re_sub.S)
+                if jm:
+                    ld = json.loads(jm.group(0))
+                    if ld.get("input_i") not in (None, "-inf", "inf"):
+                        loud_filter = (
+                            "loudnorm=I=%.1f:TP=-1.5:LRA=11:linear=true:"
+                            "measured_I=%s:measured_LRA=%s:measured_TP=%s:measured_thresh=%s:offset=%s"
+                            % (
+                                lufs_i,
+                                ld["input_i"],
+                                ld.get("input_lra", "7.0"),
+                                ld.get("input_tp", "-2.0"),
+                                ld.get("input_thresh", "-26.0"),
+                                ld.get("target_offset", "0.0"),
+                            )
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+
         # loudnorm 内部会升采样到 192kHz，必须先 aresample=48000 再按 48kHz 采样截齐（补偿 AAC 1024-sample priming 帧），最后砖墙限幅压在 -2.8dBFS 防 AAC 真峰值越界
         loud_chain = (
-            "loudnorm=I=%.1f:TP=-1.5:LRA=11,"
+            "%s,"
             "aresample=48000,atrim=end_sample=%d,asetpts=PTS-STARTPTS,"
             "alimiter=limit=0.72:attack=2:release=40:level=disabled"
-        ) % (lufs_i, max(1024, total_samples - 1024))
+        ) % (loud_filter, max(1024, total_samples - 1024))
         esc_master_ass = master_ass_path.replace("\\", "/").replace(":", "\\:") if master_ass_path else ""
         if idx_map:
             fc_parts = []
@@ -1418,7 +1446,7 @@ def compose_episode_mp4(
                 fc_parts.append("[1:a]asplit=2[dlg_main][dlg_sc_raw]")
                 fc_parts.append("[dlg_sc_raw]highpass=f=250,lowpass=f=3200[dlg_sc]")
                 fc_parts.append(
-                    "[%d:a][dlg_sc]sidechaincompress=threshold=0.035:ratio=3.5:attack=20:release=850:makeup=1[bgm_ducked]"
+                    "[%d:a][dlg_sc]sidechaincompress=threshold=0.035:ratio=2.8:attack=15:release=320:makeup=1[bgm_ducked]"
                     % idx_map["bgm"]
                 )
                 mix_labels.append("[dlg_main]")

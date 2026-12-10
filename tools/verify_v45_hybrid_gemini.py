@@ -500,15 +500,17 @@ def test_api_3hop_fallback_and_endpoints():
 
 
 def test_app_js_design_and_syntax():
-    print("[7/7] app.js 4 档策略 UI 渲染与 DESIGN.md 零硬编码色值约束")
-    js_path = os.path.join(ROOT, "apps", "api", "static", "app.js")
-    with open(js_path, "r", encoding="utf-8") as f:
-        src = f.read()
-    check("app.js 包含 toggleShotRenderMode 与 /render-mode 路由调用",
+    print("[7/7] 模块化前端 js/*.js + app.js 4 档策略 UI 渲染与 DESIGN.md 约束")
+    import glob
+    js_files = sorted(glob.glob(os.path.join(ROOT, "apps", "api", "static", "js", "*.js"))) + [
+        os.path.join(ROOT, "apps", "api", "static", "app.js")
+    ]
+    src = "\n".join(open(p, "r", encoding="utf-8").read() for p in js_files)
+    check("模块化前端包含 toggleShotRenderMode 与 /render-mode 路由调用",
           "function toggleShotRenderMode(" in src and "/render-mode" in src)
-    check("app.js 包含生图路由徽章与长季漏斗加码提示",
+    check("模块化前端包含生图路由徽章与长季漏斗加码提示",
           "active_image" in src and "has_policy_overrides" in src and "funnel_boost_applied" in src)
-    check("app.js 更新 Google Gemini 原生 /models/{model}:generateContent 端点说明",
+    check("模块化前端更新 Google Gemini 原生 /models/{model}:generateContent 端点说明",
           ":generateContent" in src and "gemini-2.5-flash-image" in src)
 
 

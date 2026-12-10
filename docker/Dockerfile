@@ -13,9 +13,10 @@ COPY requirements.txt ./
 COPY demo/requirements.txt ./demo-requirements.txt
 RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r requirements.txt -r demo-requirements.txt
 
-# 代码
+# 代码与免版权商业音频素材库
 COPY film/ ./film/
 COPY apps/ ./apps/
+COPY assets/ ./assets/
 COPY alembic/ ./alembic/
 COPY alembic.ini ./
 

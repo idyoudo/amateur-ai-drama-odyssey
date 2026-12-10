@@ -36,9 +36,12 @@ def check(name, cond, detail=""):
 
 
 def test_frontend_p0_fixes():
-    print("[1/7] 前端 P0 崩溃、死链、JSON Header 与混动体验核验")
-    with open(os.path.join(ROOT, "apps/api/static/app.js"), "r", encoding="utf-8") as f:
-        src = f.read()
+    print("[1/7] 模块化前端 P0 崩溃、死链、JSON Header 与混动体验核验")
+    import glob
+    js_files = sorted(glob.glob(os.path.join(ROOT, "apps/api/static/js/*.js"))) + [
+        os.path.join(ROOT, "apps/api/static/app.js")
+    ]
+    src = "\n".join(open(p, "r", encoding="utf-8").read() for p in js_files)
     check("toggleShotRenderMode 修复未定义 STAGE/renderStage 为 CUR.stage/refreshShotView",
           "STAGE ===" not in src and "renderStage()" not in src and "CUR.stage === \"M5 摄影\"" in src and "refreshShotView()" in src)
     check("声明并赋值 let SB_SHOTS = [] 消除 M4 批量生成 ReferenceError",
@@ -387,10 +390,12 @@ def test_master_edl_zero_desync_subtitles():
 
 def test_release_gate_exception_fail_closed_source():
     print("[7/7] auto_produce 门禁异常 Fail-Closed 代码契约核验")
-    with open(os.path.join(ROOT, "apps/api/main.py"), "r", encoding="utf-8") as f:
-        src = f.read()
+    with open(os.path.join(ROOT, "apps/api/services/orchestrator.py"), "r", encoding="utf-8") as f:
+        orch_src = f.read()
+    with open(os.path.join(ROOT, "apps/api/routers/compose_qc.py"), "r", encoding="utf-8") as f:
+        comp_src = f.read()
     check("auto_produce 发版门禁 except 分支强制置 rg_blocked = True（不再静默 deliverable=True）",
-          "发版门禁运行异常（Fail-Closed 阻断）" in src and "pin_rm == \"animatic_hybrid\"" in src)
+          "发版门禁运行异常（Fail-Closed 阻断）" in orch_src and "pin_rm == \"animatic_hybrid\"" in comp_src)
 
 
 if __name__ == "__main__":
