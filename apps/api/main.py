@@ -1,6 +1,7 @@
 """AADO 控制面 API（FastAPI；API 薄：入队 + 查询 + 人工终审，重计算归 worker）。"""
 import json
 import os
+import re
 import threading
 from datetime import datetime
 from typing import List, Optional
@@ -871,20 +872,36 @@ def _save_routing_policy(scope, body):
         return _policy_json(row)
 
 
-def _resolve_project_image_cfg(project_id: int, quality_tier: str = None):
-    """V3.0 分级生图路由：高清顶流/动态漫档优先选用火山方舟 Seedream 5.0 旗舰生图，缺配或限额时返回主方案自动降级。"""
+def _project_production_policy(p, quality_tier: str = None, episode_no: int = 1, overrides: dict = None):
+    """解析项目生效的生产画质与成本控制策略（档位默认值 + 项目自定义覆盖 + 长季漏斗）。"""
     from film import pipeline_tiers as pt_mod
+    sm = (getattr(p, "source_meta", None) or {}) if p is not None else {}
+    eff_tier = pt_mod.normalize_quality_tier(quality_tier or sm.get("quality_tier") or "")
+    merged_ov = dict(sm.get("production_policy") or {}) if isinstance(sm.get("production_policy"), dict) else {}
+    if isinstance(overrides, dict):
+        merged_ov.update({k: v for k, v in overrides.items() if v is not None})
+    total_eps = int(getattr(p, "episodes", 1) or 1) if p is not None else 1
+    return pt_mod.resolve_production_policy(
+        eff_tier, overrides=merged_ov, episode_no=int(episode_no or 1), total_episodes=total_eps,
+    )
+
+
+def _resolve_project_image_cfg(project_id: int, quality_tier: str = None):
+    """V4.5 分级生图优先级路由（3 跳完整降级链）：
+    当生效策略 prefer_flagship_image=True 时，按
+    「1. Google Gemini Image (Nano Banana) → 2. 火山方舟 Seedream 5.0 → 3. 主方案(如百炼 Wan 2.7)」排序，
+    返回 (primary_choice, fallback_chain_list_or_none)。
+    """
     from film.suppliers import adapters as sup_adapters
     primary_cfg = _project_model_config(project_id).get("image", {})
-    eff_tier = quality_tier
-    if not eff_tier:
-        with Session() as s:
-            p = s.get(jobs_db.Project, project_id)
-            eff_tier = ((p.source_meta or {}).get("quality_tier") if p else "") or ""
-    tier_spec = pt_mod.get_quality_tier(eff_tier)["spec"]
-    if not tier_spec.get("prefer_flagship_image"):
+    with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
+        pol = _project_production_policy(p, quality_tier=quality_tier)
+    if not pol.get("prefer_flagship_image"):
         return primary_cfg, None
     profs = _profiles_raw_map()
+    gemini_cfg = None
+    seedream_cfg = None
     for prof in profs.values():
         if not prof.get("api_key"):
             continue
@@ -892,28 +909,51 @@ def _resolve_project_image_cfg(project_id: int, quality_tier: str = None):
         if not m_img:
             continue
         url_img = str((prof.get("url_overrides") or {}).get("image") or prof.get("base_url") or "").strip()
-        if ("seedream" in m_img.lower()) or sup_adapters.is_volcengine_ark_url(url_img, m_img):
-            resolved = sup_config.resolve_profile_config(prof).get("image") or {}
-            if sup_config.is_configured(resolved):
-                if (resolved.get("model") == primary_cfg.get("model")
-                        and resolved.get("api_url") == primary_cfg.get("api_url")):
-                    return resolved, None
-                return resolved, (primary_cfg if sup_config.is_configured(primary_cfg) else None)
-    return primary_cfg, None
+        resolved = sup_config.resolve_profile_config(prof).get("image") or {}
+        if not sup_config.is_configured(resolved):
+            continue
+        if sup_adapters.is_gemini_image_url(url_img, m_img) and gemini_cfg is None:
+            gemini_cfg = resolved
+        elif (("seedream" in m_img.lower()) or sup_adapters.is_volcengine_ark_url(url_img, m_img)) and seedream_cfg is None:
+            seedream_cfg = resolved
+
+    def _same_cfg(a, b):
+        return bool(a and b and a.get("model") == b.get("model") and a.get("api_url") == b.get("api_url"))
+
+    chain = []
+    for cand in (gemini_cfg, seedream_cfg, primary_cfg if sup_config.is_configured(primary_cfg) else None):
+        if cand and not any(_same_cfg(cand, x) for x in chain):
+            chain.append(cand)
+    if not chain:
+        return primary_cfg, None
+    return chain[0], (chain[1:] if len(chain) >= 2 else None)
 
 
 def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
-    """提交生图任务；当旗舰生图（如 Seedream 5.0）遇到余额/限额/协议 4xx 时自动静默降级至主生图模型（Wan 2.7）。"""
+    """提交生图任务；支持 3 跳完整降级链（Gemini → Seedream → 主方案），前序遇 4xx/429/503 自动无缝降级。"""
     from film.suppliers import adapter as sup_adapter, adapters as sup_adapters
     try:
         sub = img_ad.submit(payload)
         return sub, img_cfg, ""
-    except sup_adapters.ProviderError as e:
-        if fallback_cfg and sup_config.is_configured(fallback_cfg):
-            fb_ad = sup_adapter.make_adapter("image", fallback_cfg)
-            sub_fb = fb_ad.submit(payload)
-            return sub_fb, fallback_cfg, ("旗舰生图(%s)降级主方案：%s" % (img_cfg.get("model") or "flagship", str(e)[:120]))
-        raise
+    except sup_adapters.ProviderError as first_err:
+        fb_list = []
+        if isinstance(fallback_cfg, (list, tuple)):
+            fb_list = [x for x in fallback_cfg if isinstance(x, dict) and sup_config.is_configured(x)]
+        elif isinstance(fallback_cfg, dict) and sup_config.is_configured(fallback_cfg):
+            fb_list = [fallback_cfg]
+        last_err = first_err
+        prev_model = img_cfg.get("model") or "flagship"
+        for idx_fb, fb in enumerate(fb_list):
+            try:
+                fb_ad = sup_adapter.make_adapter("image", fb)
+                sub_fb = fb_ad.submit(payload)
+                lbl = "降级主方案" if idx_fb == len(fb_list) - 1 else "降级备选"
+                return sub_fb, fb, ("旗舰生图(%s)%s(%s)：%s" % (prev_model, lbl, fb.get("model") or "fallback", str(last_err)[:110]))
+            except sup_adapters.ProviderError as e_fb:
+                last_err = e_fb
+                prev_model = fb.get("model") or prev_model
+                continue
+        raise last_err
 
 
 def _resolve_shot_video_cfg(sh, explicit_profile_id=None, force_primary=False):
@@ -1591,7 +1631,7 @@ def create_project(body: CreateProject):
             source_meta.update({"novel_id": nv.id, "filename": nv.filename,
                                 "encoding": nv.encoding, "char_count": nv.char_count})
         source_meta["type"] = "novel"
-    # V2.0 支持立项时直接指定「商业创作母版（Production Recipe）」与双轴独立解耦 + V3.0 画质流水线档位（默认 hd_flagship）
+    # V2.0 支持立项时直接指定「商业创作母版（Production Recipe）」与双轴独立解耦 + V4.5 画质与成本流水线档位（默认 commercial_hybrid）
     from film import acting as _act_cp, aesthetic as _aes_cp, pipeline_tiers as _pt_cp
     raw_sm = body.source_meta or {}
     source_meta["quality_tier"] = _pt_cp.normalize_quality_tier(raw_sm.get("quality_tier"))
@@ -3121,16 +3161,63 @@ def list_episodes(project_id: int):
 
 @app.get("/api/dramas/{project_id}/shots")
 def list_shots(project_id: int, episode: int = None):
+    from film import pipeline_tiers as pt_mod
     with Session() as s:
+        p = s.get(jobs_db.Project, project_id)
         q = select(jobs_db.Shot).where(jobs_db.Shot.project_id == project_id)
         if episode:
             q = q.where(jobs_db.Shot.episode_id == episode)
         rows = s.scalars(q.order_by(jobs_db.Shot.episode_id, jobs_db.Shot.shot_no)).all()
-    return [{"id": r.id, "episode_id": r.episode_id, "shot_no": r.shot_no, "scene_no": r.scene_no, "size": r.size,
-             "angle": r.angle, "move": r.move, "duration": r.duration,
-             "characters": r.characters or [], "dialogue": r.dialogue,
-             "prompt": r.prompt, "status": r.status, "image_key": r.image_key,
-             "continuity": r.continuity or {}} for r in rows]
+        by_ep = {}
+        for r in rows:
+            by_ep.setdefault(int(r.episode_id or 1), []).append(r)
+        plan_by_key = {}
+        for ep_k, ep_rows in by_ep.items():
+            pol_ep = _project_production_policy(p, episode_no=ep_k)
+            pl = pt_mod.select_hybrid_video_shots(
+                [{"shot_no": x.shot_no, "size": x.size, "angle": x.angle, "move": x.move,
+                  "dialogue": x.dialogue or "", "prompt": x.prompt or "", "continuity": x.continuity or {}}
+                 for x in ep_rows],
+                policy=pol_ep,
+            )
+            for x in ep_rows:
+                rm = "i2v" if x.shot_no in pl["video_shot_nos"] else "animatic_hybrid"
+                plan_by_key[(ep_k, x.shot_no)] = (rm, pl["reasons"].get(x.shot_no) or "")
+    out = []
+    for r in rows:
+        ep_k = int(r.episode_id or 1)
+        p_mode, p_reason = plan_by_key.get((ep_k, r.shot_no), ("i2v", ""))
+        out.append({
+            "id": r.id, "episode_id": r.episode_id, "shot_no": r.shot_no, "scene_no": r.scene_no, "size": r.size,
+            "angle": r.angle, "move": r.move, "duration": r.duration,
+            "characters": r.characters or [], "dialogue": r.dialogue,
+            "prompt": r.prompt, "status": r.status, "image_key": r.image_key,
+            "planned_render_mode": p_mode, "planned_reason": p_reason,
+            "continuity": r.continuity or {},
+        })
+    return out
+
+
+@app.put("/api/shots/{shot_id}/render-mode")
+def set_shot_render_mode(shot_id: int, body: dict):
+    """V4.5 导演单镜混动锁定：一键将某镜置顶升级为「真视频 I2V」、切回「1080P 动态漫」省钱，或恢复自动分配。"""
+    pin = str((body or {}).get("pin_render_mode") or "").strip().lower()
+    if pin not in ("", "i2v", "animatic_hybrid"):
+        raise HTTPException(status_code=422, detail="pin_render_mode 仅支持 i2v / animatic_hybrid / 空串")
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        cont = dict(sh.continuity or {})
+        if pin:
+            cont["pin_render_mode"] = pin
+            cont["render_mode"] = pin
+        else:
+            cont.pop("pin_render_mode", None)
+        sh.continuity = cont
+        flag_modified(sh, "continuity")
+        s.commit()
+    return {"shot_id": shot_id, "pin_render_mode": pin, "render_mode": cont.get("render_mode") or ""}
 
 
 @app.post("/api/dramas/{project_id}/shots/batch")
@@ -3512,8 +3599,9 @@ def batch_shots(project_id: int, body: dict):
                     cont["is_kinetic"] = bool(is_kinetic)
                     cont["matched_props"] = [mp.get("prop_id") for mp in matched_props if mp.get("prop_id")]
                     _proj_am_b = str((p.source_meta or {}).get("audio_mode") or "").strip().lower() if p else ""
+                    _is_planned_anim = (str(cont.get("render_mode") or "") == "animatic_hybrid")
                     _need_last_frame = (
-                        is_kinetic and url
+                        is_kinetic and url and (not _is_planned_anim)
                         and (not (r.dialogue or "").strip() or _proj_am_b in ("", "first_frame_native", "first_frame_tts"))
                         and bool(body.get("enable_kinetic_last_frame", True))
                     )
@@ -3524,7 +3612,7 @@ def batch_shots(project_id: int, body: dict):
                                 lf_refs.append(media_cache.resolve_for_provider(_bp_u))
                             lf_prompt = _props_b.compile_kinetic_end_frame_prompt(base_safe, matched_props=matched_props)
                             with sup_call_logger.call_context(project_id=project_id, episode_id=r.episode_id, shot_id=r.id, action="shot_kinetic_last_frame"):
-                                lf_sub = img_ad.submit({
+                                lf_sub, lf_used_cfg, _lf_fb = _submit_image_with_fallback(img_ad, img_cfg, fb_img_cfg, {
                                     "prompt": lf_prompt,
                                     "negative_prompt": neg_kf,
                                     "reference_images": lf_refs,
@@ -3535,7 +3623,7 @@ def batch_shots(project_id: int, body: dict):
                             if lf_raw:
                                 lf_url = media_cache.persist_remote_media(lf_raw, kind="image", default_ext=".png", strict=True)
                                 cont["last_frame_key"] = lf_url
-                                _record_usage(s, "image", "shot_kinetic_last_frame", img_cfg.get("model", ""),
+                                _record_usage(s, "image", "shot_kinetic_last_frame", lf_used_cfg.get("model", ""),
                                               project_id=project_id, episode_id=r.episode_id,
                                               usage=lf_sub.get("usage"), image_count=lf_sub.get("image_count") or 1,
                                               elapsed_ms=lf_sub.get("elapsed_ms") or 0)
@@ -3915,23 +4003,31 @@ def gen_shot_video(shot_id: int, body: dict = None):
             is_wan3_v = _vid_m_low.startswith("wan3")
             is_kling4_v = ("kling-4" in _vid_m_low) or ("kling-v4" in _vid_m_low) or ("kling-video-v4" in _vid_m_low)
             is_seedance25_v = ("seedance" in _vid_m_low)
-            # 按实测配音时长紧贴请求秒数（Wan 3.0 & Kling 4.0: 3..8s；Seedance 2.5: 4..8s；其他: 5..10s），省 Token 且消灭静音尾窗串词
-            _pad_s = 0.25 if bool(body.get("tight_duration")) else 0.35
+            # V4.5 精准控秒（含无 TTS 原生对白按字数估算防 3 秒截断）+ 可配置云端视频分辨率（720P 超分 1080P 省 60% / 原生 1080P）
+            _pad_s = 0.25 if bool(body.get("tight_duration", True)) else 0.35
+            _clean_dlg_v = re.sub(r"[\s，。！？；：、,.!?;:…—\"'“”]+", "", str(sh.dialogue or ""))
+            _dlg_est_sec = max(3.0, min(6.5, len(_clean_dlg_v) / 4.2 + 0.65)) if has_dlg_v else min(base_dur_sec, 3.0)
             if is_wan3_v or is_kling4_v:
                 min_d = 3 if is_wan3_v else 4
-                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0 if is_kling4_v else 3.0)
-                dur = min(max(int(_math.ceil(tight_sec)), min_d), 8)
+                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else (
+                    _dlg_est_sec if has_dlg_v else min(base_dur_sec, 4.0 if is_kling4_v else 3.0)
+                )
+                dur = min(max(int(_math.ceil(tight_sec)), min_d), 7)
             elif is_seedance25_v:
-                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else min(base_dur_sec, 4.0)
-                dur = min(max(int(_math.ceil(tight_sec)), 4), 8)
+                tight_sec = (voice_dur_sec + _pad_s) if (has_dlg_v and voice_dur_sec > 0.2) else (
+                    _dlg_est_sec if has_dlg_v else min(base_dur_sec, 4.0)
+                )
+                dur = min(max(int(_math.ceil(tight_sec)), 4), 7)
             else:
-                dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
+                dur = min(max(int(_math.ceil(max(target_dur_sec, _dlg_est_sec if has_dlg_v else 0.0))), 4), 8)
             if bool(body.get("anti_adlib")) and has_dlg_v:
                 prompt = (prompt + "。严格按原台词说完后立即闭嘴保持静默，严禁尾段加词、重复或自言自语。").strip("。")
             aspec_v = _project_aspect_spec(p_row, quality_tier=_vid_tier)
             vid_ratio = aspec_v["vid_ratio"]
-            # V4.0 Wave 1A（D5 真 1080P 修复）：高清顶流档按真 1080P 发起云端渲染，标准省钱档用 720P
-            vid_resolution = "720P" if aspec_v.get("quality_tier") == "standard_draft" else "1080P"
+            pol_v = _project_production_policy(p_row, quality_tier=_vid_tier, episode_no=sh.episode_id)
+            vid_resolution = str(body.get("resolution") or pol_v.get("video_gen_resolution") or "720P").upper()
+            if vid_resolution not in ("720P", "1080P"):
+                vid_resolution = "720P"
             submit_payload = {
                 "prompt": prompt,
                 "negative_prompt": _DEFAULT_NEG_PROMPT,
@@ -3982,6 +4078,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
             import time as _time
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
+            cont["render_mode"] = "i2v"
             cont["video_model"] = vid_cfg.get("model") or ""
             cont["video_profile_id"] = route_res.get("profile_id")
             cont["video_profile_name"] = route_res.get("profile_name") or ""
@@ -4000,6 +4097,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
         else:
             cont["video_task_id"] = "mock:shot_%d" % sh.shot_no
             cont["video_status"] = "已完成"
+            cont["render_mode"] = "i2v"
             cont["video_url"] = "mock/shot_%d.mp4" % sh.shot_no
             cont["video_model"] = "演示数据"
             cont["video_prompt"] = prompt
@@ -6721,7 +6819,7 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                         cur_p = prompt + "。美学返工强化：" + rh[:120]
                         continue
                 break
-            meta["source_portrait_url"] = raw_url
+            meta["source_portrait_url"] = url if str(raw_url).startswith("data:") else raw_url
         else:
             url = "mock/portrait_%d_%s.png" % (c.id, norm_pack_view)
         anchor_pack = dict(meta.get("anchor_pack") or {})
@@ -6988,7 +7086,12 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             if not vpath and media_cache.is_remote_url(vurl):
                 cached = media_cache.persist_remote_media(vurl, kind="video", default_ext=".mp4")
                 vpath = media_cache.local_media_path(cached)
-            if not vpath:
+            ipath = media_cache.local_media_path(sh.image_key or "") if media_cache.is_media_url(sh.image_key or "") else None
+            if not ipath and media_cache.is_remote_url(sh.image_key or ""):
+                cached_i = media_cache.persist_remote_media(sh.image_key, kind="image", default_ext=".png")
+                ipath = media_cache.local_media_path(cached_i)
+            # V4.5 商业混动无缝合成：无真视频但有精修关键帧的镜头自动以 animatic_hybrid 进入同轨混剪，不再丢镜！
+            if not vpath and not ipath:
                 missing_shots.append(sh.shot_no)
                 continue
             aurl = cont.get("voice_url") or ""
@@ -6996,10 +7099,15 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             if not apath and media_cache.is_remote_url(aurl):
                 cached_a = media_cache.persist_remote_media(aurl, kind="audio", default_ext=".mp3")
                 apath = media_cache.local_media_path(cached_a)
+            render_mode = "i2v" if vpath else "animatic_hybrid"
             clips.append({
                 "shot_no": sh.shot_no,
                 "scene_no": sh.scene_no,
-                "video_path": vpath,
+                "video_path": vpath or "",
+                "image_path": ipath or "",
+                "move": sh.move or "固定",
+                "render_mode": render_mode,
+                "is_kinetic": bool(cont.get("is_kinetic")),
                 "voice_path": apath,
                 "dialogue": sh.dialogue or "",
                 "emotion": cont.get("emotion") or "",
@@ -7015,12 +7123,12 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 "is_flashback": bool(cont.get("is_flashback")),
                 "is_cliffhanger": bool(cont.get("is_cliffhanger")),
                 "audio_mode": cont.get("audio_mode") or _proj_audio_mode,
-                "audio_driven": bool(cont.get("audio_driven")),
-                "use_native_audio": bool(cont.get("use_native_audio")),
+                "audio_driven": bool(cont.get("audio_driven")) or (render_mode == "animatic_hybrid"),
+                "use_native_audio": bool(cont.get("use_native_audio")) and (render_mode == "i2v"),
                 "video_fallback_reason": cont.get("video_fallback_reason") or "",
             })
         if not clips:
-            raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频，请先生成分镜视频后再合成。" % episode_no)
+            raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频或关键帧，请先生成分镜画面后再合成。" % episode_no)
 
         import tempfile as _tf, datetime as _dt
         aspec_ep = _project_aspect_spec(p, quality_tier=body.get("quality_tier"))
@@ -7117,6 +7225,8 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "episode": int(episode_no),
             "url": ep_url,
             "clips": res["clips"],
+            "hybrid_i2v_clips": int(res.get("hybrid_i2v_clips") or 0),
+            "hybrid_animatic_clips": int(res.get("hybrid_animatic_clips") or 0),
             "total_shots": len(shots),
             "missing_shots": missing_shots,
             "voice_clips": res["voice_clips"],
@@ -7341,6 +7451,9 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
         shots_data = []
         for idx, sh in enumerate(shots):
             cont = sh.continuity or {}
+            vpath_rg = media_cache.local_media_path(cont.get("video_url") or "") or ""
+            apath_rg = media_cache.local_media_path(cont.get("voice_url") or "") or ""
+            rmode_rg = "i2v" if vpath_rg else (cont.get("render_mode") or "animatic_hybrid")
             shots_data.append({
                 "shot_no": sh.shot_no,
                 "scene_no": sh.scene_no,
@@ -7352,10 +7465,12 @@ def run_episode_release_gate_api(project_id: int, episode_no: int, body: dict = 
                 "time_of_day": cont.get("time_of_day") or "日",
                 "is_flashback": bool(cont.get("is_flashback")),
                 "image_path": media_cache.local_media_path(sh.image_key or "") or "",
-                "video_path": media_cache.local_media_path(cont.get("video_url") or "") or "",
+                "video_path": vpath_rg,
+                "voice_path": apath_rg,
+                "render_mode": rmode_rg,
                 "audio_mode": cont.get("audio_mode") or eff_audio_mode,
-                "audio_driven": bool(cont.get("audio_driven")),
-                "use_native_audio": bool(cont.get("use_native_audio")),
+                "audio_driven": bool(cont.get("audio_driven")) or (rmode_rg == "animatic_hybrid"),
+                "use_native_audio": bool(cont.get("use_native_audio")) and (rmode_rg == "i2v"),
                 "video_fallback_reason": cont.get("video_fallback_reason") or "",
             })
         locs_data = []
@@ -7460,6 +7575,14 @@ def get_episode_progress(project_id: int, episode_no: int):
     dlg_done = 0
     dlg_missing = []
 
+    from film import acting as _act_p, pipeline_tiers as _pt_p
+    proj_audio_mode = _act_p.normalize_audio_mode((p.source_meta or {}).get("audio_mode"))
+    proj_quality_tier = _pt_p.normalize_quality_tier((p.source_meta or {}).get("quality_tier"))
+    proj_pol = _project_production_policy(p, quality_tier=proj_quality_tier, episode_no=ep)
+    cov_mode = str(proj_pol.get("video_coverage_mode") or "hybrid_hero")
+
+    real_vid_done = 0
+    hybrid_anim_ready = 0
     for sh in shots:
         cont = sh.continuity or {}
         has_kf = bool(sh.status in ("已生成", "已选定") or media_cache.is_media_url(sh.image_key))
@@ -7470,7 +7593,14 @@ def get_episode_progress(project_id: int, episode_no: int):
 
         v_st = cont.get("video_status") or ""
         has_vid = bool(v_st == "已完成" and (media_cache.is_media_url(cont.get("video_url")) or media_cache.is_remote_url(cont.get("video_url"))))
+        is_hybrid_anim_ready = bool(
+            has_kf and (cov_mode == "none_animatic" or (cov_mode == "hybrid_hero" and cont.get("render_mode") == "animatic_hybrid"))
+        )
         if has_vid:
+            real_vid_done += 1
+            vid_done += 1
+        elif is_hybrid_anim_ready:
+            hybrid_anim_ready += 1
             vid_done += 1
         elif v_st == "生成中":
             vid_running.append(sh.shot_no)
@@ -7548,14 +7678,32 @@ def get_episode_progress(project_id: int, episode_no: int):
         voice_status = "done" if dlg_done == dlg_total else ("in_progress" if dlg_done > 0 else "pending")
         voice_detail = "%d/%d 句已配音%s" % (dlg_done, dlg_total, ("（待配 %d 镜）" % len(dlg_missing)) if dlg_missing else "")
 
-    # 6. 整集完整 MP4 合成（自动识别旧版过期）
+    # 6. 整集完整 MP4 合成（兼容商业混动 + 零视频费动态漫终态 + 升级单镜后精准标 stale）
     comp_map = (p.source_meta or {}).get("composed_episodes") or {}
+    anim_map = (p.source_meta or {}).get("animatic_episodes") or {}
+    anim_ep = anim_map.get(str(ep)) or {}
     comp = comp_map.get(str(ep)) or {}
+    if (not media_cache.is_media_url(comp.get("url"))) and cov_mode == "none_animatic" and media_cache.is_media_url(anim_ep.get("url")):
+        comp = {
+            "url": anim_ep.get("url"),
+            "clips": int(anim_ep.get("clips") or total_shots),
+            "total_shots": total_shots,
+            "duration_sec": anim_ep.get("duration_sec") or 0.0,
+            "hybrid_i2v_clips": 0,
+            "composed_at": anim_ep.get("composed_at") or "",
+        }
     has_comp = bool(comp and media_cache.is_media_url(comp.get("url")))
     comp_clips = int(comp.get("clips") or 0)
     comp_total = int(comp.get("total_shots") or 0)
     comp_dur = round(float(comp.get("duration_sec") or 0.0), 1)
-    comp_stale = bool(has_comp and total_shots > 0 and (comp_total != total_shots or (vid_done > 0 and comp_clips != vid_done)))
+    comp_i2v = comp.get("hybrid_i2v_clips")
+    comp_stale = bool(
+        has_comp and total_shots > 0 and (
+            comp_total != total_shots
+            or comp_clips < max(vid_done, real_vid_done)
+            or (comp_i2v is not None and real_vid_done > int(comp_i2v or 0))
+        )
+    )
 
     if has_comp and not comp_stale and (total_shots == 0 or vid_done == total_shots):
         comp_status = "done"
@@ -7653,17 +7801,33 @@ def get_episode_progress(project_id: int, episode_no: int):
         {"key": "compose", "label": "6. 整集成片", "status": comp_status, "done": comp_clips if has_comp else 0, "total": total_shots, "pct": comp_pct, "detail": comp_detail, "composed_url": comp.get("url") or "", "composed_at": comp.get("composed_at") or "", "duration_sec": comp_dur, "stale": comp_stale, "stage": "M5 摄影"},
     ]
 
-    from film import acting as _act_p, pipeline_tiers as _pt_p
-    proj_audio_mode = _act_p.normalize_audio_mode((p.source_meta or {}).get("audio_mode"))
-    proj_quality_tier = _pt_p.normalize_quality_tier((p.source_meta or {}).get("quality_tier"))
-    anim_map = (p.source_meta or {}).get("animatic_episodes") or {}
-    anim_ep = anim_map.get(str(ep)) or {}
+    est_shot_n = total_shots or max(12, int(round(float(p.episode_seconds or 60) / 3.2)))
+    ep_cost = _pt_p.estimate_episode_cost(
+        est_shot_n, tier_id=proj_quality_tier,
+        overrides=(p.source_meta or {}).get("production_policy"),
+        episode_no=ep, total_episodes=int(p.episodes or 1),
+    )
+    season_cost = _pt_p.estimate_season_cost(
+        int(p.episodes or 1), shots_per_episode=est_shot_n,
+        tier_id=proj_quality_tier, overrides=(p.source_meta or {}).get("production_policy"),
+    )
+    active_img_cfg, fb_img_chain = _resolve_project_image_cfg(project_id, quality_tier=proj_quality_tier)
+    active_image_info = {
+        "model": str((active_img_cfg or {}).get("model") or "未配置"),
+        "fallbacks": [str(x.get("model") or "") for x in (fb_img_chain or []) if isinstance(x, dict) and x.get("model")],
+    }
     return {
         "project_id": project_id,
         "episode": ep,
+        "episodes_total": int(p.episodes or 1),
         "audio_mode": proj_audio_mode,
         "quality_tier": proj_quality_tier,
         "quality_tier_info": _pt_p.get_quality_tier(proj_quality_tier),
+        "production_policy": proj_pol,
+        "has_policy_overrides": bool((p.source_meta or {}).get("production_policy")),
+        "active_image": active_image_info,
+        "episode_cost": ep_cost,
+        "season_cost": season_cost,
         "animatic": anim_ep,
         "overall_pct": overall_pct,
         "is_complete": is_complete,
@@ -7845,7 +8009,16 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             job_payload_init.get("quality_tier") or (((p_cur.source_meta or {}).get("quality_tier")) if p_cur else "")
         )
         tier_obj = pt_mod.get_quality_tier(quality_tier)
-        tier_spec = tier_obj["spec"]
+        tier_spec = _project_production_policy(
+            p_cur,
+            quality_tier=quality_tier,
+            episode_no=episode_no,
+            overrides=job_payload_init.get("production_policy"),
+        )
+        # V4.5 导演单声源铁律：商业混动模式下若仍为 first_frame_native，自动统一为 tts_r2v，
+        # 确保 30% 真视频镜与 70% 动态漫镜由同一 CosyVoice/Qwen-Audio 声优驱动，杜绝同集双声优割裂！
+        if str(tier_spec.get("video_coverage_mode") or "") == "hybrid_hero" and audio_mode == "first_frame_native":
+            audio_mode = "tts_r2v"
         sc = s.scalars(select(jobs_db.Script).where(
             jobs_db.Script.project_id == project_id,
             jobs_db.Script.episode_id == episode_no,
@@ -7886,8 +8059,8 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         _abort_if_cancelled()
         _beat(step="casting", message="正在生成角色「%s」正面中性定妆照…" % cname)
         gen_character_portrait(project_id, cid, {"view": "front_neutral", "quality_tier": quality_tier})
-    # V4.0 Wave 2 聚焦主角双视角装束包：仅对高清顶流档的前 ≤2 位核心主角补齐全身立绘（以正面中性定妆为参考锁脸锁衣）
-    if quality_tier == "hd_flagship":
+    # V4.5 前置重投母图：commercial_hybrid 与 hd_flagship 均对前 ≤2 位核心主角补齐全身装束立绘（整季 500 集复用）
+    if quality_tier in ("commercial_hybrid", "hd_flagship"):
         with Session() as s:
             _lead_chars = s.scalars(select(jobs_db.Character).where(
                 jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
@@ -7906,7 +8079,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 pass
     _beat(step="locations", message="正在生成核心场景定景基准图…")
     try:
-        generate_location_anchors(project_id, {"quality_tier": quality_tier, "generate_reverse": (quality_tier == "hd_flagship")})
+        generate_location_anchors(project_id, {"quality_tier": quality_tier, "generate_reverse": (quality_tier in ("commercial_hybrid", "hd_flagship"))})
     except HTTPException as _loc_he:
         if _loc_he.status_code != 422:
             raise
@@ -7914,7 +8087,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
     # 2.5) V2.0 核心生物/道具资产库（PROP_01..）：锁定全剧第一道具/活体生物的外观与体型比例
     _beat(step="props", message="正在提取并锁定核心道具/生物资产锚点…")
     try:
-        generate_prop_anchors(project_id, {})
+        generate_prop_anchors(project_id, {"quality_tier": quality_tier})
     except Exception:  # noqa: BLE001
         pass
 
@@ -7977,6 +8150,32 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         msg = "；".join(str(b.get("detail") or b.get("message") or b) for b in qc["blockers"][:2])
         _fail("qc", "门禁拦截", msg[:240])
 
+    # 3.5) V4.5 前置混动分镜标定（在关键帧生成前确定每镜 render_mode，省去动态漫镜的无谓 last_frame 尾帧生图费！）
+    with Session() as s:
+        pre_shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode_no,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        if pre_shots:
+            pre_plan = pt_mod.select_hybrid_video_shots(
+                [{"shot_no": sh.shot_no, "size": sh.size, "angle": sh.angle, "move": sh.move,
+                  "dialogue": sh.dialogue or "", "prompt": sh.prompt or "", "continuity": sh.continuity or {}}
+                 for sh in pre_shots],
+                policy=tier_spec,
+            )
+            for sh in pre_shots:
+                cont = dict(sh.continuity or {})
+                vst = cont.get("video_status") or ""
+                vurl = cont.get("video_url") or ""
+                if sh.shot_no in pre_plan["video_shot_nos"] or (vst == "已完成" and media_cache.is_media_url(vurl)):
+                    cont["render_mode"] = "i2v"
+                else:
+                    cont["render_mode"] = "animatic_hybrid"
+                cont["hybrid_plan_reason"] = pre_plan["reasons"].get(sh.shot_no) or ""
+                sh.continuity = cont
+                flag_modified(sh, "continuity")
+            s.commit()
+
     # 4) 批量关键帧（仅认真实媒体 URL；失败自动重试 1 次，仍失败则阻断）
     with Session() as s:
         todo_kf = [
@@ -8013,9 +8212,10 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
         _fail("keyframes", "关键帧生成存在失败镜", "以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
 
-    # 5) 情感+声道变调配音（first_frame_tts / tts_r2v 或 零视频费动态漫 / Gate 2 预演必走）
+    # 5) 情感+声道变调配音（first_frame_tts / tts_r2v / 商业混动档 / 零视频费动态漫 / Gate 2 预演必走）
     need_ep_tts = (
         audio_mode in ("first_frame_tts", "tts_r2v")
+        or str(tier_spec.get("video_coverage_mode") or "") in ("hybrid_hero", "none_animatic")
         or bool(tier_spec.get("skip_video_generation"))
         or pause_after_animatic
     )
@@ -8084,19 +8284,42 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **review_anim)
         return review_anim
 
-    # 6) 整集 4 路并发视频渲染（关键帧已在步骤 4 齐备；含 429 指数冷却与 FaceDetectionSuspect 自动自愈）
+    # 6) 整集视频渲染（支持 V4.5 商业混动爆点精选：仅对选中爆点镜调云端 I2V，其余镜头 0 视频费走 1080P 精修动态漫！）
     with Session() as s:
         all_ep_shots = s.scalars(select(jobs_db.Shot).where(
             jobs_db.Shot.project_id == project_id,
             jobs_db.Shot.episode_id == episode_no,
         ).order_by(jobs_db.Shot.shot_no)).all()
+        hybrid_plan = pt_mod.select_hybrid_video_shots(
+            [
+                {
+                    "shot_no": sh.shot_no, "size": sh.size, "angle": sh.angle, "move": sh.move,
+                    "dialogue": sh.dialogue or "", "prompt": sh.prompt or "",
+                    "continuity": sh.continuity or {},
+                }
+                for sh in all_ep_shots
+            ],
+            policy=tier_spec,
+        )
+        target_vid_nos = hybrid_plan["video_shot_nos"]
         pending_vid = []   # list of (sid, sno)
         running_vid = []   # list of (sid, sno)
         submitted_at = {}
         for sh in all_ep_shots:
-            cont = sh.continuity or {}
+            cont = dict(sh.continuity or {})
             vst = cont.get("video_status") or ""
             vurl = cont.get("video_url") or ""
+            if sh.shot_no not in target_vid_nos:
+                if not (vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl))):
+                    cont["render_mode"] = "animatic_hybrid"
+                    cont["hybrid_plan_reason"] = hybrid_plan["reasons"].get(sh.shot_no) or "1080P 精修关键帧动态漫"
+                    sh.continuity = cont
+                    flag_modified(sh, "continuity")
+                continue
+            cont["render_mode"] = "i2v"
+            cont["hybrid_plan_reason"] = hybrid_plan["reasons"].get(sh.shot_no) or "爆点镜真视频"
+            sh.continuity = cont
+            flag_modified(sh, "continuity")
             if vst == "已完成" and (media_cache.is_media_url(vurl) or media_cache.is_remote_url(vurl)):
                 continue
             if vst == "生成中" and cont.get("video_task_id"):
@@ -8104,8 +8327,9 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 submitted_at[sh.id] = float(cont.get("video_submitted_at") or _t.time())
             else:
                 pending_vid.append((sh.id, sh.shot_no))
+        s.commit()
 
-    total_v = len(all_ep_shots)
+    total_v = max(1, len(target_vid_nos)) if target_vid_nos else 0
     retries = {}
     fallback_primary = {}
     face_healed = set()
@@ -8138,6 +8362,8 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 _gen_body = {
                     "audio_mode": audio_mode,
                     "quality_tier": quality_tier,
+                    "resolution": str(tier_spec.get("video_gen_resolution") or "720P"),
+                    "tight_duration": True,
                     "force_primary_video": (not bool(tier_spec.get("use_multi_model_video", True))),
                 }
                 if sid in fallback_primary:
@@ -8229,9 +8455,10 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
         _fail("video", "部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed), f_desc[:260])
 
-    # 6.5) 闭环自愈红线 R3：高清顶流档启用；标准省钱档跳过 VLM 抽帧重拍以省额度
+    # 6.5) 闭环自愈红线 R3：受 max_video_heal_per_ep 预算封顶控制（0 则彻底跳过），且仅巡检真视频镜
     _abort_if_cancelled()
-    for _r3_run in ((1,) if bool(tier_spec.get("enable_r3_r5_heal", True)) else ()):
+    _max_heal_ep = int(tier_spec["max_video_heal_per_ep"]) if tier_spec.get("max_video_heal_per_ep") is not None else 2
+    for _r3_run in ((1,) if (bool(tier_spec.get("enable_r3_r5_heal", True)) and _max_heal_ep > 0 and target_vid_nos) else ()):
       try:
         from film.qc import release_gate as _rg_pipe
         _beat(step="video_qc", message="正在执行红线 R3 原始视频抽帧巡检（防 AI 乱码字/场景缩水/分身）…")
@@ -8254,8 +8481,9 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                     "video_path": media_cache.local_media_path((sh.continuity or {}).get("video_url") or "") or "",
                 }
                 for sh in _sh_rows_r3
+                if sh.shot_no in target_vid_nos
             ]
-            _sno_to_id = {sh.shot_no: sh.id for sh in _sh_rows_r3}
+            _sno_to_id = {sh.shot_no: sh.id for sh in _sh_rows_r3 if sh.shot_no in target_vid_nos}
             _text_cfg_r3 = _project_model_config(project_id).get("text", {})
             _ep_meta_r3 = {
                 "title": _p_r3.title if _p_r3 else "",
@@ -8283,7 +8511,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 if sno_i in _sno_to_id and sno_i not in seen_sno:
                     seen_sno.add(sno_i)
                     heal_targets.append((_sno_to_id[sno_i], sno_i, str(iss.get("code") or ""), str(iss.get("detail") or "")))
-                if len(heal_targets) >= 3:
+                if len(heal_targets) >= _max_heal_ep:
                     break
             if heal_targets:
                 _beat(step="video_qc", message="R3 拦截 %d 镜问题视频（%s），自动重拍自愈中…" % (
@@ -8303,11 +8531,17 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                                 _hsh.prompt = ((_hsh.prompt or "") + "。" + fix_note).strip("。")
                                 s.commit()
                         try:
-                            batch_shots(project_id, {"shot_ids": [h_sid], "episode": episode_no})
+                            batch_shots(project_id, {"shot_ids": [h_sid], "episode": episode_no, "quality_tier": quality_tier})
                         except Exception:  # noqa: BLE001
                             pass
                     try:
-                        hv = gen_shot_video(h_sid, {"force": True, "audio_mode": audio_mode})
+                        hv = gen_shot_video(h_sid, {
+                            "force": True, "audio_mode": audio_mode,
+                            "quality_tier": quality_tier,
+                            "resolution": str(tier_spec.get("video_gen_resolution") or "720P"),
+                            "tight_duration": True,
+                            "force_primary_video": (not bool(tier_spec.get("use_multi_model_video", True))),
+                        })
                         if hv.get("status") == "生成中":
                             heal_running.append((h_sid, h_sno))
                             heal_sub_at[h_sid] = _t.time()
@@ -8329,9 +8563,9 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
       except Exception:  # noqa: BLE001
         pass
 
-    # 6.6) 闭环自愈红线 R5：高清顶流档启用；标准省钱档跳过自动重拍
+    # 6.6) 闭环自愈红线 R5：受 max_video_heal_per_ep 封顶，且透传档位与 720P/1080P 分辨率
     _abort_if_cancelled()
-    for _r5_run in ((1,) if bool(tier_spec.get("enable_r3_r5_heal", True)) else ()):
+    for _r5_run in ((1,) if (bool(tier_spec.get("enable_r3_r5_heal", True)) and _max_heal_ep > 0 and target_vid_nos) else ()):
       try:
         from film.qc import release_gate as _rg_r5
         _beat(step="video_qc", message="正在执行红线 R5 语音听写保真核验（防模型尾段串词/漏句）…")
@@ -8351,11 +8585,11 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 }
                 for sh in _sh_rows_r5
             ]
-            _sno_to_id_r5 = {sh.shot_no: sh.id for sh in _sh_rows_r5}
+            _sno_to_id_r5 = {sh.shot_no: sh.id for sh in _sh_rows_r5 if sh.shot_no in target_vid_nos}
         r5_res = _rg_r5.check_asr_speech_fidelity(_r5_inputs)
         if r5_res.get("verdict") == "fail" and r5_res.get("failed_shots"):
             r5_targets = []
-            for fitem in (r5_res.get("failed_shots") or [])[:3]:
+            for fitem in (r5_res.get("failed_shots") or [])[:_max_heal_ep]:
                 sno_i = int(fitem.get("shot_no") or 0)
                 if sno_i in _sno_to_id_r5:
                     r5_targets.append((_sno_to_id_r5[sno_i], sno_i))
@@ -8369,6 +8603,9 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                     try:
                         hv = gen_shot_video(h_sid, {
                             "force": True, "audio_mode": audio_mode,
+                            "quality_tier": quality_tier,
+                            "resolution": str(tier_spec.get("video_gen_resolution") or "720P"),
+                            "force_primary_video": (not bool(tier_spec.get("use_multi_model_video", True))),
                             "tight_duration": True, "anti_adlib": True,
                         })
                         if hv.get("status") == "生成中":
@@ -8480,26 +8717,67 @@ def _run_inline_auto_produce_thread(project_id: int, episode_no: int, job_id: in
 
 @app.put("/api/dramas/{project_id}/quality-tier")
 def update_project_quality_tier(project_id: int, body: dict):
-    """V3.0 切换项目默认画质流水线档位（hd_flagship / standard_draft / animatic_preview）。"""
+    """V4.5 配置项目画质流水线档位与自定义生产成本策略（商业混动 / 不差钱全高清 / 经济全动态 / 零视频动态漫 + 混动比例/分辨率/长季漏斗）。"""
     from film import pipeline_tiers as pt_mod
-    raw_t = str((body or {}).get("quality_tier") or "").strip().lower()
-    if raw_t not in ("hd_flagship", "standard_draft", "animatic_preview"):
+    body = body or {}
+    raw_t = str(body.get("quality_tier") or "").strip().lower()
+    if raw_t and raw_t not in pt_mod.VALID_QUALITY_TIERS:
         raise HTTPException(status_code=422, detail="画质流水线档位非法：%r" % raw_t)
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         if p is None:
             raise HTTPException(status_code=404, detail="项目不存在")
         sm = dict(p.source_meta or {})
-        sm["quality_tier"] = raw_t
+        eff_t = raw_t or pt_mod.normalize_quality_tier(sm.get("quality_tier") or "")
+        sm["quality_tier"] = eff_t
+        if "production_policy" in body and isinstance(body.get("production_policy"), dict):
+            raw_ov = body["production_policy"]
+            # 严格校验自定义生产策略字段类型与枚举（防脏值写入引发 500）
+            if raw_ov.get("video_coverage_mode") is not None and raw_ov["video_coverage_mode"] not in pt_mod.VALID_VIDEO_COVERAGE_MODES:
+                raise HTTPException(status_code=422, detail="video_coverage_mode 非法：%r" % raw_ov["video_coverage_mode"])
+            if raw_ov.get("video_gen_resolution") is not None and str(raw_ov["video_gen_resolution"]).upper() not in pt_mod.VALID_VIDEO_GEN_RESOLUTIONS:
+                raise HTTPException(status_code=422, detail="video_gen_resolution 非法：%r" % raw_ov["video_gen_resolution"])
+            if raw_ov.get("season_funnel_mode") is not None and str(raw_ov["season_funnel_mode"]).lower() not in pt_mod.VALID_SEASON_FUNNEL_MODES:
+                raise HTTPException(status_code=422, detail="season_funnel_mode 非法：%r" % raw_ov["season_funnel_mode"])
+            for num_k in ("hybrid_video_ratio", "max_video_heal_per_ep", "funnel_boost_episodes"):
+                if raw_ov.get(num_k) is not None:
+                    try:
+                        float(raw_ov[num_k])
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=422, detail="%s 必须为数字：%r" % (num_k, raw_ov[num_k]))
+            cur_ov = dict(sm.get("production_policy") or {}) if isinstance(sm.get("production_policy"), dict) else {}
+            if body.get("reset_policy"):
+                cur_ov = {}
+            for k in (
+                "video_coverage_mode", "hybrid_video_ratio", "video_gen_resolution",
+                "prefer_flagship_image", "max_video_heal_per_ep", "season_funnel_mode", "funnel_boost_episodes",
+            ):
+                if k in raw_ov and raw_ov[k] is not None:
+                    cur_ov[k] = raw_ov[k]
+            sm["production_policy"] = cur_ov
+        elif raw_t and bool(body.get("reset_policy", True)):
+            # 切换大档位时重置旧覆盖项，避免旧档位的 video_gen_resolution 锁死新档位
+            sm.pop("production_policy", None)
         p.source_meta = sm
         flag_modified(p, "source_meta")
         s.commit()
-    return {"project_id": project_id, "quality_tier": raw_t, "tier": pt_mod.get_quality_tier(raw_t)}
+        pol = _project_production_policy(p, quality_tier=eff_t, episode_no=1)
+        est_sh_u = max(12, int(round(float(p.episode_seconds or 60) / 3.2)))
+        ep_c = pt_mod.estimate_episode_cost(est_sh_u, tier_id=eff_t, overrides=sm.get("production_policy"), episode_no=1, total_episodes=int(p.episodes or 1))
+        sea_c = pt_mod.estimate_season_cost(int(p.episodes or 1), shots_per_episode=est_sh_u, tier_id=eff_t, overrides=sm.get("production_policy"))
+    return {
+        "project_id": project_id,
+        "quality_tier": eff_t,
+        "tier": pt_mod.get_quality_tier(eff_t),
+        "production_policy": pol,
+        "episode_cost": ep_c,
+        "season_cost": sea_c,
+    }
 
 
 @app.post("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce")
 def start_episode_auto_produce(project_id: int, episode_no: int, body: dict = None):
-    """启动单集持久化全自动制片（支持 V3.0 三档画质流水线 + Gate 1 四资产审核 + Gate 2 零视频费动态漫预演卡点）。"""
+    """启动单集持久化全自动制片（支持 V4.5 四档可配置混动流水线 + Gate 1 四资产审核 + Gate 2 零视频费动态漫预演卡点）。"""
     import time as _t
     from film import pipeline_tiers as pt_mod
     body = body or {}
@@ -8513,11 +8791,14 @@ def start_episode_auto_produce(project_id: int, episode_no: int, body: dict = No
             if p is None:
                 raise HTTPException(status_code=404, detail="项目不存在")
             eff_tier = pt_mod.normalize_quality_tier(req_tier or ((p.source_meta or {}).get("quality_tier") or ""))
-            if req_tier in ("hd_flagship", "standard_draft", "animatic_preview"):
+            if req_tier in pt_mod.VALID_QUALITY_TIERS:
                 sm_u = dict(p.source_meta or {})
+                if sm_u.get("quality_tier") != eff_tier:
+                    sm_u.pop("production_policy", None)
                 sm_u["quality_tier"] = eff_tier
                 p.source_meta = sm_u
                 flag_modified(p, "source_meta")
+            req_pol_ov = body.get("production_policy") if isinstance(body.get("production_policy"), dict) else None
             existing = s.scalars(select(jobs_db.Job).where(
                 jobs_db.Job.project_id == str(int(project_id)),
                 jobs_db.Job.episode_id == ep,
@@ -8549,6 +8830,7 @@ def start_episode_auto_produce(project_id: int, episode_no: int, body: dict = No
                     "episode_no": ep,
                     "cancel_requested": False,
                     "quality_tier": eff_tier,
+                    "production_policy": req_pol_ov,
                     "pause_after_assets": pause_after_assets,
                     "pause_after_animatic": pause_after_animatic,
                 },
@@ -8694,8 +8976,8 @@ def generate_location_anchors(project_id: int, body: dict = None):
             logline=p.logline or "",
             explicit_aesthetic=str(body.get("aesthetic_preset") or sm.get("aesthetic_preset") or ""),
         )
-        eff_loc_tier = str(body.get("quality_tier") or sm.get("quality_tier") or "hd_flagship").strip().lower()
-        want_reverse = bool(body.get("generate_reverse", eff_loc_tier == "hd_flagship"))
+        eff_loc_tier = str(body.get("quality_tier") or sm.get("quality_tier") or "commercial_hybrid").strip().lower()
+        want_reverse = bool(body.get("generate_reverse", eff_loc_tier in ("commercial_hybrid", "hd_flagship")))
         img_cfg, fb_img_cfg = _resolve_project_image_cfg(project_id, quality_tier=eff_loc_tier)
         img_ad = sup_adapter.make_adapter("image", img_cfg)
         real_mode = not isinstance(img_ad, sup_adapter.MockProvider)

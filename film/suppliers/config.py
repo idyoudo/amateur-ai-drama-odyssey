@@ -77,12 +77,13 @@ STARTER_BUNDLES = [
         "group": "海外厂商",
         "site": "ai.google.dev",
         "key_count": 1,
-        "summary": "1 个 Gemini Key 覆盖 Gemini 3.1 Pro 编剧 + Nano Banana 2.1 多角色定妆 + Veo 3.1 原生 4K 音画视频。",
-        "why": "面向 YouTube / TikTok / ReelShort 英文出海短剧，Veo 3.1 原生英文对白与口型表现领先。",
+        "summary": "1 个 Gemini Key 覆盖 Gemini 3.1 Pro 编剧 + Gemini Image (Nano Banana) 皮克斯级多参考图定妆/分镜 + Veo 3.1 原生音画视频。",
+        "why": "多图角色/道具一致性与电影级审美领先（约 ¥0.28/张），搭配商业混动档单集仅需 ¥18–32。",
         "api_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "models": {
             "text": {"name": "Google·Gemini 3.1 Pro", "model": "gemini-3.1-pro"},
-            "image": {"name": "Google·Nano Banana 2.1", "model": "gemini-nano-banana-2.1"},
+            "image": {"name": "Google·Gemini Image (Nano Banana)", "model": "gemini-2.5-flash-image",
+                      "api_url": "https://generativelanguage.googleapis.com/v1beta"},
             "video": {"name": "Google·Veo 3.1", "model": "veo-3.1-generate-001",
                       "api_url": "https://generativelanguage.googleapis.com/v1beta"},
         },
@@ -183,9 +184,12 @@ PRESETS = {
         _preset("OpenAI GPT Image 2.5", "gpt-image-2.5-sunburst",
                 "https://api.openai.com/v1", GROUP_INTL, "openai.com",
                 "盲测质量第一梯队；需账号权限"),
-        _preset("Google Nano Banana 2.1", "gemini-nano-banana-2.1",
-                "https://generativelanguage.googleapis.com/v1beta/openai", GROUP_INTL,
-                "ai.google.dev", "14 张参考图 · 4 角色一致性；需专用适配器"),
+        _preset("Google Gemini 2.5 Flash Image（Nano Banana 官方推荐）", "gemini-2.5-flash-image",
+                "https://generativelanguage.googleapis.com/v1beta", GROUP_INTL,
+                "ai.google.dev", "多参考图角色/道具强一致 · 约 ¥0.28/张 · 原生适配器已内置"),
+        _preset("Google Gemini 3 Pro Image（Nano Banana Pro 旗舰）", "gemini-3-pro-image-preview",
+                "https://generativelanguage.googleapis.com/v1beta", GROUP_INTL,
+                "ai.google.dev", "皮克斯/电影级最高画质多图参考一致性 · 原生适配器已内置"),
         _preset("Black Forest Labs FLUX 3", "flux-3", "https://api.bfl.ai/v1",
                 GROUP_INTL, "bfl.ai", "需确认端点"),
         _preset("Stability AI", "sd3.5-large", "https://api.stability.ai/v2beta",
@@ -478,16 +482,16 @@ PROFILE_TEMPLATES = [
     },
     {
         "id": "google_gemini",
-        "name": "Google Gemini · Veo 3.1",
+        "name": "Google Gemini · Nano Banana 生图 & Veo 3.1",
         "vendor": "google",
         "billing_mode": "payg",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "models": {
             "text": "gemini-3.1-pro",
-            "image": "gemini-nano-banana-2.1",
+            "image": "gemini-2.5-flash-image",
             "video": "veo-3.1-generate-001",
         },
-        "note": "端到端原生音画微表情与口型标杆；文本/图像自动走 /v1beta/openai，视频自动走 /v1beta 长时异步接口。",
+        "note": "多参考图皮克斯级生图（Nano Banana）与 Veo 3.1 标杆；文本走 /v1beta/openai，图像/视频自动走原生 /v1beta；可作为副方案专职 M3/M4 锁母图与关键帧。",
     },
     {
         "id": "custom",
@@ -543,7 +547,7 @@ def derive_kind_url(base_url, kind, url_overrides=None):
     low = u.lower()
     if "generativelanguage.googleapis.com" in low:
         root = u[:-len("/openai")] if low.endswith("/openai") else u
-        if kind == "video":
+        if kind in ("video", "image"):
             return root
         return root + "/openai" if not low.endswith("/openai") else u
     return u

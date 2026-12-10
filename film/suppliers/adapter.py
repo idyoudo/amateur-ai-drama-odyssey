@@ -52,6 +52,8 @@ def make_adapter(kind, kind_cfg):
     if kind == "image":
         if is_ds:
             return adapters.DashScopeImageProvider(key, url, model)
+        if adapters.is_gemini_image_url(url, model):
+            return adapters.GeminiImageProvider(key, url, model)
         if adapters.is_volcengine_ark_url(url, model) or ("seedream" in str(model or "").lower()):
             return adapters.VolcengineSeedreamImageProvider(key, url, model)
         return adapters.OpenAICompatImage(key, url, model)

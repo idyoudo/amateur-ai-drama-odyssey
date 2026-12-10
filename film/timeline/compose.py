@@ -857,51 +857,42 @@ def compose_episode_mp4(
     enable_jl_cuts=True,
     enable_kinetic_fx=True,
 ):
-    """V4.0 商业级解耦 EDL 四轨混音 + 情绪动态人声与空间混响 + 同场 CIE-Lab 校色/胶片颗粒 + J/L-Cut 合成器。"""
+    """V4.5 商业混动无缝合成器：原生支持 I2V 真视频与 1080P 关键帧缓动动态漫同轨混剪，
+    统一经解耦 EDL 四轨混音 + 情绪动态人声与空间混响 + 同场 CIE-Lab 校色/胶片颗粒 + J/L-Cut 交付。
+    """
     import re as _re_sub
+    from concurrent.futures import ThreadPoolExecutor
     from film.audio import sound_engine as _snd
     from film.timeline import color_match as _cm, edl as _edl
     if not ffmpeg_available():
         raise RuntimeError("当前环境未安装 ffmpeg/ffprobe，无法在服务端合成整集 MP4")
-    valid = [c for c in (clips or []) if c.get("video_path") and os.path.isfile(c["video_path"])]
-    if not valid:
-        raise ValueError("本集没有可用的本地镜头视频文件")
+
+    raw_valid = [
+        c for c in (clips or [])
+        if (c.get("video_path") and os.path.isfile(c["video_path"]))
+        or (c.get("image_path") and os.path.isfile(c["image_path"]))
+    ]
+    if not raw_valid:
+        raise ValueError("本集没有可用的本地镜头视频或关键帧图片文件")
 
     if target_width and target_height:
         w, h = int(target_width), int(target_height)
     else:
-        first_info = _probe_media(valid[0]["video_path"])
-        w = first_info["width"] or 720
-        h = first_info["height"] or 1280
-        if max(w, h) > 1280:
+        first_v = next((c["video_path"] for c in raw_valid if c.get("video_path") and os.path.isfile(c["video_path"])), None)
+        if first_v:
+            first_info = _probe_media(first_v)
+            w = first_info["width"] or 720
+            h = first_info["height"] or 1280
+        else:
+            w, h = 1080, 1920
+        if max(w, h) > 1280 and first_v:
             scale = 1280.0 / float(max(w, h))
             w = int(round(w * scale))
             h = int(round(h * scale))
     w = max(2, w - (w % 2))
     h = max(2, h - (h % 2))
+    fps_i = max(12, int(fps or 24))
     lufs_i = max(-24.0, min(-14.0, float(target_lufs if target_lufs is not None else -16.0)))
-
-    # V4.0 Wave 1A：预计算同场跨模型 CIE-Lab 色彩/曝光匹配参数（消除 Seedance/Kling/Wan 切镜跳闪）
-    color_match_list = []
-    color_matched_clips = 0
-    if enable_color_match and len(valid) >= 2:
-        stats_in = []
-        for c in valid:
-            v_st = None
-            try:
-                _pi = _probe_media(c["video_path"])
-                v_st = _cm.extract_video_midpoint_color_stats(c["video_path"], duration_sec=_pi.get("duration") or 2.0)
-            except Exception:  # noqa: BLE001
-                v_st = None
-            stats_in.append({
-                "scene_no": int(c.get("scene_no") or 1),
-                "is_flashback": bool(c.get("is_flashback")),
-                "stats": v_st,
-            })
-        color_match_list = _cm.compute_scene_color_matches(stats_in)
-        color_matched_clips = sum(1 for x in color_match_list if x.get("needed"))
-    else:
-        color_match_list = [{"needed": False} for _ in valid]
 
     voice_count = 0
     sub_count = 0
@@ -910,8 +901,104 @@ def compose_episode_mp4(
     segments_meta = []
     global_sub_cues = []
     global_t_acc = 0.0
+    hybrid_i2v_clips = 0
+    hybrid_animatic_clips = 0
 
     with tempfile.TemporaryDirectory(prefix="aado_compose_") as tmpdir:
+        # V4.5 商业混动无缝预处理：对缺少真视频（或显式 render_mode='animatic_hybrid'）的镜头并发渲染 1080P 余弦缓动微动底片
+        def _prep_hybrid_clip(item):
+            idx_h, c_in = item
+            has_vid = bool(c_in.get("video_path") and os.path.isfile(c_in["video_path"]))
+            force_anim = (str(c_in.get("render_mode") or "") == "animatic_hybrid")
+            if has_vid and not force_anim:
+                return idx_h, dict(c_in), "i2v"
+            img_p = c_in.get("image_path")
+            if not (img_p and os.path.isfile(img_p)):
+                return idx_h, dict(c_in), "i2v"
+            ap_h = c_in.get("voice_path") if mix_voice else None
+            vd_h = 0.0
+            if ap_h and os.path.isfile(ap_h):
+                try:
+                    vd_h = float(_probe_media(ap_h).get("duration") or 0.0)
+                except Exception:  # noqa: BLE001
+                    vd_h = 0.0
+            t_ms = c_in.get("duration_target_ms")
+            if vd_h > 0.25:
+                cd_h = max(2.1, min(7.8, vd_h + 0.50))
+            elif t_ms:
+                cd_h = max(1.8, min(5.0, float(t_ms) / 1000.0))
+            else:
+                cd_h = 3.0 if str(c_in.get("dialogue") or "").strip() else 2.2
+            nf_h = max(int(round(1.6 * float(fps_i))), int(round(cd_h * float(fps_i))))
+            cd_exact = round(float(nf_h) / float(fps_i), 4)
+            seg_anim = os.path.join(tmpdir, "hybrid_anim_%04d.mp4" % idx_h)
+            want_shake = bool(enable_kinetic_fx and (
+                str(c_in.get("sfx_cue") or "") in ("impact_boom", "slap_hit", "riser_drop")
+                or bool(c_in.get("is_kinetic"))
+            ))
+            vf_anim = build_animatic_motion_filter(c_in.get("move"), w, h, nf_h, fps=fps_i, impact_shake=want_shake)
+            cmd_a = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", img_p,
+                "-vf", vf_anim,
+                "-frames:v", str(nf_h),
+                "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15",
+                "-pix_fmt", "yuv420p", "-video_track_timescale", "24000",
+                seg_anim,
+            ]
+            pr_a = subprocess.run(cmd_a, capture_output=True, text=True, timeout=120)
+            if pr_a.returncode != 0:
+                raise RuntimeError("混动动态漫镜头 %s 渲染失败：%s" % (c_in.get("shot_no") or (idx_h + 1), (pr_a.stderr or "")[:240]))
+            mc = dict(c_in)
+            mc["video_path"] = seg_anim
+            mc["audio_driven"] = True
+            mc["use_native_audio"] = False
+            mc["duration_target_ms"] = int(round(cd_exact * 1000))
+            mc["render_mode"] = "animatic_hybrid"
+            return idx_h, mc, "animatic"
+
+        need_anim_cnt = sum(
+            1 for c in raw_valid
+            if (str(c.get("render_mode") or "") == "animatic_hybrid")
+            or not (c.get("video_path") and os.path.isfile(c["video_path"]))
+        )
+        if need_anim_cnt > 0:
+            with ThreadPoolExecutor(max_workers=min(4, max(1, need_anim_cnt))) as ex_h:
+                prepped = list(ex_h.map(_prep_hybrid_clip, enumerate(raw_valid)))
+            valid = []
+            for _, mc, kind_m in sorted(prepped, key=lambda x: x[0]):
+                valid.append(mc)
+                if kind_m == "animatic":
+                    hybrid_animatic_clips += 1
+                else:
+                    hybrid_i2v_clips += 1
+        else:
+            valid = [dict(c) for c in raw_valid]
+            hybrid_i2v_clips = len(valid)
+
+        # V4.0 Wave 1A：预计算同场跨模型（含 I2V 与混动动态漫之间！）CIE-Lab 色彩/曝光匹配参数，彻底消除切镜跳闪
+        color_match_list = []
+        color_matched_clips = 0
+        if enable_color_match and len(valid) >= 2:
+            stats_in = []
+            for c in valid:
+                v_st = None
+                try:
+                    _pi = _probe_media(c["video_path"])
+                    v_st = _cm.extract_video_midpoint_color_stats(c["video_path"], duration_sec=_pi.get("duration") or 2.0)
+                except Exception:  # noqa: BLE001
+                    v_st = None
+                stats_in.append({
+                    "scene_no": int(c.get("scene_no") or 1),
+                    "is_flashback": bool(c.get("is_flashback")),
+                    "stats": v_st,
+                })
+            color_match_list = _cm.compute_scene_color_matches(stats_in)
+            color_matched_clips = sum(1 for x in color_match_list if x.get("needed"))
+        else:
+            color_match_list = [{"needed": False} for _ in valid]
+
         seg_v_paths = []
         seg_dlg_paths = []
 
@@ -949,7 +1036,12 @@ def compose_episode_mp4(
             raw_dur = v_info["duration"]
             is_audio_driven = bool(clip.get("audio_driven"))
             use_native_audio = bool(clip.get("use_native_audio"))
-            if is_audio_driven or use_native_audio:
+            is_hybrid_anim = (str(clip.get("render_mode") or "") == "animatic_hybrid")
+            if is_hybrid_anim:
+                # 混动动态漫底片无 AI 尾帧飘移，保留完整余弦缓出阻尼帧
+                trim_head = 0.0
+                trim_tail = 0.0
+            elif is_audio_driven or use_native_audio:
                 trim_head = 0.0
                 trim_tail = 0.12 if raw_dur >= 3.2 else 0.0
             else:
@@ -994,12 +1086,12 @@ def compose_episode_mp4(
                 is_audio_driven=is_audio_driven, use_native_audio=eff_use_native,
                 dialogue=dialogue,
             )
-            base_frames = max(int(round(1.4 * float(fps))), int(round(out_dur * float(fps))))
-            freeze_frames = int(round(cliff_freeze_sec * float(fps))) if is_cliff_freeze else 0
+            base_frames = max(int(round(1.4 * float(fps_i))), int(round(out_dur * float(fps_i))))
+            freeze_frames = int(round(cliff_freeze_sec * float(fps_i))) if is_cliff_freeze else 0
             n_frames = base_frames + freeze_frames
-            base_dur = round(float(base_frames) / float(fps), 6)
-            out_dur = round(float(n_frames) / float(fps), 6)
-            n_samples = int(round(float(n_frames) * 48000.0 / float(fps)))
+            base_dur = round(float(base_frames) / float(fps_i), 6)
+            out_dur = round(float(n_frames) / float(fps_i), 6)
+            n_samples = int(round(float(n_frames) * 48000.0 / float(fps_i)))
 
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
             space_flt = _snd.build_dialogue_space_filter(ambient_sound=amb_key, emotion_tier=emotion_tier)
@@ -1060,11 +1152,12 @@ def compose_episode_mp4(
             src_trim_dur = base_dur / max(1.0, float(v_pts_scale))
             pts_expr = "(PTS-STARTPTS)*%.5f" % v_pts_scale if abs(v_pts_scale - 1.0) >= 0.005 else "PTS-STARTPTS"
             sfx_key = str(clip.get("sfx_cue") or "none").strip().lower()
-            do_shake = bool(enable_kinetic_fx and sfx_key in ("slap_hit", "impact_boom"))
+            # 混动动态漫已在 _prep_hybrid_clip 烘焙过一次震屏，主循环禁用重复震屏防眩晕
+            do_shake = bool(enable_kinetic_fx and sfx_key in ("slap_hit", "impact_boom") and not is_hybrid_anim)
             vf_parts = [
                 "trim=start=%.6f:duration=%.6f" % (trim_head, src_trim_dur),
                 "setpts=%s" % pts_expr,
-                "fps=%d" % int(fps),
+                "fps=%d" % fps_i,
             ]
             if do_shake:
                 vf_parts.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w + 24, h + 24))
@@ -1075,12 +1168,17 @@ def compose_episode_mp4(
             else:
                 vf_parts.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h))
                 vf_parts.append("crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h))
-            if enable_unsharp:
-                vf_parts.append("unsharp=3:3:0.35:3:3:0.0")
+            # 光学质感弥合：720P 超分 I2V 加强锐化（0.55），1080P 原生动态漫轻柔微焦匹配（sigma=0.30）+ 共享胶片颗粒，消除锐度断层
+            if is_hybrid_anim and hybrid_i2v_clips > 0:
+                vf_parts.append("gblur=sigma=0.30")
+            elif enable_unsharp:
+                is_upscaled_i2v = (int(v_info.get("width") or 0) > 0 and int(v_info.get("width") or 0) < w)
+                vf_parts.append("unsharp=5:5:0.55:3:3:0.0" if is_upscaled_i2v else "unsharp=3:3:0.35:3:3:0.0")
             vf_parts.append("setsar=1")
-            # V4.0 同场跨模型 CIE-Lab 校色 + 极轻统一电影胶片颗粒（置于字幕与淡入淡出之前）
+            # V4.0 同场跨模型 CIE-Lab 校色 + 统一电影胶片颗粒（置于字幕与淡入淡出之前）
             cm_params = color_match_list[idx] if idx < len(color_match_list) else None
-            cm_vf = _cm.build_color_match_vf(cm_params, enable_film_grain=bool(enable_film_grain), grain_strength=3)
+            eff_grain = 4 if (hybrid_i2v_clips > 0 and hybrid_animatic_clips > 0) else 3
+            cm_vf = _cm.build_color_match_vf(cm_params, enable_film_grain=bool(enable_film_grain), grain_strength=eff_grain)
             if cm_vf:
                 vf_parts.extend(cm_vf)
             if enable_color_grade:
@@ -1301,6 +1399,8 @@ def compose_episode_mp4(
         "ok": True,
         "path": out_path,
         "clips": len(valid),
+        "hybrid_i2v_clips": hybrid_i2v_clips,
+        "hybrid_animatic_clips": hybrid_animatic_clips,
         "voice_clips": voice_count,
         "subtitle_clips": sub_count,
         "asr_aligned_clips": asr_aligned_clips,

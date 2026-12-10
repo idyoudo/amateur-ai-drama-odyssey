@@ -916,11 +916,11 @@ function pickSource(kind) {
   refreshFormatRec();
 }
 let _recipe = "";
-let _qualityTier = "hd_flagship";
+let _qualityTier = "commercial_hybrid";
 function pickQualityTier(tid) {
   const tiers = (window._FMTS && window._FMTS.quality_tiers) || [];
   const t = tiers.find(x => x.id === tid);
-  _qualityTier = t ? t.id : (tid || "hd_flagship");
+  _qualityTier = t ? t.id : (tid || "commercial_hybrid");
   const hid = $("#pf_quality_tier");
   if (hid) hid.value = _qualityTier;
   $$("#pf_qtier_grid .source-card").forEach(c => c.classList.toggle("on", c.dataset.qtier === _qualityTier));
@@ -957,7 +957,7 @@ function updateCreateSummary() {
   set("sum_recipe", curRec ? curRec.name.split("（")[0] : "自定义自由组合");
   const qtiers = (window._FMTS && window._FMTS.quality_tiers) || [];
   const curQt = qtiers.find(t => t.id === _qualityTier);
-  set("sum_quality_tier", curQt ? curQt.label.replace(/（默认）/, "") : "高清顶流流水线");
+  set("sum_quality_tier", curQt ? curQt.label.replace(/（默认推荐）|（默认）/, "") : "番茄商业混动档");
   const aesEl = $("#pf_aesthetic");
   set("sum_aesthetic", aesEl && aesEl.selectedOptions[0] ? aesEl.selectedOptions[0].textContent.replace(/^审美宪章：/, "") : "—");
   const pacEl = $("#pf_pacing");
@@ -1006,14 +1006,15 @@ async function refreshFormatRec() {
 function projectCreateBody(platformOpts, fmts) {
   const recipes = (fmts && fmts.production_recipes) || [];
   const qtiers = (fmts && fmts.quality_tiers) || [
-    { id: "hd_flagship", label: "高清顶流流水线（默认）", badge: "默认 · 顶流画质", tagline: "1080P 全高清 + 旗舰生图 2抽1 + 三模型混编", cost_range_zh: "约 ¥150–350 / 集（高 Token 消耗）" },
-    { id: "standard_draft", label: "标准省钱流水线", badge: "省 65% 额度", tagline: "720P 极速成片 + 百炼 Wan 3.0 单主方案", cost_range_zh: "约 ¥50–100 / 集（经济试跑）" },
-    { id: "animatic_preview", label: "零视频费动态漫预演", badge: "0 视频 Token · ¥10/集", tagline: "1080P 精修关键帧 + 真实配音 + 电影推拉微动 + 字幕", cost_range_zh: "约 ¥5–12 / 集（省 95% 额度）" },
+    { id: "commercial_hybrid", label: "番茄商业混动档（默认推荐）", badge: "默认 · 省 80% 顶流画质", tagline: "Gemini/Seedream 电影级母图 + 30% 爆点 720P I2V 超分 + 70% 1080P 动态漫", cost_range_zh: "约 ¥18–32 / 集（500 集约 ¥1–1.5 万）" },
+    { id: "hd_flagship", label: "不差钱 · 全量高清顶流档", badge: "100% 真视频 · 1080P", tagline: "全集 100% 镜头原生 1080P 三模型混编 + 2 抽 1 选美 + 全量自愈", cost_range_zh: "约 ¥140–250 / 集（高预算精品样片）" },
+    { id: "standard_draft", label: "经济全动态档", badge: "100% 720P · 省 70%", tagline: "全镜头 720P 单主方案 + 精准控秒", cost_range_zh: "约 ¥40–60 / 集（全动态省钱档）" },
+    { id: "animatic_preview", label: "零视频费动态漫档", badge: "0 视频 Token · ¥10/集", tagline: "1080P 精修关键帧 + 真实配音 + 电影缓动推拉 + 字幕", cost_range_zh: "约 ¥6–12 / 集（测款省 95%）" },
   ];
   const qtierCards = qtiers.map(t => `
-    <div class="source-card ${t.id === "hd_flagship" ? "on" : ""}" data-qtier="${esc(t.id)}" onclick="pickQualityTier('${esc(t.id)}')">
+    <div class="source-card ${t.id === "commercial_hybrid" ? "on" : ""}" data-qtier="${esc(t.id)}" onclick="pickQualityTier('${esc(t.id)}')">
       <b>${esc(t.label)}</b>
-      <small style="color:${t.id === "hd_flagship" ? "var(--accent)" : "var(--ok)"};font-weight:500">${esc(t.badge || "")} · ${esc(t.cost_range_zh || "")}</small>
+      <small style="color:${t.id === "commercial_hybrid" ? "var(--ok)" : (t.id === "hd_flagship" ? "var(--accent)" : "var(--dim)")};font-weight:500">${esc(t.badge || "")} · ${esc(t.cost_range_zh || "")}</small>
       <small>${esc(t.tagline || "")}</small>
     </div>`).join("");
   const aesOpts = ((fmts && fmts.aesthetic_presets) || [
@@ -1038,7 +1039,7 @@ function projectCreateBody(platformOpts, fmts) {
       <input type="hidden" name="source_type" id="pf_source_type" value="original">
       <input type="hidden" name="source_method" id="pf_source_method" value="original">
       <input type="hidden" name="production_recipe" id="pf_recipe" value="">
-      <input type="hidden" name="quality_tier" id="pf_quality_tier" value="hd_flagship">
+      <input type="hidden" name="quality_tier" id="pf_quality_tier" value="commercial_hybrid">
 
       <section class="form-section">
         <div class="section-head"><span class="section-no">1</span>
@@ -1062,8 +1063,8 @@ function projectCreateBody(platformOpts, fmts) {
 
       <section class="form-section">
         <div class="section-head"><span class="section-no">⚡</span>
-          <div><h2>画质与模型流水线（默认高清顶流 · 可按预算随时切换）</h2>
-          <p>高清顶流档启用 1080P + 旗舰生图 2 抽 1 + 三模型混编（Token 消耗更高）；也可随时切换省钱档或零视频费动态漫预演</p></div></div>
+          <div><h2>画质与成本流水线（默认番茄商业混动省 80% · 不差钱一键切全高清）</h2>
+          <p>默认启用「商业混动」（Gemini / Seedream 锁死 1080P 母图 + 30% 爆点 720P→1080P 真视频 + 70% 1080P 动态漫，约 ¥18–32/集）；预算充裕时可一键切换全高清 100% 真视频，或切零视频费动态漫预演</p></div></div>
         <div class="source-cards" id="pf_qtier_grid" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr))">${qtierCards}</div>
       </section>
 
@@ -1141,7 +1142,7 @@ function projectCreateBody(platformOpts, fmts) {
         <h3 id="sum_title">未命名项目</h3>
         <div class="summary-rows">
           <div><span>来源</span><b id="sum_source">原创剧本</b></div>
-          <div><span>画质流水线</span><b id="sum_quality_tier">高清顶流流水线</b></div>
+          <div><span>画质流水线</span><b id="sum_quality_tier">番茄商业混动档</b></div>
           <div><span>创作母版</span><b id="sum_recipe">自定义自由组合</b></div>
           <div><span>审美宪章</span><b id="sum_aesthetic">—</b></div>
           <div><span>叙事节奏</span><b id="sum_pacing">—</b></div>
@@ -1192,7 +1193,7 @@ function wireProjectForm(pf) {
     b.platform = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : (b.platform_key || "红果漫剧");
     const initStyleKey = b.init_style_key || "";
     const recipeId = b.production_recipe || "";
-    const qualityTier = b.quality_tier || _qualityTier || "hd_flagship";
+    const qualityTier = b.quality_tier || _qualityTier || "commercial_hybrid";
     const aesPreset = b.aesthetic_preset || "";
     const pacingKey = b.narrative_pacing || "";
     const audioMode = b.audio_mode || "";
@@ -1245,7 +1246,7 @@ async function viewProjectCreate() {
   pf.addEventListener("input", updateCreateSummary);
   pf.addEventListener("change", updateCreateSummary);
   pickSource("original");
-  pickQualityTier("hd_flagship");
+  pickQualityTier("commercial_hybrid");
   if ((fmts.production_recipes || []).length) {
     pickProductionRecipe(fmts.production_recipes[0].id);
   } else {
@@ -1628,17 +1629,43 @@ function startEpisodeAutoProduce(pid, epNo, pauseAfterAssets = false, pauseAfter
     ]
   );
 }
-async function setProjectQualityTier(pid, tierId, epNo) {
+async function setProjectQualityTier(pid, tierId, epNo, policyOverrides) {
   try {
+    const payload = { quality_tier: tierId };
+    if (policyOverrides && typeof policyOverrides === "object") {
+      payload.production_policy = policyOverrides;
+      payload.reset_policy = false;
+    }
     const r = await api(`/api/dramas/${pid}/quality-tier`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ quality_tier: tierId }),
+      body: JSON.stringify(payload),
     });
-    toast("已切换画质流水线：" + ((r.tier && r.tier.label) || tierId), "ok");
+    const ec = r.episode_cost && r.episode_cost.estimated_cny;
+    toast("已更新制片策略：" + ((r.tier && r.tier.label) || tierId) + (ec ? `（预估 ¥${ec}/集）` : ""), "ok");
     _apiCache.clear();
     loadEpisodeProgress(pid, epNo || CUR_EP || 1);
-  } catch (e) { toast("切换画质流水线失败：" + e.message, "bad"); }
+  } catch (e) { toast("更新制片策略失败：" + e.message, "bad"); }
+}
+async function toggleShotRenderMode(shotId, targetMode) {
+  try {
+    await api(`/api/shots/${shotId}/render-mode`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin_render_mode: targetMode }),
+    });
+    toast(
+      targetMode === "i2v"
+        ? "已将该镜置顶锁定为「⚡ 爆点真视频 I2V」"
+        : (targetMode === "animatic_hybrid" ? "已将该镜切回「🎬 1080P 动态漫」省成本" : "已恢复自动混动分配"),
+      "ok"
+    );
+    _apiCache.clear();
+    if (CUR && CUR.id) {
+      loadEpisodeProgress(CUR.id, CUR_EP || 1);
+      if (STAGE === "M5 摄影" || STAGE === "M4 分镜") await renderStage();
+    }
+  } catch (e) { toast("切换渲染模式失败：" + e.message, "bad"); }
 }
 async function generateEpisodeAnimatic(pid, epNo) {
   try {
@@ -1788,17 +1815,69 @@ async function loadEpisodeProgress(pid, epNo) {
           </div>`).join("")}
         </div>`;
     const curAudioMode = d.audio_mode || "first_frame_native";
-    const curQualityTier = d.quality_tier || "hd_flagship";
+    const curQualityTier = d.quality_tier || "commercial_hybrid";
+    const pol = d.production_policy || {};
+    const epCost = d.episode_cost || {};
+    const seaCost = d.season_cost || {};
     const qualityTierOpts = [
-      ["hd_flagship", "⚡ 高清顶流（默认 · 1080P/三模型/2抽1）"],
-      ["standard_draft", "💰 标准省钱（720P/单主方案 · 省65%）"],
-      ["animatic_preview", "🎬 零视频费动态漫（0 视频 Token）"],
+      ["commercial_hybrid", "🔥 商业混动（默认 · 30%爆点视频+70%动态漫 · ¥18–32/集）"],
+      ["hd_flagship", "⚡ 不差钱全高清（100%真视频 · 1080P · ¥140–250/集）"],
+      ["standard_draft", "💰 经济全动态（100% 720P单主方案 · ¥40–60/集）"],
+      ["animatic_preview", "🎬 零视频费动态漫（0 视频 Token · ¥6–12/集）"],
     ];
     const audioModeOpts = [
       ["first_frame_native", "首帧锁死 · 原生音画（连贯优先）"],
       ["first_frame_tts", "首帧锁死 · 独立童声/角色配音（可控声线）"],
       ["tts_r2v", "全模态音频驱动 R2V（强口型）"],
     ];
+    const ratioVal = String(pol.hybrid_video_ratio != null ? pol.hybrid_video_ratio : 0.3);
+    const resVal = String(pol.video_gen_resolution || "720P");
+    const funnelVal = String(pol.season_funnel_mode || "uniform");
+    const estShots = Math.max(1, Number(epCost.shots || 20));
+    const est20 = Math.max(1, Math.round(estShots * 0.2));
+    const est30 = Math.max(1, Math.round(estShots * 0.3));
+    const est50 = Math.max(1, Math.round(estShots * 0.5));
+    const totalEps = Math.max(1, Number(d.episodes_total || seaCost.episodes || 1));
+    const activeImg = d.active_image || {};
+    const activeImgModel = String(activeImg.model || "未配置");
+    const hasFlagshipImg = /gemini|seedream|imagen/i.test(activeImgModel);
+    const imgBadgeHtml = `<span class="pill ${hasFlagshipImg ? "ok" : "gold"}" style="font-size:11px" title="当前生效生图路由：${esc(activeImgModel)}${(activeImg.fallbacks || []).length ? " → 降级：" + esc(activeImg.fallbacks.join(" → ")) : ""}">生图：${esc(activeImgModel)}</span>${!hasFlagshipImg ? ` <a href="javascript:void(0)" onclick="event.stopPropagation();go('models')" style="font-size:11px;color:var(--accent);text-decoration:underline">去配 Gemini/Seedream</a>` : ""}`;
+    const overrideBadgeHtml = d.has_policy_overrides ? `<span class="pill acc" style="font-size:11px">已自定义策略</span>` : "";
+    const funnelBadgeHtml = epCost.funnel_boost_applied ? `<span class="pill gold" style="font-size:11px">🔥 前3集漏斗加码 50%</span>` : "";
+    const policySummary = epCost.estimated_cny != null
+      ? `本集预估 <b>¥${epCost.estimated_cny}</b>（${epCost.video_shots || 0} 镜真视频 ${resVal} + ${epCost.animatic_shots || 0} 镜 1080P 动态漫）${totalEps > 1 && seaCost.season_total_cny != null ? ` · 全季 ${totalEps} 集约 <b>¥${seaCost.season_total_cny}</b>` : ""}`
+      : "";
+    const policyConfigBar = `
+      <details style="margin:8px 0 6px;padding:6px 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surf-2);font-size:12px">
+        <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">⚙️ 混动比例与成本控制策略 ${imgBadgeHtml} ${overrideBadgeHtml} ${funnelBadgeHtml}</span>
+          <span class="muted">${policySummary}</span>
+        </summary>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">
+          <label style="display:inline-flex;align-items:center;gap:6px">真视频占比
+            <select style="height:26px;font-size:12px;padding:0 6px" onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_coverage_mode: this.value==='1'?'all_shots':(this.value==='0'?'none_animatic':'hybrid_hero'), hybrid_video_ratio: Number(this.value)})">
+              <option value="0" ${pol.video_coverage_mode==="none_animatic"?"selected":""}>0%（纯 1080P 动态漫）</option>
+              <option value="0.2" ${pol.video_coverage_mode==="hybrid_hero" && ratioVal==="0.2"?"selected":""}>20% 极省混动（约 ${est20} 镜）</option>
+              <option value="0.3" ${pol.video_coverage_mode==="hybrid_hero" && (ratioVal==="0.3" || !["0.2","0.5"].includes(ratioVal))?"selected":""}>30% 商业混动（推荐·约 ${est30} 镜）</option>
+              <option value="0.5" ${pol.video_coverage_mode==="hybrid_hero" && ratioVal==="0.5"?"selected":""}>50% 强动感混动（约 ${est50} 镜）</option>
+              <option value="1" ${pol.video_coverage_mode==="all_shots"?"selected":""}>100% 全镜头真视频（共 ${estShots} 镜）</option>
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px">云端视频分辨率
+            <select style="height:26px;font-size:12px;padding:0 6px" onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_gen_resolution: this.value})">
+              <option value="720P" ${resVal==="720P"?"selected":""}>720P 生成 → 1080P 锐化超分（省 60%）</option>
+              <option value="1080P" ${resVal==="1080P"?"selected":""}>原生 1080P 直出（高预算顶流）</option>
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px">长季漏斗
+            <select style="height:26px;font-size:12px;padding:0 6px" ${totalEps < 4 ? 'title="仅在总集数 ≥ 4 集时生效"' : ""} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {season_funnel_mode: this.value})">
+              <option value="uniform" ${funnelVal==="uniform"?"selected":""}>全季统一策略</option>
+              <option value="hook_first_3" ${funnelVal==="hook_first_3"?"selected":""} ${totalEps < 4 ? "disabled" : ""}>前 3 集 50% 真视频冲完播，第 4 集起商业混动${totalEps < 4 ? "（需 ≥4 集）" : ""}</option>
+            </select>
+          </label>
+          ${d.has_policy_overrides ? `<button type="button" class="btn ghost sm" onclick="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo})">恢复档位默认</button>` : ""}
+        </div>
+      </details>`;
     box.innerHTML = `
       <div class="ep-prog-head">
         <div class="ep-prog-title">
@@ -1806,7 +1885,7 @@ async function loadEpisodeProgress(pid, epNo) {
           <span class="pill ${d.is_complete ? "ok" : (d.overall_pct > 0 ? "acc" : "")}">${d.overall_pct}%${d.is_complete ? " · 已全部完工" : ` · 剩 ${todos.length} 项待办`}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧画质与模型流水线档位（默认高清顶流）" onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
+          <select style="height:28px;font-size:12px;padding:0 8px;max-width:280px" title="选择本剧画质与成本控制档位（默认商业混动）" onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
             ${qualityTierOpts.map(([k, lbl]) => `<option value="${k}" ${curQualityTier === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
           </select>
           <select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）" onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">
@@ -1819,6 +1898,7 @@ async function loadEpisodeProgress(pid, epNo) {
           ${na.label && (!apRunning || na.trigger === "scroll_composed") && na.trigger !== "auto_produce" ? `<button class="btn ${d.is_complete ? "sm" : "ghost sm"}" onclick="${onNext}">${esc(na.label)}</button>` : ""}
         </div>
       </div>
+      ${policyConfigBar}
       <div class="ep-prog-bar"><i class="${d.is_complete ? "done" : ""}" style="width:${Math.min(100, d.overall_pct || 0)}%"></i></div>
       <div class="ep-prog-steps">
         ${(d.steps || []).map(s => `<button type="button" class="ep-step ${stCls(s.status)}" onclick="pickStage('${esc(s.stage || "M5 摄影")}')" title="${esc(s.detail || "")}">
@@ -2435,13 +2515,28 @@ async function renderMediaGallery() {
           const vErr = cont.video_error || "";
           const hasV = isMediaUrl(cont.video_url);
           const hasA = isMediaUrl(cont.voice_url);
-          const vPillCls = vSt === "生成中" ? "gold" : (vSt === "失败" ? "bad" : (hasV ? "ok" : ""));
-          const vPillTxt = vSt === "生成中" ? "云端渲染中" : (vSt === "失败" ? "生成失败" : (hasV ? "已完成" : "待生视频"));
+          const rMode = cont.render_mode || s.planned_render_mode || "i2v";
+          const isAnimPlanned = rMode === "animatic_hybrid" && !hasV && vSt !== "生成中" && vSt !== "失败";
+          const modeReason = s.planned_reason || cont.hybrid_plan_reason || "";
+          const vPillCls = vSt === "生成中" ? "gold" : (vSt === "失败" ? "bad" : (hasV ? "ok" : (isAnimPlanned ? (hasImg ? "acc" : "") : "")));
+          const vPillTxt = vSt === "生成中"
+            ? "云端渲染中"
+            : (vSt === "失败"
+              ? "生成失败"
+              : (hasV
+                ? "⚡ 真视频已完成"
+                : (isAnimPlanned ? (hasImg ? "🎬 1080P 动态漫就绪" : "🎬 规划为动态漫") : "⚡ 爆点待生视频")));
+          const pinBtn = isAnimPlanned
+            ? `<button class="btn ghost sm" onclick="toggleShotRenderMode(${s.id}, 'i2v')" title="强制将该镜升级为云端真视频 I2V">↑ 升真视频</button> `
+            : (!hasV && vSt !== "生成中"
+              ? `<button class="btn ghost sm" onclick="toggleShotRenderMode(${s.id}, 'animatic_hybrid')" title="将该镜切为 1080P 动态漫以省视频费">↓ 切动态漫</button> `
+              : "");
           return `<tr>
             <td style="white-space:nowrap"><b>镜 ${s.shot_no}</b> <span class="muted">场 ${s.scene_no} · ${s.duration}s</span></td>
             <td style="white-space:nowrap"><span class="pill ${hasImg ? "ok" : ""}" style="font-size:11px">${hasImg ? "有图" : "待出图"}</span></td>
             <td style="min-width:210px;max-width:270px;white-space:normal">
-              <span class="pill ${vPillCls}" style="font-size:11px">${vPillTxt}</span>
+              <span class="pill ${vPillCls}" style="font-size:11px" title="${esc(modeReason)}">${vPillTxt}</span>
+              ${cont.pin_render_mode ? `<span class="pill" style="font-size:10px;margin-left:4px" title="导演手动锁定渲染模式">手动锁</span>` : ""}
               ${vErr ? `<div style="color:var(--bad);font-size:11px;margin-top:4px;line-height:1.45;white-space:normal;word-break:break-word">${esc(vErr)}</div>` : ""}</td>
             <td style="white-space:nowrap">${hasA ? `<audio src="${esc(cont.voice_url)}" controls style="height:28px;max-width:160px"></audio>` : `<span class="muted" style="font-size:11px">未配音</span>`}</td>
             <td class="muted" style="max-width:220px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.dialogue || s.prompt || "")}">${esc((s.dialogue || s.prompt || "—").slice(0, 42))}</td>
@@ -2449,7 +2544,7 @@ async function renderMediaGallery() {
               ${vSt === "生成中" ? `<button class="btn ghost sm" onclick="refreshShotVideo('${s.id}')">刷新</button> ` : ""}
               ${vSt === "失败" ? `<button class="btn sm" onclick="openSafeRegenModal([{id:${s.id},shot_no:${s.shot_no}}])">${ico("sparkle")} AI防撞脸重生</button> ` : ""}
               ${hasV && hasA ? `<button class="btn ghost sm" onclick="runSurgicalLipsync('${s.id}', ${s.shot_no})" title="仅针对本镜执行单镜手术级口型对齐修复">${cont.lipsync_applied ? "✓ 已口型修复" : "👄 口型修复"}</button> ` : ""}
-              <button class="btn ${hasV || vSt === "失败" ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "导演台" : (hasV ? "重做" : "生视频/配音")}</button>
+              ${pinBtn}<button class="btn ${hasV || vSt === "失败" || isAnimPlanned ? "ghost" : ""} sm" onclick="sbOpen('${s.id}', ${s.shot_no})">${vSt === "失败" ? "导演台" : (hasV ? "重做" : (isAnimPlanned ? "导演台" : "生视频/配音"))}</button>
             </td>
           </tr>`;
         }).join("")}</tbody></table></div></div>`
@@ -2787,6 +2882,17 @@ function sbCard(s) {
   const cont = s.continuity || {};
   const vSt = cont.video_status || "";
   const hasVoice = isMediaUrl(cont.voice_url) || !!cont.voice_url;
+  const rMode = cont.render_mode || s.planned_render_mode || "i2v";
+  const modeReason = s.planned_reason || cont.hybrid_plan_reason || "";
+  const modeBadge = vSt === "已完成"
+    ? `<span class="pill ok" style="font-size:var(--fs-micro)" title="${esc(modeReason)}">⚡ 真视频</span>`
+    : (vSt === "生成中"
+      ? `<span class="pill gold" style="font-size:var(--fs-micro)">视频中</span>`
+      : (vSt === "失败"
+        ? `<span class="pill bad" style="font-size:var(--fs-micro)">视频失败</span>`
+        : (rMode === "animatic_hybrid"
+          ? `<span class="pill acc" style="font-size:var(--fs-micro)" title="${esc(modeReason || "商业混动：1080P 动态漫推拉运镜")}">🎬 动态漫</span>`
+          : `<span class="pill gold" style="font-size:var(--fs-micro)" title="${esc(modeReason || "商业混动：规划为爆点真视频")}">⚡ 爆点真视频</span>`)));
   return `<div class="asset sbcard" data-id="${s.id}" data-no="${s.shot_no}" style="cursor:pointer;${sel ? "border-color:var(--accent)" : ""}">
     <div class="thumb">${isUrl ? `<img src="${esc(s.image_key)}" alt="镜 ${s.shot_no}" style="width:100%;height:100%;object-fit:cover">` : ico(s.status === "已生成" || s.status === "已选定" ? "frame" : "film")}
       <span class="tag">镜 ${s.shot_no}</span>
@@ -2796,7 +2902,7 @@ function sbCard(s) {
         ${(s.characters || []).map(c => `<span>${esc(c)}</span>`).join("")}</div>
       <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap">
         <span class="pill ${s.status === "已生成" || s.status === "已选定" ? "ok" : ""}" style="font-size:var(--fs-micro)">${esc(s.status)}</span>
-        ${vSt === "已完成" ? `<span class="pill ok" style="font-size:var(--fs-micro)">有视频</span>` : (vSt === "生成中" ? `<span class="pill gold" style="font-size:var(--fs-micro)">视频中</span>` : (vSt === "失败" ? `<span class="pill bad" style="font-size:var(--fs-micro)">视频失败</span>` : ""))}
+        ${modeBadge}
         ${hasVoice ? `<span class="pill ok" style="font-size:var(--fs-micro)">有配音</span>` : ""}
       </div></div></div>`;
 }
@@ -7378,7 +7484,7 @@ function profileDerivePreview(baseUrl) {
   }
   if (low.includes("generativelanguage.googleapis.com")) {
     const root = low.endsWith("/openai") ? u.slice(0, -"/openai".length) : u;
-    return `Google Gemini / Veo 3.1：文本/图像 → ${root}/openai ｜ 视频 → ${root}/models/{model}:predictLongRunning`;
+    return `Google Gemini（Nano Banana）/ Veo 3.1：文本 → ${root}/openai ｜ 原生多图生图 → ${root}/models/{model}:generateContent ｜ 视频 → ${root}/models/{model}:predictLongRunning`;
   }
   return `OpenAI 兼容 / 聚合网关统一端点：${u}`;
 }
@@ -7421,9 +7527,9 @@ const PROFILE_STAGE_GUIDES = {
     next: "建议「不勾选立即生效」，保存后在下方混编路由把「多人同框对手戏」指向本方案即可。",
   },
   google_gemini: {
-    stage: "M5 海外出海短剧（TikTok / ReelShort）近景飙戏与写实电影特写（原生 48kHz 音画）",
-    how: "填 Google AI Studio / Gemini API Key（AIza...），需服务器可访问 googleapis.com。",
-    next: "建议「不勾选立即生效」，保存后在下方混编路由把「黄金 3 秒 / 近景情绪对白」指向本方案即可。",
+    stage: "M3/M4 顶级多图参考生图（Nano Banana / gemini-2.5-flash-image，商业混动首选锁死角色/道具/分镜母图）+ M5 海外写实视频（Veo 3.1）",
+    how: "填 Google AI Studio / Gemini API Key（AIza...），图像模型默认 gemini-2.5-flash-image（或填 gemini-3-pro-image-preview），需服务器可访问 googleapis.com。",
+    next: "建议「不勾选立即生效」（保留百炼做主方案），保存后商业混动与全高清档位会自动优先调用 Gemini 锁死母图资产与关键帧，配额耗尽时自动三跳降级至 Seedream → 万相。",
   },
   gateway_302: {
     stage: "1 个聚合 Key 体验多家顶流模型（免逐家注册充值）",

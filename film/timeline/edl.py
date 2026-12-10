@@ -289,24 +289,26 @@ def build_eased_animatic_motion_filter(move, width, height, n_frames, fps=24, im
     ease = "(0.5*(1-cos(PI*on/%d)))" % denom
     shake_x = "+if(lt(on,10),sin(on*2.7)*14*(1-on/10),0)" if impact_shake else ""
     shake_y = "+if(lt(on,10),cos(on*3.3)*10*(1-on/10),0)" if impact_shake else ""
+    # 竖屏 9:16 聚焦上三分之一眼线（0.35），横屏聚焦中轴（0.50），避免推镜把演员额头/发顶裁出画外
+    y_anchor = "ih*0.35-(ih/zoom*0.35)" if h > w else "ih/2-(ih/zoom/2)"
     if any(k in mv for k in ("急推", "punch")):
         # 前 30% 快速急推定格（强冲突爽剧冲击感）
         zp = (
-            "zoompan=z='1+0.13*min(1,on/%d)':x='iw/2-(iw/zoom/2)%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d"
-            % (max(2, int(denom * 0.32)), shake_x, shake_y, nf, w, h, fps_i)
+            "zoompan=z='1+0.13*min(1,on/%d)':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d"
+            % (max(2, int(denom * 0.32)), shake_x, y_anchor, shake_y, nf, w, h, fps_i)
         )
     elif any(k in mv for k in ("推", "zoom_in", "push")):
-        zp = "zoompan=z='1+0.10*%s':x='iw/2-(iw/zoom/2)%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, shake_y, nf, w, h, fps_i)
+        zp = "zoompan=z='1+0.10*%s':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
     elif any(k in mv for k in ("拉", "zoom_out", "pull")):
-        zp = "zoompan=z='1.10-0.10*%s':x='iw/2-(iw/zoom/2)%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, shake_y, nf, w, h, fps_i)
+        zp = "zoompan=z='1.10-0.10*%s':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
     elif any(k in mv for k in ("左摇", "pan_left")):
-        zp = "zoompan=z='1.09':x='(iw-iw/zoom)*(1-%s)%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, shake_y, nf, w, h, fps_i)
+        zp = "zoompan=z='1.09':x='(iw-iw/zoom)*(1-%s)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
     elif any(k in mv for k in ("摇", "移", "跟", "pan", "track")):
-        zp = "zoompan=z='1.09':x='(iw-iw/zoom)*%s%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, shake_y, nf, w, h, fps_i)
+        zp = "zoompan=z='1.09':x='(iw-iw/zoom)*%s%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
     elif any(k in mv for k in ("上移", "仰", "tilt_up")):
         zp = "zoompan=z='1.09':x='iw/2-(iw/zoom/2)%s':y='(ih-ih/zoom)*(1-%s)%s':d=%d:s=%dx%d:fps=%d" % (shake_x, ease, shake_y, nf, w, h, fps_i)
     elif any(k in mv for k in ("下移", "俯", "tilt_down")):
         zp = "zoompan=z='1.09':x='iw/2-(iw/zoom/2)%s':y='(ih-ih/zoom)*%s%s':d=%d:s=%dx%d:fps=%d" % (shake_x, ease, shake_y, nf, w, h, fps_i)
     else:
-        zp = "zoompan=z='1+0.04*%s':x='iw/2-(iw/zoom/2)%s':y='ih/2-(ih/zoom/2)%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, shake_y, nf, w, h, fps_i)
+        zp = "zoompan=z='1+0.04*%s':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
     return "%s,%s,setsar=1,format=yuv420p" % (pre, zp)

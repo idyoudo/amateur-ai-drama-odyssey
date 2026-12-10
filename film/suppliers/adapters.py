@@ -1291,6 +1291,230 @@ class ViduVideoProvider:
         return {"object_key": "video/vidu_out.mp4", "url": result.get("url")}
 
 
+def is_gemini_image_url(api_url, model=""):
+    """判断是否使用 Google Gemini 原生多模态生图协议（Nano Banana / gemini-2.5-flash-image / gemini-3-pro-image-preview）。"""
+    u = str(api_url or "").strip().lower()
+    m = str(model or "").strip().lower()
+    if "openrouter.ai" in u:
+        return False
+    if "generativelanguage.googleapis.com" in u:
+        return True
+    if ("nano-banana" in m) or (m.startswith("gemini-") and "image" in m):
+        return True
+    return False
+
+
+def _normalize_gemini_aspect_ratio(size_str="", aspect_str=""):
+    """将像素尺寸（如 1080*1920）或画幅比转为 Gemini imageConfig.aspectRatio 枚举。"""
+    ar = str(aspect_str or "").strip()
+    if ar in ("9:16", "16:9", "1:1", "3:4", "4:3", "21:9", "2:3", "3:2"):
+        return ar
+    if "2.39" in ar:
+        return "21:9"
+    s = str(size_str or "").strip().lower().replace("x", "*")
+    if "*" in s:
+        try:
+            w, h = [int(p.strip()) for p in s.split("*", 1)]
+            if w > 0 and h > 0:
+                r = float(w) / float(h)
+                if r <= 0.65:
+                    return "9:16"
+                if r <= 0.85:
+                    return "3:4"
+                if r <= 1.15:
+                    return "1:1"
+                if r <= 1.50:
+                    return "4:3"
+                if r >= 2.05:
+                    return "21:9"
+                return "16:9"
+        except Exception:  # noqa: BLE001
+            pass
+    return "9:16"
+
+
+def _load_ref_as_gemini_inline_data(ref, timeout=30):
+    """将参考图（data URI / 本地路径 / /media/ 路径 / http(s) URL）转为 Gemini inlineData 字典。"""
+    import base64
+    import mimetypes
+    import os
+    s = str(ref or "").strip()
+    if not s:
+        return None
+    if s.startswith("data:") and ";base64," in s:
+        hdr, b64 = s.split(";base64,", 1)
+        mime = hdr[len("data:"):].strip() or "image/png"
+        return {"mimeType": mime, "data": b64}
+    local_p = None
+    if s.startswith("/media/"):
+        from film.storage import media_cache as _mc
+        local_p = _mc.local_media_path(s)
+    elif os.path.isfile(s):
+        local_p = s
+    if local_p and os.path.isfile(local_p):
+        try:
+            with open(local_p, "rb") as f:
+                raw = f.read()
+            if raw:
+                mime = mimetypes.guess_type(local_p)[0] or "image/png"
+                return {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}
+        except Exception:  # noqa: BLE001
+            return None
+    if s.startswith(("http://", "https://")):
+        try:
+            import httpx
+            with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=True) as _cl:
+                r = _cl.get(s)
+            if r.status_code == 200 and r.content and len(r.content) <= 8 * 1024 * 1024:
+                mime = (r.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if mime.startswith("image/"):
+                    return {"mimeType": mime, "data": base64.b64encode(r.content).decode("ascii")}
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+class GeminiImageProvider:
+    """Google Gemini 原生多模态生图适配器（Nano Banana / gemini-2.5-flash-image / gemini-3-pro-image-preview）。
+
+    协议：POST `{base}/models/{model}:generateContent`
+    - 鉴权：官方端点使用 `x-goog-api-key`；兼容中转网关同时兼容 `x-goog-api-key` 与 `Authorization: Bearer`；
+    - 多图锚点强锁：自动将角色定妆/场景定景/核心生物道具参考图编码为 `inlineData` 置于提示词前，实现跨镜高保真一致性；
+    - 返回：`data:<mime>;base64,...` 列表，经 `media_cache.persist_remote_media` 自动原子落盘为 `/media/image/...`。
+    """
+
+    def __init__(self, api_key, api_url, model, timeout=180):
+        self.api_key, self.api_url, self.model, self.timeout = api_key, api_url, model, timeout
+
+    def _base(self):
+        u = str(self.api_url or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+        if u.lower().endswith("/openai"):
+            return u[:-len("/openai")]
+        return u
+
+    def _headers(self):
+        h = {"Content-Type": "application/json", "x-goog-api-key": str(self.api_key or "")}
+        if "generativelanguage.googleapis.com" not in self._base().lower():
+            h["Authorization"] = "Bearer " + str(self.api_key or "")
+        return h
+
+    def submit(self, payload):
+        import httpx
+        base = self._base()
+        url = _join(base, "/models/%s:generateContent" % self.model)
+        parts = []
+        refs = [r for r in (payload.get("reference_images") or []) if r][:6]
+        for ref in refs:
+            inl = _load_ref_as_gemini_inline_data(ref)
+            if inl:
+                parts.append({"inlineData": inl})
+        prompt_txt = str(payload.get("prompt") or "").strip()
+        neg_txt = str(payload.get("negative_prompt") or "").strip()
+        if neg_txt:
+            prompt_txt = "%s\nAvoid / strictly exclude: %s" % (prompt_txt, neg_txt[:260])
+        parts.append({"text": prompt_txt})
+        ar = _normalize_gemini_aspect_ratio(
+            size_str=payload.get("size") or "",
+            aspect_str=payload.get("aspect_ratio") or payload.get("ratio") or "",
+        )
+        n_req = max(1, min(2, int(payload.get("n") or 1)))
+        body = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE", "TEXT"],
+                "imageConfig": {"aspectRatio": ar},
+            },
+        }
+        t0 = time.time()
+        img_urls = []
+        tot_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        last_raw = {}
+
+        def _do_one(req_body):
+            try:
+                r = httpx.post(url, json=req_body, timeout=self.timeout, headers=self._headers())
+            except Exception as e:  # noqa: BLE001
+                raise ProviderError("Gemini 生图请求失败：%s" % e, retryable=_is_connect_only_exc(e))
+            body_l = (r.text or "").lower()
+            is_billing_exhausted = (r.status_code == 402) or (
+                r.status_code in (403, 429)
+                and any(k in body_l for k in ("billing", "balance", "limit: 0", "quota exceeded for metric", "daily quota"))
+            )
+            if is_billing_exhausted:
+                raise ProviderError("Gemini 生图额度受限 402：%s" % r.text[:160], retryable=False, status_code=402)
+            if r.status_code >= 500 or r.status_code == 429:
+                raise ProviderError("Gemini 生图 %d：%s" % (r.status_code, r.text[:160]),
+                                    retryable=True, retry_after=_parse_retry_after(r), status_code=r.status_code)
+            if r.status_code >= 400:
+                raise ProviderError("Gemini 生图 %d：%s" % (r.status_code, r.text[:220]),
+                                    retryable=False, status_code=r.status_code)
+            return r.json()
+
+        for _ in range(n_req):
+            try:
+                try:
+                    data = _with_retry(lambda: _do_one(body), retries=1)
+                except ProviderError as e:
+                    if getattr(e, "status_code", None) == 400 or "400" in str(e):
+                        # 400 降级链：1) 剥离 imageConfig；2) 若含多图参考则退回纯文本
+                        fb_body = {
+                            "contents": body["contents"],
+                            "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+                        }
+                        try:
+                            data = _with_retry(lambda: _do_one(fb_body), retries=1)
+                        except ProviderError:
+                            if len(parts) > 1:
+                                text_only = {
+                                    "contents": [{"role": "user", "parts": [{"text": prompt_txt}]}],
+                                    "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+                                }
+                                data = _with_retry(lambda: _do_one(text_only), retries=1)
+                            else:
+                                raise
+                    else:
+                        raise
+            except ProviderError:
+                # Best-of-2 时若第 1 张已成功付费落袋、第 2 张失败，保留第 1 张绝不白扔！
+                if img_urls:
+                    break
+                raise
+            last_raw = data if isinstance(data, dict) else {}
+            um = last_raw.get("usageMetadata") or {}
+            tot_usage["prompt_tokens"] += int(um.get("promptTokenCount") or 0)
+            tot_usage["completion_tokens"] += int(um.get("candidatesTokenCount") or 0)
+            tot_usage["total_tokens"] += int(um.get("totalTokenCount") or 0)
+            for cand in (last_raw.get("candidates") or []):
+                c_parts = ((cand.get("content") or {}).get("parts") or [])
+                for pt in c_parts:
+                    if not isinstance(pt, dict):
+                        continue
+                    inl_out = pt.get("inlineData") or pt.get("inline_data")
+                    if isinstance(inl_out, dict) and inl_out.get("data"):
+                        mime_o = str(inl_out.get("mimeType") or inl_out.get("mime_type") or "image/png")
+                        img_urls.append("data:%s;base64,%s" % (mime_o, inl_out["data"]))
+                        break
+        if not img_urls:
+            raise ProviderError("Gemini 生图未返回图像数据（可能触发安全过滤或纯文本回复）", retryable=False)
+        elapsed_ms = int((time.time() - t0) * 1000)
+        return {
+            "task_id": last_raw.get("responseId") or "gemini-image-ok",
+            "status": "done",
+            "url": img_urls[0],
+            "urls": img_urls,
+            "usage": tot_usage,
+            "image_count": len(img_urls),
+            "elapsed_ms": elapsed_ms,
+            "raw": last_raw,
+        }
+
+    def query(self, task_id):
+        return {"task_id": task_id, "status": "done"}
+
+    def download(self, result):
+        return {"object_key": "image/gemini_out.png", "url": result.get("url")}
+
+
 class GoogleVeoProvider:
     """Google Gemini Veo 3.1 长时异步视频生成（:predictLongRunning + x-goog-api-key）。"""
 
@@ -1381,6 +1605,7 @@ for _cls, _kind, _async_q in (
     (DashScopeVideoProvider, "video", True),
     (DashScopeTTSProvider, "tts", False),
     (VolcengineSeedreamImageProvider, "image", False),
+    (GeminiImageProvider, "image", False),
     (VolcengineSeedanceProvider, "video", True),
     (KlingVideoProvider, "video", True),
     (ViduVideoProvider, "video", True),

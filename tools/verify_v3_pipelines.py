@@ -31,14 +31,16 @@ def check(name, cond, detail=""):
 
 
 def test_pipeline_tiers():
-    print("[1/5] film/pipeline_tiers.py 三档画质规格与成本估算")
+    print("[1/5] film/pipeline_tiers.py 四档画质规格与成本估算（默认商业混动）")
     from film import pipeline_tiers as pt
 
-    check("默认画质流水线为 hd_flagship", pt.DEFAULT_QUALITY_TIER == "hd_flagship")
-    check("空值/非法值归一化回默认高清档", pt.normalize_quality_tier("") == "hd_flagship"
-          and pt.normalize_quality_tier("invalid_x") == "hd_flagship")
-    check("支持 standard_draft 与 animatic_preview",
-          pt.normalize_quality_tier("standard_draft") == "standard_draft"
+    check("默认画质流水线为 commercial_hybrid", pt.DEFAULT_QUALITY_TIER == "commercial_hybrid")
+    check("空值/非法值归一化回默认商业混动档", pt.normalize_quality_tier("") == "commercial_hybrid"
+          and pt.normalize_quality_tier("invalid_x") == "commercial_hybrid")
+    check("支持 commercial_hybrid / hd_flagship / standard_draft / animatic_preview",
+          pt.normalize_quality_tier("commercial_hybrid") == "commercial_hybrid"
+          and pt.normalize_quality_tier("hd_flagship") == "hd_flagship"
+          and pt.normalize_quality_tier("standard_draft") == "standard_draft"
           and pt.normalize_quality_tier("animatic_preview") == "animatic_preview")
 
     d_hd = pt.resolve_render_dimensions("9:16", "hd_flagship")
@@ -58,13 +60,15 @@ def test_pipeline_tiers():
           and (d_scope_std["target_w"], d_scope_std["target_h"]) == (1280, 536))
 
     c_anim = pt.estimate_episode_cost(18, "animatic_preview")["estimated_cny"]
+    c_hyb = pt.estimate_episode_cost(18, "commercial_hybrid")["estimated_cny"]
     c_std = pt.estimate_episode_cost(18, "standard_draft")["estimated_cny"]
     c_hd = pt.estimate_episode_cost(18, "hd_flagship")["estimated_cny"]
-    check("单集成本严格递增：animatic < standard < hd_flagship", c_anim < c_std < c_hd, (c_anim, c_std, c_hd))
+    check("单集成本严格递增：animatic < commercial_hybrid < standard < hd_flagship",
+          c_anim < c_hyb < c_std < c_hd, (c_anim, c_hyb, c_std, c_hd))
 
     pub = pt.public_quality_tiers()
-    check("public_quality_tiers 暴露 3 档且仅 hd_flagship 默认",
-          len(pub) == 3 and [t["id"] for t in pub if t["is_default"]] == ["hd_flagship"])
+    check("public_quality_tiers 暴露 4 档且仅 commercial_hybrid 默认",
+          len(pub) == 4 and [t["id"] for t in pub if t["is_default"]] == ["commercial_hybrid"])
 
 
 def test_seedream_image_adapter():
@@ -221,23 +225,23 @@ def test_api_v3_endpoints():
 
     # 1) /api/formats 暴露 quality_tiers
     rf = client.get("/api/formats", headers=H)
-    check("GET /api/formats 返回 200 并包含 3 档 quality_tiers",
-          rf.status_code == 200 and len(rf.json().get("quality_tiers") or []) == 3
-          and rf.json().get("default_quality_tier") == "hd_flagship")
+    check("GET /api/formats 返回 200 并包含 4 档 quality_tiers（默认 commercial_hybrid）",
+          rf.status_code == 200 and len(rf.json().get("quality_tiers") or []) == 4
+          and rf.json().get("default_quality_tier") == "commercial_hybrid")
 
-    # 2) 新建项目默认落库 hd_flagship
+    # 2) 新建项目默认落库 commercial_hybrid
     rp = client.post("/api/dramas", headers=H, json={
         "title": "V3分层流水线测试剧",
-        "logline": "检验默认高清顶流、3秒试音与零视频费动态漫预演全链路。",
+        "logline": "检验默认商业混动、3秒试音与零视频费动态漫预演全链路。",
         "platform": "红果漫剧",
         "rating": "12+",
         "genre": "治愈",
         "episodes": 1,
         "episode_seconds": 90,
     })
-    check("POST /api/dramas 默认画质流水线为 hd_flagship",
-          rp.status_code == 200 and rp.json().get("quality_tier") == "hd_flagship"
-          and (rp.json().get("source_meta") or {}).get("quality_tier") == "hd_flagship", rp.text[:200])
+    check("POST /api/dramas 默认画质流水线为 commercial_hybrid",
+          rp.status_code == 200 and rp.json().get("quality_tier") == "commercial_hybrid"
+          and (rp.json().get("source_meta") or {}).get("quality_tier") == "commercial_hybrid", rp.text[:200])
     pid = rp.json()["id"]
 
     # 3) PUT /quality-tier 切换与非法拦截

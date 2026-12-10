@@ -449,14 +449,18 @@ def check_audio_motion_coupling(
     for idx, sh in enumerate(dlg_shots):
         sno = int(sh.get("shot_no") or (idx + 1))
         sh_mode = str(sh.get("audio_mode") or mode_l).strip().lower()
-        if ("use_native_audio" in sh) or ("audio_driven" in sh) or sh_mode:
+        rmode = str(sh.get("render_mode") or "").strip().lower()
+        if ("use_native_audio" in sh) or ("audio_driven" in sh) or sh_mode or (rmode == "animatic_hybrid"):
             has_shot_flags = True
         a_drv = bool(sh.get("audio_driven"))
         u_nat = bool(sh.get("use_native_audio"))
         fb = str(sh.get("video_fallback_reason") or "").strip()
         if fb:
             fallback_shots.append({"shot_no": sno, "reason": fb[:100]})
-        if sh_mode == "first_frame_tts":
+        if rmode == "animatic_hybrid":
+            # V4.5 商业混动动态漫镜无 AI 瞎张嘴冲突，自带完整 TTS 即视为合规耦合
+            coupled_r2v += 1
+        elif sh_mode == "first_frame_tts":
             decoupled_shots.append(sno)
         elif ("use_native_audio" in sh or "audio_driven" in sh) and (not a_drv and not u_nat):
             decoupled_shots.append(sno)
