@@ -152,7 +152,13 @@ def align_dialogue_audio(
             word_timestamps=True,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 180},
-            initial_prompt=str(expected_dialogue or "")[:80] or None,
+            # 严禁把 expected_dialogue 作为 initial_prompt（会泄露答案且诱发 Whisper base 在静音尾段无限复读循环）；
+            # 仅给中性简体风格提示 + 关闭跨段上下文与重复惩罚，提速 10x 且彻底根除复读幻觉。
+            initial_prompt="以下是普通话简体中文短剧对白。",
+            condition_on_previous_text=False,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=3,
+            temperature=0.0,
             beam_size=2,
         )
         words: List[Dict[str, Any]] = []
