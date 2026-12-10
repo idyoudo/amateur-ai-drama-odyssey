@@ -3549,8 +3549,10 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 dur = min(max(int(_math.ceil(target_dur_sec)), 5), 10)
             if bool(body.get("anti_adlib")) and has_dlg_v:
                 prompt = (prompt + "。严格按原台词说完后立即闭嘴保持静默，严禁尾段加词、重复或自言自语。").strip("。")
-            aspec_v = _project_aspect_spec(p_row)
+            aspec_v = _project_aspect_spec(p_row, quality_tier=_vid_tier)
             vid_ratio = aspec_v["vid_ratio"]
+            # V4.0 Wave 1A（D5 真 1080P 修复）：高清顶流档按真 1080P 发起云端渲染，标准省钱档用 720P
+            vid_resolution = "720P" if aspec_v.get("quality_tier") == "standard_draft" else "1080P"
             submit_payload = {
                 "prompt": prompt,
                 "negative_prompt": _DEFAULT_NEG_PROMPT,
@@ -3558,7 +3560,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 "duration": dur,
                 "ratio": vid_ratio,
                 "aspect_ratio": vid_ratio,
-                "resolution": "720P",
+                "resolution": vid_resolution,
                 "audio_mode": audio_mode,
                 "prompt_extend": False,
                 "is_kinetic": bool(cont.get("is_kinetic")),
@@ -6520,6 +6522,10 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 "video_path": vpath,
                 "voice_path": apath,
                 "dialogue": sh.dialogue or "",
+                "emotion": cont.get("emotion") or "",
+                "vocal_delivery": cont.get("vocal_delivery") or "",
+                "voice_over": bool(cont.get("voice_over")),
+                "is_lcut_reaction": bool(cont.get("is_lcut_reaction")),
                 "duration_target_ms": cont.get("duration_target_ms") or (int(sh.duration or 3) * 1000),
                 "transition_in": cont.get("transition_in") or "",
                 "ambient_sound": cont.get("ambient_sound") or _default_amb,
@@ -6648,6 +6654,7 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
             "mix_voice": mix_voice,
             "audio_tracks": res.get("audio_tracks") or {},
             "segment_durations": seg_durs,
+            "edl": res.get("edl") or {},
             "composed_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         composed[str(int(episode_no))] = meta
@@ -7205,7 +7212,7 @@ def _job_to_auto_produce_state(row) -> dict:
     if jst in ("queued", "running"):
         ui_status = "running"
     elif jst == "completed":
-        ui_status = "done"
+        ui_status = "blocked" if str(cp.get("step") or "") == "blocked" else "done"
     elif jst == "cancelled":
         ui_status = "cancelled"
     else:
@@ -7887,19 +7894,42 @@ def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int
         "quality_tier": quality_tier,
     })
 
-    # 8) 自动运行全量发版门禁（12+3 项标准）并落库
+    # 8) 自动运行全量发版门禁（V4.0 Fail-Closed：BLOCK 必阻断并置 step="blocked"，严禁静默标 done 放行废片！）
     rg_summary_txt = ""
+    full_rg = {}
+    rg_blocked = False
+    rg_blockers = []
     try:
-        _beat(step="release_gate", message="正在运行第 %d 集全量发版验收门禁（S1-S3 / K1 / R1-R3 / M1-M4）…" % episode_no)
+        _beat(step="release_gate", message="正在运行第 %d 集全量发版验收门禁（S1-S3 / K1 / R1-R6 / M1-M4）…" % episode_no)
         full_rg = run_episode_release_gate_api(project_id, episode_no, {"run_vlm": bool(tier_spec.get("run_vlm_qc", True))})
-        rg_v = full_rg.get("verdict") or "PARTIAL"
+        rg_v = str(full_rg.get("verdict") or "PARTIAL").upper()
         rg_s = full_rg.get("summary") or {}
         rg_summary_txt = " · 门禁 %s(%d/%d)" % (rg_v, rg_s.get("passed", 0), rg_s.get("total", 0))
-    except Exception:  # noqa: BLE001
-        pass
+        if rg_v == "BLOCK":
+            rg_blocked = True
+            rg_blockers = list(full_rg.get("blockers") or [])
+    except Exception as _rg_exc:  # noqa: BLE001
+        rg_summary_txt = " · 门禁异常(%s)" % str(_rg_exc)[:60]
+
+    if rg_blocked:
+        block_msg = "；".join(str(b) for b in rg_blockers[:3]) or "发版门禁判定 BLOCK，已阻断交付"
+        blocked_cp = {
+            "step": "blocked",
+            "deliverable": False,
+            "quality_tier": quality_tier,
+            "message": "第 %d 集被发版门禁拦截（BLOCK · %s 秒%s），请先修复阻断项再交付" % (episode_no, comp.get("duration_sec", 0), rg_summary_txt),
+            "composed_url": comp.get("url") or "",
+            "produced_keys": [comp.get("url") or "episode_%d.mp4" % episode_no],
+            "blockers": rg_blockers[:8],
+            "error": block_msg[:260],
+            "updated_at": round(_t.time(), 1),
+        }
+        _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **blocked_cp)
+        return blocked_cp
 
     done_cp = {
         "step": "done",
+        "deliverable": True,
         "quality_tier": quality_tier,
         "message": "第 %d 集已 100%% 完工（%s · %s 秒%s）" % (episode_no, tier_obj["label"], comp.get("duration_sec", 0), rg_summary_txt),
         "composed_url": comp.get("url") or "",
@@ -8275,7 +8305,7 @@ def recheck_location_anchors_qc(project_id: int, body: dict = None):
         sm = dict(p.source_meta or {})
         locs = [dict(x) for x in (sm.get("locations") or []) if isinstance(x, dict)]
         aspec = _project_aspect_spec(p)
-        loc_expected_aspect = "9:16" if aspec["is_vertical"] else "16:9"
+        loc_expected_aspect = "9:16" if aspec["is_vert"] else "16:9"
         text_cfg_loc = _project_model_config(project_id).get("text", {}) if run_vlm else None
         checked = 0
         for loc in locs:

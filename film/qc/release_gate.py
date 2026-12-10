@@ -156,27 +156,47 @@ def check_same_location_color_drift(
 # =====================================================================
 
 def _subtitle_roi_pixel_count(img_path: str, is_vertical: bool = True) -> int:
-    """在字幕安全区内统计高亮度白字像素数（验证真实成片上确实烧出了清晰可见字幕）。"""
+    """V4.0 抗白衣误判字幕像素探针：同时校验安全区高亮白字像素 + 锐利描边边缘梯度，彻底拦截纯白衬衫/亮地板假通过！"""
     if not img_path or not os.path.isfile(img_path):
         return 0
     try:
         with Image.open(img_path) as raw:
-            arr = np.asarray(raw.convert("RGB"))
+            arr = np.asarray(raw.convert("RGB"), dtype=np.float32)
     except Exception:  # noqa: BLE001
         return 0
     h, w = arr.shape[0], arr.shape[1]
     if is_vertical:
-        y0, y1 = int(h * 0.64), int(h * 0.86)
+        y0, y1 = int(h * 0.62), int(h * 0.86)
         x0, x1 = int(w * 0.05), int(w * 0.95)
     else:
         y0, y1 = int(h * 0.76), int(h * 0.96)
         x0, x1 = int(w * 0.08), int(w * 0.92)
     roi = arr[y0:y1, x0:x1]
-    if roi.size == 0:
+    if roi.size == 0 or roi.shape[0] < 4 or roi.shape[1] < 4:
         return 0
-    # 纯白/浅青字幕核心像素（Default #FFFFFF / VoiceOver #FFEEB8）
     white_mask = (roi[:, :, 0] > 235) & (roi[:, :, 1] > 230) & (roi[:, :, 2] > 180)
-    return int(np.sum(white_mask))
+    white_px = int(np.sum(white_mask))
+    if white_px == 0:
+        return 0
+    white_ratio = float(white_px) / float(roi.shape[0] * roi.shape[1])
+    # 超过 45% 的大面积纯白块（如白墙/白衬衫）必非字幕
+    if white_ratio > 0.45:
+        return 0
+    luma = 0.299 * roi[:, :, 0] + 0.587 * roi[:, :, 1] + 0.114 * roi[:, :, 2]
+    gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
+    gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
+    sharp_edge = (gx + gy) > 55.0
+    # 真正烧录的描边白字必然伴随大量白字相邻高对比边界（均匀白衣/柔光过曝此处为 0）
+    edge_near_white = int(np.sum(sharp_edge & (
+        white_mask
+        | np.roll(white_mask, 1, axis=1)
+        | np.roll(white_mask, -1, axis=1)
+        | np.roll(white_mask, 1, axis=0)
+        | np.roll(white_mask, -1, axis=0)
+    )))
+    if edge_near_white < 35:
+        return 0
+    return white_px
 
 
 def audit_composed_episode_mp4(
@@ -585,6 +605,93 @@ def check_asr_speech_fidelity(
     }
 
 
+def check_rendered_video_color_continuity(
+    shots_data: Optional[Sequence[Dict[str, Any]]],
+    max_delta_luma: float = 32.0,
+    max_delta_warm: float = 22.0,
+) -> Dict[str, Any]:
+    """V4.0 视频级 K1 色彩一致性门禁：直接巡检同场已渲染视频中点帧（捕捉跨厂商 Seedance/Kling/Wan 色彩跳闪）。"""
+    from film.timeline import color_match as cm_mod
+    by_scene: Dict[int, List[Dict[str, Any]]] = {}
+    for idx, sh in enumerate(shots_data or []):
+        if sh.get("is_flashback"):
+            continue
+        vp = str(sh.get("video_path") or "")
+        st = sh.get("video_color_stats")
+        if not st and vp and os.path.isfile(vp):
+            st = cm_mod.extract_video_midpoint_color_stats(vp, duration_sec=float(sh.get("duration") or 2.5))
+        if not st:
+            continue
+        sc = int(sh.get("scene_no") or 1)
+        by_scene.setdefault(sc, []).append({"shot_no": sh.get("shot_no") or (idx + 1), "stats": st})
+    outliers = []
+    checked = 0
+    for sc, items in by_scene.items():
+        if len(items) < 2:
+            continue
+        med_luma = float(np.median([x["stats"]["mean_luma"] for x in items]))
+        med_warm = float(np.median([x["stats"]["warm"] for x in items]))
+        for it in items:
+            checked += 1
+            dl = abs(float(it["stats"]["mean_luma"]) - med_luma)
+            dw = abs(float(it["stats"]["warm"]) - med_warm)
+            if dl > float(max_delta_luma) or dw > float(max_delta_warm):
+                outliers.append({
+                    "shot_no": it["shot_no"], "scene_no": sc,
+                    "delta_luma": round(dl, 1), "delta_warm": round(dw, 1),
+                })
+    if checked == 0:
+        return {"ok": None, "verdict": "not_verified", "checked": 0, "outliers": [], "reasons": ["无多镜同场渲染视频可供视频级色彩巡检"]}
+    ok = len(outliers) == 0
+    reasons = [
+        "镜 %s（场 %d）渲染视频色彩偏离同场基准(Δ亮度=%.1f, Δ暖冷=%.1f)" % (o["shot_no"], o["scene_no"], o["delta_luma"], o["delta_warm"])
+        for o in outliers[:5]
+    ]
+    return {"ok": ok, "verdict": "pass" if ok else "fail", "checked": checked, "outliers": outliers, "reasons": reasons}
+
+
+def check_dialogue_dead_air(edl_doc: Optional[Dict[str, Any]], max_gap_sec: float = 3.8) -> Dict[str, Any]:
+    """V4.0 同场对白死寂空窗检测：防止剪辑衔接出现 >3.8s 无台词空呆。"""
+    if not isinstance(edl_doc, dict):
+        return {"ok": None, "verdict": "not_verified", "gaps": [], "reasons": ["缺少 EDL 时间线"]}
+    evs = [e for e in (edl_doc.get("dialogue_events") or []) if str(e.get("dialogue") or "").strip()]
+    if len(evs) < 2:
+        return {"ok": True, "verdict": "pass", "gaps": [], "reasons": []}
+    gaps = []
+    for i in range(1, len(evs)):
+        a, b = evs[i - 1], evs[i]
+        if int(a.get("scene_no") or 1) != int(b.get("scene_no") or 1):
+            continue
+        gap = round(float(b.get("a_start") or 0.0) - float(a.get("a_end") or 0.0), 2)
+        if gap > float(max_gap_sec):
+            gaps.append({"from_shot": a.get("shot_no"), "to_shot": b.get("shot_no"), "gap_sec": gap})
+    ok = len(gaps) == 0
+    reasons = ["同场镜 %s→%s 对白空窗 %.1fs (>%.1fs)" % (g["from_shot"], g["to_shot"], g["gap_sec"], max_gap_sec) for g in gaps[:5]]
+    return {"ok": ok, "verdict": "pass" if ok else "fail", "gaps": gaps, "reasons": reasons}
+
+
+def check_episode_motion_energy(shots_data: Optional[Sequence[Dict[str, Any]]], min_energy: float = 1.2) -> Dict[str, Any]:
+    """V4.0 红线 R6：批量巡检已渲染视频画面运动能量，拦截近乎凝固的僵死脸废片（0 AI 费用）。"""
+    from film.qc import clip_qc as cqc_mod
+    stiff = []
+    checked = 0
+    for idx, sh in enumerate(shots_data or []):
+        vp = str(sh.get("video_path") or "")
+        if not vp or not os.path.isfile(vp):
+            continue
+        r = cqc_mod.check_video_motion_energy(vp, min_energy=min_energy)
+        if r.get("verdict") == "not_verified":
+            continue
+        checked += 1
+        if r.get("verdict") == "fail":
+            stiff.append({"shot_no": sh.get("shot_no") or (idx + 1), "motion_energy": r.get("motion_energy")})
+    if checked == 0:
+        return {"ok": None, "verdict": "not_verified", "checked": 0, "stiff_shots": [], "reasons": ["无本地渲染视频可供运动能量巡检"]}
+    ok = len(stiff) == 0
+    reasons = ["镜 %s 画面运动能量过低(%.2f < %.2f)" % (x["shot_no"], x["motion_energy"], min_energy) for x in stiff[:5]]
+    return {"ok": ok, "verdict": "pass" if ok else "fail", "checked": checked, "stiff_shots": stiff, "reasons": reasons}
+
+
 def audit_raw_video_clips(
     shots_data: Optional[Sequence[Dict[str, Any]]],
     episode_meta: Optional[Dict[str, Any]] = None,
@@ -670,9 +777,11 @@ def run_episode_release_gate(
             "verdict": "not_verified", "results": [], "reasons": ["未启用 VLM 或无本地定景母图"],
         }
 
-    # 2) K1: 同地跨镜色温/亮度漂移（0 费用 CV）
+    # 2) K1: 同地跨镜色温/亮度漂移（关键帧 + 真实渲染视频帧双轨 0 费用 CV）
     k1_res = check_same_location_color_drift(shots, location_images=loc_img_map)
     gates["K1_color_continuity"] = k1_res
+    gates["K1_video_color_continuity"] = check_rendered_video_color_continuity(shots)
+    gates["R6_motion_energy"] = check_episode_motion_energy(shots)
 
     # 2.5) R1 + R2 + R3: 三条新模型硬红线（节奏字幕密度 / 声画同源耦合 / 原始视频防乱码）
     timeline_for_r1 = [

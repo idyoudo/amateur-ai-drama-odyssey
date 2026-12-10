@@ -272,11 +272,12 @@ def _detect_speech_bounds(wav_path, fallback_start, fallback_end):
     return st, ed
 
 
-def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False, asr_words=None, max_end=None):
-    """生成广播级竖屏安全区真同步分句字幕：优先字级 ASR 强制对齐（±30ms），否则语音频带停顿对齐；严格 >=40ms 零重叠且不越界。"""
+def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pauses=None, is_voice_over=False, asr_words=None, max_end=None, emotion_tier="calm", pop_in=True):
+    """生成商业短剧级竖屏安全区真同步分句字幕：优先字级 ASR 强制对齐（±30ms），否则语音频带停顿对齐；严格 >=40ms 零重叠且不越界。"""
     font_name = _detect_cjk_font()
     font_size = max(34, int(min(width, height) * 0.068))
-    margin_v = max(130, int(height * 0.21)) if height >= width else max(48, int(height * 0.10))
+    # 竖屏提升至 24% 安全带，避开抖音/红果/番茄底部作者栏与进度条
+    margin_v = max(140, int(height * 0.24)) if height >= width else max(48, int(height * 0.10))
     margin_lr = max(40, int(width * 0.07))
     max_chars = 13 if height >= width else 24
     clauses = _split_dialogue_clauses(dialogue, max_chars=max_chars)
@@ -289,14 +290,15 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
     while len(clauses) > 1 and total_span < len(clauses) * 0.38 + (len(clauses) - 1) * gap:
         clauses = ["".join(clauses)]
 
-    style_name = "VoiceOver" if is_voice_over else "Default"
+    style_name = "VoiceOver" if is_voice_over else ("Shout" if emotion_tier == "shout" else "Default")
+    pop_tag = "{\\fscx92\\fscy92\\t(0,85,\\fscx100\\fscy100)}" if (pop_in and not is_voice_over) else ""
     events = []
     if asr_words and len(asr_words) >= 2:
         from film import audio_align as _aalign
         mapped = _aalign.map_clauses_to_asr_words(clauses, asr_words, st_f, ed_f, gap=gap, max_end=cap_f)
         for c_st, c_ed, cl in mapped:
             wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
-            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
+            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, pop_tag, wrapped))
     else:
         weights = [max(2, len(c)) for c in clauses]
         w_sum = float(sum(weights) or 1)
@@ -336,7 +338,7 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
             if c_ed <= c_st + 0.08:
                 c_ed = c_st + 0.08
             wrapped = _wrap_dialogue(cl, max_chars=max_chars + 1)
-            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, wrapped))
+            events.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s%s" % (_fmt_ass_time(c_st), _fmt_ass_time(c_ed), style_name, pop_tag, wrapped))
 
     content = (
         "[Script Info]\n"
@@ -351,6 +353,8 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H000D0D0D,&H80000000,"
         "-1,0,0,0,100,100,1,0,1,4.2,2.4,2,%d,%d,%d,1\n"
+        "Style: Shout,%s,%d,&H00A8ECFF,&H000000FF,&H000D0D0D,&H88000000,"
+        "-1,0,0,0,104,104,1.2,0,1,4.6,2.8,2,%d,%d,%d,1\n"
         "Style: VoiceOver,%s,%d,&H00B8EEFF,&H000000FF,&H000D0D0D,&H80000000,"
         "0,-1,0,0,100,100,1,0,1,3.6,2.0,2,%d,%d,%d,1\n"
         "\n"
@@ -360,6 +364,7 @@ def _write_clip_ass(ass_path, dialogue, start_sec, end_sec, width, height, pause
     ) % (
         width, height,
         font_name, font_size, margin_lr, margin_lr, margin_v,
+        font_name, int(round(font_size * 1.06)), margin_lr, margin_lr, margin_v,
         font_name, max(26, font_size - 2), margin_lr, margin_lr, margin_v,
         "\n".join(events),
     )
@@ -847,8 +852,15 @@ def compose_episode_mp4(
     crf=17,
     preset="medium",
     enable_unsharp=True,
+    enable_color_match=True,
+    enable_film_grain=True,
+    enable_jl_cuts=True,
+    enable_kinetic_fx=True,
 ):
-    """电影级四轨混音 + 帧/采样零漂移锁定 + 语音频带停顿字幕 + 广播响度合成单集 MP4。"""
+    """V4.0 商业级解耦 EDL 四轨混音 + 情绪动态人声与空间混响 + 同场 CIE-Lab 校色/胶片颗粒 + J/L-Cut 合成器。"""
+    import re as _re_sub
+    from film.audio import sound_engine as _snd
+    from film.timeline import color_match as _cm, edl as _edl
     if not ffmpeg_available():
         raise RuntimeError("当前环境未安装 ffmpeg/ffprobe，无法在服务端合成整集 MP4")
     valid = [c for c in (clips or []) if c.get("video_path") and os.path.isfile(c["video_path"])]
@@ -868,6 +880,28 @@ def compose_episode_mp4(
     w = max(2, w - (w % 2))
     h = max(2, h - (h % 2))
     lufs_i = max(-24.0, min(-14.0, float(target_lufs if target_lufs is not None else -16.0)))
+
+    # V4.0 Wave 1A：预计算同场跨模型 CIE-Lab 色彩/曝光匹配参数（消除 Seedance/Kling/Wan 切镜跳闪）
+    color_match_list = []
+    color_matched_clips = 0
+    if enable_color_match and len(valid) >= 2:
+        stats_in = []
+        for c in valid:
+            v_st = None
+            try:
+                _pi = _probe_media(c["video_path"])
+                v_st = _cm.extract_video_midpoint_color_stats(c["video_path"], duration_sec=_pi.get("duration") or 2.0)
+            except Exception:  # noqa: BLE001
+                v_st = None
+            stats_in.append({
+                "scene_no": int(c.get("scene_no") or 1),
+                "is_flashback": bool(c.get("is_flashback")),
+                "stats": v_st,
+            })
+        color_match_list = _cm.compute_scene_color_matches(stats_in)
+        color_matched_clips = sum(1 for x in color_match_list if x.get("needed"))
+    else:
+        color_match_list = [{"needed": False} for _ in valid]
 
     voice_count = 0
     sub_count = 0
@@ -891,16 +925,25 @@ def compose_episode_mp4(
             next_sc_no = int(valid[idx + 1].get("scene_no") or sc_no) if (idx + 1) < len(valid) else sc_no
             prev_sc_no = int(valid[idx - 1].get("scene_no") or sc_no) if idx > 0 else sc_no
 
+            # V4.0 0–3s 黄金钩子：首镜默认硬切冷开场（绝不浪费 0.22s 黑场淡入！）
             trans_in = str(clip.get("transition_in") or "").strip()
             if not trans_in:
                 if idx == 0:
-                    trans_in = "fade_from_black"
+                    trans_in = "hard_cut"
                 elif sc_no != prev_sc_no:
                     trans_in = "dip_to_black"
                 else:
                     trans_in = "hard_cut"
             is_scene_out = (idx + 1) < len(valid) and (next_sc_no != sc_no)
             is_last_shot = (idx == len(valid) - 1)
+            is_cliff_freeze = bool(is_last_shot and clip.get("is_cliffhanger"))
+            cliff_freeze_sec = 0.45 if is_cliff_freeze else 0.0
+            emotion_tier = _snd.classify_dialogue_emotion(
+                emotion=str(clip.get("emotion") or ""),
+                dialogue=dialogue,
+                vocal_delivery=str(clip.get("vocal_delivery") or ""),
+            )
+            amb_key = str(clip.get("ambient_sound") or "indoor_hum")
 
             v_info = _probe_media(vpath)
             raw_dur = v_info["duration"]
@@ -931,7 +974,6 @@ def compose_episode_mp4(
             # 静音镜严禁混入视频模型原生音轨（彻底根除 Wan 3.0 静音镜自言自语乱码声！）
             eff_use_native = bool(use_native_audio and v_info["has_audio"] and dialogue)
             tts_ref_dur = voice_dur
-            # 关键修复：原生/音频驱动模式以视频自身真实音轨为唯一时间基，但以参考 TTS 时长作为上限防尾部空呆或串词
             if eff_use_native:
                 probe_wav = os.path.join(tmpdir, "nat_probe_%04d.wav" % idx)
                 p_pr = subprocess.run(
@@ -943,7 +985,6 @@ def compose_episode_mp4(
                     nat_st, nat_ed, _ = _detect_speech_islands(probe_wav, 0.06, avail_dur)
                     if nat_ed > 0.6:
                         voice_dur = nat_ed
-                        # 若有参考 TTS 且视频原声尾部拖长超过 TTS+1.2s，收紧出镜点防尾部废话/空呆
                         if tts_ref_dur > 0.4 and nat_ed > (nat_st + tts_ref_dur + 1.25):
                             voice_dur = min(nat_ed, nat_st + tts_ref_dur + 0.95)
 
@@ -953,20 +994,23 @@ def compose_episode_mp4(
                 is_audio_driven=is_audio_driven, use_native_audio=eff_use_native,
                 dialogue=dialogue,
             )
-            n_frames = max(int(round(1.4 * float(fps))), int(round(out_dur * float(fps))))
+            base_frames = max(int(round(1.4 * float(fps))), int(round(out_dur * float(fps))))
+            freeze_frames = int(round(cliff_freeze_sec * float(fps))) if is_cliff_freeze else 0
+            n_frames = base_frames + freeze_frames
+            base_dur = round(float(base_frames) / float(fps), 6)
             out_dur = round(float(n_frames) / float(fps), 6)
             n_samples = int(round(float(n_frames) * 48000.0 / float(fps)))
 
             seg_dlg = os.path.join(tmpdir, "seg_dlg_%04d.wav" % idx)
+            space_flt = _snd.build_dialogue_space_filter(ambient_sound=amb_key, emotion_tier=emotion_tier)
             if eff_use_native:
                 voice_count += 1
-                nat_vol = "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=120,"
                 af_nat = (
                     "atrim=start=%.6f:duration=%.6f,asetpts=PTS-STARTPTS,"
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    "highpass=f=85,%sapad=whole_len=%d,atrim=end_sample=%d,"
+                    "%s,apad=whole_len=%d,atrim=end_sample=%d,"
                     "afade=t=in:st=0:d=0.008,afade=t=out:st=%.4f:d=0.008"
-                ) % (trim_head, out_dur, nat_vol, n_samples, n_samples, max(0.0, out_dur - 0.008))
+                ) % (trim_head, base_dur, space_flt, n_samples, n_samples, max(0.0, out_dur - 0.008))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", vpath, "-vn", "-af", af_nat, "-ar", "48000", "-ac", "2", seg_dlg,
@@ -977,10 +1021,9 @@ def compose_episode_mp4(
                 tempo_flt = ("atempo=%.4f," % a_tempo) if abs(a_tempo - 1.0) >= 0.01 else ""
                 af_dlg = (
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    "highpass=f=95,%sacompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
-                    "adelay=%d|%d,apad=whole_len=%d,atrim=end_sample=%d,"
+                    "%s%s,adelay=%d|%d,apad=whole_len=%d,atrim=end_sample=%d,"
                     "afade=t=in:st=0:d=0.008,afade=t=out:st=%.4f:d=0.008"
-                ) % (tempo_flt, delay_ms, delay_ms, n_samples, n_samples, max(0.0, out_dur - 0.008))
+                ) % (tempo_flt, space_flt, delay_ms, delay_ms, n_samples, n_samples, max(0.0, out_dur - 0.008))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", apath, "-af", af_dlg, "-ar", "48000", "-ac", "2", seg_dlg,
@@ -991,7 +1034,7 @@ def compose_episode_mp4(
                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                     "volume=0.20,apad=whole_len=%d,atrim=end_sample=%d,"
                     "afade=t=in:st=0:d=0.012,afade=t=out:st=%.4f:d=0.012"
-                ) % (trim_head, out_dur, n_samples, n_samples, max(0.0, out_dur - 0.012))
+                ) % (trim_head, base_dur, n_samples, n_samples, max(0.0, out_dur - 0.012))
                 acmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                     "-i", vpath, "-vn", "-af", af_raw, "-ar", "48000", "-ac", "2", seg_dlg,
@@ -1007,26 +1050,45 @@ def compose_episode_mp4(
             if pa.returncode != 0:
                 raise RuntimeError("镜头 %s 音轨构建失败：%s" % (clip.get("shot_no"), (pa.stderr or "")[:300]))
             if apath or (use_native_audio and v_info["has_audio"] and dialogue):
-                _level_dialogue_wav(seg_dlg, target_rms=0.14)
+                # V4.0 情绪分级人声动态均衡（保留耳语 vs 怒吼 ≥6dB 张力，绝不统一压平至 0.14）
+                _snd.level_dialogue_wav_by_emotion(
+                    seg_dlg, emotion=str(clip.get("emotion") or ""),
+                    dialogue=dialogue, vocal_delivery=str(clip.get("vocal_delivery") or ""),
+                )
             seg_dlg_paths.append(seg_dlg)
 
-            src_trim_dur = out_dur / max(1.0, float(v_pts_scale))
+            src_trim_dur = base_dur / max(1.0, float(v_pts_scale))
             pts_expr = "(PTS-STARTPTS)*%.5f" % v_pts_scale if abs(v_pts_scale - 1.0) >= 0.005 else "PTS-STARTPTS"
+            sfx_key = str(clip.get("sfx_cue") or "none").strip().lower()
+            do_shake = bool(enable_kinetic_fx and sfx_key in ("slap_hit", "impact_boom"))
             vf_parts = [
                 "trim=start=%.6f:duration=%.6f" % (trim_head, src_trim_dur),
                 "setpts=%s" % pts_expr,
                 "fps=%d" % int(fps),
-                "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h),
-                "crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h),
             ]
+            if do_shake:
+                vf_parts.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w + 24, h + 24))
+                vf_parts.append(
+                    "crop=%d:%d:'(iw-ow)/2+if(lt(t,0.28),sin(t*55)*10*(1-t/0.28),0)':'(ih-oh)*0.25+if(lt(t,0.28),cos(t*68)*8*(1-t/0.28),0)'"
+                    % (w, h)
+                )
+            else:
+                vf_parts.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos" % (w, h))
+                vf_parts.append("crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25" % (w, h))
             if enable_unsharp:
                 vf_parts.append("unsharp=3:3:0.35:3:3:0.0")
             vf_parts.append("setsar=1")
+            # V4.0 同场跨模型 CIE-Lab 校色 + 极轻统一电影胶片颗粒（置于字幕与淡入淡出之前）
+            cm_params = color_match_list[idx] if idx < len(color_match_list) else None
+            cm_vf = _cm.build_color_match_vf(cm_params, enable_film_grain=bool(enable_film_grain), grain_strength=3)
+            if cm_vf:
+                vf_parts.extend(cm_vf)
             if enable_color_grade:
-                # 仅显式闪回或显式指定 grade_preset 时应用风格化调色，禁止按单镜 bgm_mood 在同场景内乱跳青绿/橙黄破坏日照一致！
                 g_key = "flashback_desat" if clip.get("is_flashback") else str(clip.get("grade_preset") or "").strip()
                 if g_key in COLOR_GRADE_PRESETS:
                     vf_parts.append(COLOR_GRADE_PRESETS[g_key])
+            if is_cliff_freeze and cliff_freeze_sec > 0.05:
+                vf_parts.append("tpad=stop_mode=clone:stop_duration=%.3f" % cliff_freeze_sec)
             vf_parts.append("format=yuv420p")
             if dialogue:
                 ass_file = os.path.join(tmpdir, "sub_%04d.ass" % idx)
@@ -1037,7 +1099,6 @@ def compose_episode_mp4(
                 asr_words = None
                 if eff_use_native or (apath and dialogue):
                     vad_st, vad_ed, vad_pauses = _detect_speech_islands(seg_dlg, fb_start, fb_end)
-                    # V2.2 字级 ASR 与真实音频包络双锚校验：ASR 召回率 >= 0.55 时用字级对齐（并防首词漏听迟到），否则平稳回退 VAD 停顿切分
                     try:
                         from film import audio_align as _aalign_c
                         if _aalign_c.is_asr_available():
@@ -1047,7 +1108,6 @@ def compose_episode_mp4(
                                 asr_words = asr_res["words"]
                                 asr_st = float(asr_res["speech_start"])
                                 sub_start = max(0.01, asr_st if asr_recall >= 0.70 else min(asr_st, vad_st + 0.15))
-                                # M1 尾段阅读驻留：不早于实测语音尾段 fb_end+0.18s 且严格限幅在切镜前 0.04s 内
                                 sub_end = min(out_dur - 0.04, max(float(asr_res["speech_end"]) + 0.30, fb_end + 0.18, vad_ed + 0.18, sub_start + 0.55))
                                 asr_aligned_clips += 1
                     except Exception:  # noqa: BLE001
@@ -1061,6 +1121,7 @@ def compose_episode_mp4(
                     ass_file, dialogue, sub_start, sub_end, w, h,
                     pauses=pauses, is_voice_over=bool(clip.get("voice_over")),
                     asr_words=asr_words, max_end=max(0.25, out_dur - 0.04),
+                    emotion_tier=emotion_tier, pop_in=True,
                 )
                 from film.qc import clip_qc as _cqc
                 if not _cqc.check_ass_non_overlap(ass_txt, min_gap_sec=0.04)["ok"]:
@@ -1068,7 +1129,6 @@ def compose_episode_mp4(
                 esc_ass = ass_file.replace("\\", "/").replace(":", "\\:")
                 vf_parts.append("ass='%s'" % esc_ass)
                 sub_count += 1
-                # 记录全局时间线字幕轨（与成片烧录硬字幕毫秒同源，供回写 SubtitleTrack 工作台）
                 for _ev_line in ass_txt.splitlines():
                     if _ev_line.startswith("Dialogue:"):
                         _ev_parts = _ev_line.split(",", 9)
@@ -1080,13 +1140,14 @@ def compose_episode_mp4(
                                 return 0.0
                             _c_st = round(global_t_acc + _parse_ass_ts(_ev_parts[1]), 3)
                             _c_ed = round(global_t_acc + _parse_ass_ts(_ev_parts[2]), 3)
-                            _c_tx = _ev_parts[9].replace("\\N", " ").strip()
+                            _c_tx = _re_sub.sub(r"\{[^}]*\}", "", _ev_parts[9]).replace("\\N", " ").strip()
                             if _c_tx and _c_ed > _c_st:
                                 global_sub_cues.append({
                                     "start": _c_st,
                                     "end": _c_ed,
                                     "text": _c_tx,
                                     "shot_no": clip.get("shot_no") or (idx + 1),
+                                    "emotion_tier": emotion_tier,
                                 })
 
             if trans_in in ("fade_from_black", "dip_to_black"):
@@ -1094,7 +1155,7 @@ def compose_episode_mp4(
             elif trans_in == "flash_white":
                 vf_parts.append("fade=t=in:st=0:d=0.24:color=white")
             if is_scene_out or is_last_shot:
-                fade_d = (0.08 if clip.get("is_cliffhanger") else 0.35) if is_last_shot else 0.22
+                fade_d = (0.08 if is_cliff_freeze else 0.30) if is_last_shot else 0.20
                 fade_st = max(0.0, out_dur - fade_d)
                 vf_parts.append("fade=t=out:st=%.4f:d=%.4f:color=black" % (fade_st, fade_d))
 
@@ -1119,10 +1180,22 @@ def compose_episode_mp4(
                 "shot_no": clip.get("shot_no"),
                 "scene_no": sc_no,
                 "out_dur": out_dur,
-                "ambient_sound": clip.get("ambient_sound") or "indoor_hum",
+                "ambient_sound": amb_key,
                 "bgm_mood": clip.get("bgm_mood") or "mystery_tension",
                 "sfx_cue": clip.get("sfx_cue") or "none",
-                "has_voice": bool(apath or (use_native_audio and bool(dialogue))),
+                "is_cliffhanger": is_cliff_freeze,
+                "is_lcut_reaction": bool(clip.get("is_lcut_reaction")),
+                "j_cut_lead_sec": float(clip.get("j_cut_lead_sec") or 0.0),
+                "l_cut_tail_sec": float(clip.get("l_cut_tail_sec") or 0.0),
+                "transition_in": trans_in,
+                "dialogue": dialogue,
+                "emotion_tier": emotion_tier,
+                "voice_offset": voice_offset,
+                "voice_dur": voice_dur,
+                "use_native_audio": eff_use_native,
+                "has_raw_audio": bool(keep_raw_audio and v_info["has_audio"]),
+                "has_voice": bool(apath or eff_use_native),
+                "wav_path": seg_dlg,
             })
             global_t_acc += out_dur
 
@@ -1139,35 +1212,29 @@ def compose_episode_mp4(
         if p_mv.returncode != 0:
             raise RuntimeError("视频流拼接失败：%s" % (p_mv.stderr or "")[:300])
 
-        alist = os.path.join(tmpdir, "aconcat.txt")
-        with open(alist, "w", encoding="utf-8") as f:
-            for sp in seg_dlg_paths:
-                f.write("file '%s'\n" % sp.replace("'", "'\\''"))
-        dlg_full = os.path.join(tmpdir, "track1_dialogue.wav")
-        p_ma = subprocess.run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", alist,
-            "-c", "copy", dlg_full,
-        ], capture_output=True, text=True, timeout=180)
-        if p_ma.returncode != 0:
-            raise RuntimeError("对白轨拼接失败：%s" % (p_ma.stderr or "")[:300])
-
         total_dur = sum(m["out_dur"] for m in segments_meta)
-        # 以拼接后真实视频轨时长为最终对齐基准，消除个别源素材少 1 帧导致的 42ms 视音频流漂移
         probed_v_dur = float((_probe_media(merged_v) or {}).get("duration") or 0.0)
         mux_dur = probed_v_dur if probed_v_dur > 0.5 else total_dur
         total_samples = int(round(mux_dur * 48000.0))
+
+        # V4.0 Wave 1A 解耦 Master EDL 连续对白轨混音（原生支持 J/L-Cut 跨镜音频流动，0.00ms 漂移）
+        edl_doc = _edl.build_episode_edl(segments_meta, fps=int(fps), enable_jl_cuts=bool(enable_jl_cuts))
+        dlg_full = os.path.join(tmpdir, "track1_dialogue.wav")
+        _edl.mix_dialogue_events_wav(edl_doc["dialogue_events"], total_samples, dlg_full, sr=48000)
 
         amb_full = os.path.join(tmpdir, "track2_ambience.wav")
         bgm_full = os.path.join(tmpdir, "track3_bgm.wav")
         sfx_full = os.path.join(tmpdir, "track4_sfx.wav")
         sfx_count = 0
         if enable_ambience:
-            _synthesize_ambient_track(segments_meta, amb_full, sr=48000)
+            _snd.synthesize_cinematic_ambience(segments_meta, amb_full, sr=48000)
         if enable_bgm:
-            _synthesize_mood_bgm(segments_meta, bgm_full, sr=48000)
+            _snd.synthesize_cinematic_bgm(segments_meta, bgm_full, sr=48000)
         if enable_sfx:
-            sfx_count = _synthesize_sfx_track(segments_meta, sfx_full, sr=48000)
+            sfx_count = _snd.synthesize_cinematic_sfx(segments_meta, sfx_full, sr=48000)
+
+        global_sub_cues = _edl.normalize_global_subtitle_cues(global_sub_cues, min_gap_sec=0.045)
+        edl_doc["subtitle_cues"] = global_sub_cues
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         mcmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_v, "-i", dlg_full]
@@ -1250,45 +1317,35 @@ def compose_episode_mp4(
             "bgm_ducked": bool(enable_bgm),
             "sfx_cues": sfx_count,
             "color_grade": bool(enable_color_grade),
+            "color_matched_clips": color_matched_clips,
+            "film_grain": bool(enable_film_grain),
+            "j_cuts": edl_doc["j_cuts"],
+            "l_cuts": edl_doc["l_cuts"],
             "loudnorm_lufs": lufs_i,
         },
         "segment_durations": [m["out_dur"] for m in segments_meta],
         "subtitle_cues": global_sub_cues,
+        "edl": {
+            "schema_version": edl_doc["schema_version"],
+            "fps": edl_doc["fps"],
+            "total_duration": edl_doc["total_duration"],
+            "j_cuts": edl_doc["j_cuts"],
+            "l_cuts": edl_doc["l_cuts"],
+            "video_clips": edl_doc["video_clips"],
+            "dialogue_events": [
+                {k: v for k, v in ev.items() if k != "wav_path"}
+                for ev in edl_doc["dialogue_events"]
+            ],
+        },
     }
 
 
-def build_animatic_motion_filter(move, width, height, n_frames, fps=24):
-    """V3.0 零视频费动态漫（Animatic / Story Reel）平滑 Ken Burns 运镜滤镜。
-
-    采用 1.25x 超采样底图 + 单帧直入 zoompan（不叠加 -loop 1），兼顾丝滑推拉与 10× CPU 渲染提速。
-    """
-    w = max(2, int(width) - (int(width) % 2))
-    h = max(2, int(height) - (int(height) % 2))
-    sw = max(w + 2, int(round(w * 1.25 / 2.0)) * 2)
-    sh = max(h + 2, int(round(h * 1.25 / 2.0)) * 2)
-    nf = max(2, int(n_frames))
-    denom = max(1, nf - 1)
-    fps_i = max(12, int(fps))
-    mv = str(move or "固定").strip()
-    pre = (
-        "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,"
-        "crop=%d:%d:(iw-ow)/2:(ih-oh)*0.25"
-    ) % (sw, sh, sw, sh)
-    if any(k in mv for k in ("急推", "推", "zoom_in", "push")):
-        zp = "zoompan=z='1+0.09*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    elif any(k in mv for k in ("拉", "zoom_out", "pull")):
-        zp = "zoompan=z='1.09-0.09*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    elif any(k in mv for k in ("左摇", "pan_left")):
-        zp = "zoompan=z='1.08':x='(iw-iw/zoom)*(1-on/%d)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    elif any(k in mv for k in ("摇", "移", "跟", "pan", "track")):
-        zp = "zoompan=z='1.08':x='(iw-iw/zoom)*(on/%d)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    elif any(k in mv for k in ("上移", "仰", "tilt_up")):
-        zp = "zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/%d)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    elif any(k in mv for k in ("下移", "俯", "tilt_down")):
-        zp = "zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(on/%d)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    else:
-        zp = "zoompan=z='1+0.035*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (denom, nf, w, h, fps_i)
-    return "%s,%s,setsar=1,format=yuv420p" % (pre, zp)
+def build_animatic_motion_filter(move, width, height, n_frames, fps=24, impact_shake=False):
+    """V4.0 缓动曲线动态漫运镜滤镜（委托 film.timeline.edl 余弦 Ease-In-Out + 冲击震屏）。"""
+    from film.timeline import edl as _edl
+    return _edl.build_eased_animatic_motion_filter(
+        move, width, height, n_frames, fps=fps, impact_shake=impact_shake
+    )
 
 
 def compose_animatic_mp4(

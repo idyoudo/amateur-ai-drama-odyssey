@@ -312,3 +312,61 @@ def check_video_clip(
 
     ok = len(reasons) == 0
     return {"ok": ok, "verdict": "pass" if ok else "fail", "reasons": reasons, "metrics": metrics}
+
+
+def compute_frame_motion_energy(frames_rgb) -> float:
+    """V4.0 确定性画面运动能量指标（纯 NumPy 帧间平均绝对亮度差 0–255，用于捕捉僵死脸/凝固废片）。"""
+    arrs = [np.asarray(f, dtype=np.float32) for f in (frames_rgb or []) if f is not None]
+    if len(arrs) < 2:
+        return 0.0
+    diffs = []
+    for i in range(1, len(arrs)):
+        a, b = arrs[i - 1], arrs[i]
+        if a.shape != b.shape or a.size == 0:
+            continue
+        diffs.append(float(np.mean(np.abs(b - a))))
+    return round(float(np.mean(diffs)), 3) if diffs else 0.0
+
+
+def check_video_motion_energy(video_path: str, min_energy: float = 1.2, samples: int = 4) -> dict:
+    """抽取单镜视频头/中/尾多帧计算画面运动能量，拦截近乎静止或僵硬死脸的废片（0 AI 费用）。"""
+    if not video_path or not os.path.isfile(video_path):
+        return {"ok": False, "verdict": "fail", "motion_energy": 0.0, "reason": "视频文件不存在"}
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        return {"ok": None, "verdict": "not_verified", "motion_energy": None, "reason": "缺少 ffmpeg/ffprobe"}
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", video_path],
+            capture_output=True, text=True, timeout=20,
+        )
+        dur = float(((json.loads(pr.stdout or "{}").get("format") or {}).get("duration")) or 0.0)
+        if dur < 0.4:
+            return {"ok": False, "verdict": "fail", "motion_energy": 0.0, "reason": "视频时长过短"}
+        import tempfile
+        from PIL import Image
+        n_s = max(2, min(6, int(samples or 4)))
+        frames = []
+        with tempfile.TemporaryDirectory(prefix="aado_me_") as td:
+            for k in range(n_s):
+                ts = max(0.05, min(dur - 0.05, dur * (0.12 + 0.76 * (float(k) / float(n_s - 1)))))
+                fp = os.path.join(td, "f_%02d.png" % k)
+                ex = subprocess.run(
+                    ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                     "-ss", "%.3f" % ts, "-i", video_path, "-frames:v", "1", "-vf", "scale=160:-2", fp],
+                    capture_output=True, text=True, timeout=20,
+                )
+                if ex.returncode == 0 and os.path.isfile(fp):
+                    with Image.open(fp) as im:
+                        frames.append(np.asarray(im.convert("RGB"), dtype=np.float32))
+        energy = compute_frame_motion_energy(frames)
+        ok = energy >= float(min_energy)
+        return {
+            "ok": ok,
+            "verdict": "pass" if ok else "fail",
+            "motion_energy": energy,
+            "min_energy": float(min_energy),
+            "frames_checked": len(frames),
+            "reason": "" if ok else ("画面运动能量过低(%.2f < %.2f，疑似僵硬/凝固帧)" % (energy, float(min_energy))),
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"ok": None, "verdict": "not_verified", "motion_energy": None, "reason": str(e)[:100]}

@@ -24,6 +24,7 @@
 | M11-T02 | 真实 `ffprobe`/`ebur128` 实测 QC 报告（彻底移除静态写死 pass） | 已完成 | 2026-12-08 | [P1-实施计划](../plans/P1-实施计划.md) | `GET /api/dramas/{id}/qc-report` v2.0 改为对已合成 MP4 真实执行 `ffprobe` + `ffmpeg ebur128` 与 DB 镜头/配音覆盖率检查，硬件 ΔE/PSE 及无成片项诚实标注 `not_verified`（不冒充通过），前端 `renderQC` 同步支持「未测」标签 |
 | M11-T03 | P0 工程硬伤根治（E6）：Tier-1 确定性媒体质检包 `film/qc/clip_qc.py` 与消除全部伪造评分/假通过 | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | 新增 `film/qc/clip_qc.py`（关键帧画幅/黑图/纯色/清晰度检测与暗调悬疑防误杀、对白人声频带校验、ASS 40ms 零重叠审计、视频黑帧/冻帧/音轨检测）；接入 `batch_shots`/`refresh_shot_video`/`gen_candidates`/`compose`；彻底清除 `apps/api/main.py` 全部 `randint` 假分数与 `qc-report` 第 8 项硬编码 pass |
 | M11-T04 | 四道自动化影视验收门禁与 12 条硬指标黑盒审片引擎（`vlm_judge` + `release_gate`） | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | 新增 `film/qc/vlm_judge.py`（复用现有多模态 `qwen4-max` 执行 S1-S3 母图/K2-K5 关键帧三联图/M4 全集拼图审片与自动返工）与 `film/qc/release_gate.py`（K1 0费用色温漂移 + M1-M3 磁盘成片「有声必有字」像素/同步/响度黑盒验收），接入 `generate_location_anchors`/`batch_shots`/`compose`/`qc-report` 并新增 `POST .../release-gate` 与 `tools/verify_release_gate.py` |
+| M11-T05 | V4.0 Wave 1A 跨模型同场 CIE-Lab 校色/颗粒与 Fail-Closed 门禁全盲区封堵 | 已完成 | 2026-12-10 | [P1-实施计划](../plans/P1-实施计划.md) | 新增 `film/timeline/color_match.py`（CIE-Lab 同场校色与胶片颗粒）；封堵 M1 白衣假通过、收紧 R5 `CER≤0.28/recall≥0.72`、新增视频级 K1/运动能量 R6/死寂空窗 R7、VLM 改 ≤6 镜/批高清全覆盖（消 12 镜盲区）、`auto_produce` 遇 `BLOCK` 强置 `blocked` |
 
 ## 3. 专题文档索引
 
@@ -44,3 +45,4 @@
 | 2026-12-08 | Agent | 线上首轮实盘闭环迭代：`qwen4-max` 默认开启 `enable_thinking` 会耗尽 `max_tokens` 导致 VLM JSON 截断，修复 `vlm_judge.py` 显式传 `enable_thinking=False` + `response_format=json_object` + `max_tokens>=1024`（附 400 降级兼容）并固化为 `verify_release_gate.py` 回归断言 |
 | 2026-12-08 | Agent | 线上二轮闭环迭代：`vlm_judge.py` 兼容 JSON 数组回退解析并提升 `max_tokens=1800` + 精简理由长度防止截断；`run_episode_release_gate_api` 同步持久化 `release_gate` 供 `qc-report` 实时展示 M1 黑盒实测结果 |
 | 2026-12-08 | Agent | VLM 门禁降本优化：`vlm_judge.py` 降视觉审片分辨率至 512–720px (JPEG q70)、压缩三联图/网格图与系统提示词并将单次 Token 压降 ~70%，返回真实 `usage` 接入账单记录；`batch_shots` 在 0 费用 K1 色温门禁已拦截时短路跳过冗余 VLM 调用 |
+| 2026-12-10 | Agent | 完成 M11-T05（V4.0 Wave 1A）：新增 `film/timeline/color_match.py` 解决跨厂商切镜跳闪；加固 M1 抗白衣误过、收紧 R5 至 `CER≤0.28/recall≥0.72`、新增视频级 K1 与 R6 运动能量及 R7 死寂空窗检测、VLM M4/R3 改 6 镜/批高清全覆盖、并强制 `auto_produce` 在 `BLOCK` 时阻断交付（`tools/verify_v4_wave1a.py` 23/23） |

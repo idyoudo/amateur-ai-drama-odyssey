@@ -193,11 +193,35 @@ def _load_audio_16k_float32(audio_path: str):
     return audio_path
 
 
+def evaluate_asr_fidelity(expected_dialogue: str, asr_text: str, max_cer: float = 0.28, min_recall: float = 0.72) -> Dict[str, Any]:
+    """V4.0 收紧版 R5 听写保真判定（纯函数可离线变异测试：CER > 0.28 或 召回率 < 0.72 即判 FAIL，彻底封堵 68% 错字漏洞）。"""
+    cer_info = compute_cer(expected_dialogue, asr_text)
+    exp_clean = normalize_zh_text(expected_dialogue)
+    asr_clean = normalize_zh_text(asr_text)
+    reasons: List[str] = []
+    if not exp_clean:
+        if len(asr_clean) >= 3:
+            reasons.append("静音镜检出多余语音「%s」" % asr_text[:20])
+    else:
+        if not asr_clean:
+            reasons.append("对白镜未检出清晰人声")
+        elif cer_info["extra_chars"] >= 4 and cer_info["cer"] > float(max_cer):
+            reasons.append("疑似模型串词多念（CER=%.2f，实听「%s」vs 预期「%s」）" % (cer_info["cer"], asr_text[:22], expected_dialogue[:18]))
+        elif cer_info["cer"] > float(max_cer) or cer_info["recall"] < float(min_recall):
+            reasons.append(
+                "语音与台词保真不达标（CER=%.2f>%.2f 或 召回=%.2f<%.2f，实听「%s」）"
+                % (cer_info["cer"], float(max_cer), cer_info["recall"], float(min_recall), asr_text[:22])
+            )
+    return {"ok": len(reasons) == 0, "verdict": "pass" if not reasons else "fail", "metrics": cer_info, "reasons": reasons}
+
+
 def align_dialogue_audio(
     audio_path: str,
     expected_dialogue: str,
     total_dur: float = 0.0,
     model_size: str = "",
+    max_cer: float = 0.28,
+    min_recall: float = 0.72,
 ) -> Dict[str, Any]:
     """对单镜真实人声 WAV 执行本地字级 ASR，返回精确起止秒、词级时间轴与台词听写保真指标。"""
     if not audio_path or not os.path.isfile(audio_path):
@@ -241,27 +265,14 @@ def align_dialogue_audio(
     except Exception as e:  # noqa: BLE001
         return {"available": False, "verdict": "not_verified", "reason": "ASR 推理失败：%s" % str(e)[:120]}
 
-    cer_info = compute_cer(expected_dialogue, asr_text)
+    fid = evaluate_asr_fidelity(expected_dialogue, asr_text, max_cer=max_cer, min_recall=min_recall)
+    cer_info = fid["metrics"]
     speech_start = words[0]["start"] if words else 0.0
     speech_end = words[-1]["end"] if words else max(0.0, float(total_dur or 0.0))
     if total_dur and total_dur > 0.2:
         speech_end = min(float(total_dur) - 0.03, speech_end)
-
-    # 检测是否出现严重串词（多出 >=5 字废话）或严重吞字/错词（CER > 0.65 且召回 < 0.50）
-    exp_clean = normalize_zh_text(expected_dialogue)
-    reasons: List[str] = []
-    if not exp_clean:
-        if len(normalize_zh_text(asr_text)) >= 3:
-            reasons.append("静音镜检出多余语音「%s」" % asr_text[:20])
-    else:
-        if not normalize_zh_text(asr_text):
-            reasons.append("对白镜未检出清晰人声")
-        elif cer_info["extra_chars"] >= 5 and cer_info["cer"] > 0.45:
-            reasons.append("疑似模型串词多念（实听「%s」vs 预期「%s」）" % (asr_text[:22], expected_dialogue[:18]))
-        elif cer_info["cer"] > 0.68 and cer_info["recall"] < 0.50:
-            reasons.append("语音与台词严重不符（CER=%.2f，实听「%s」）" % (cer_info["cer"], asr_text[:22]))
-
-    ok = len(reasons) == 0
+    reasons = fid["reasons"]
+    ok = fid["ok"]
     return {
         "available": True,
         "ok": ok,

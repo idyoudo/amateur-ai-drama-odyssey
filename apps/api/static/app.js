@@ -1756,14 +1756,21 @@ async function loadEpisodeProgress(pid, epNo) {
                      </div>
                    </div>` : ""}
              </div>`
-          : (ap.status === "failed" && ap.error
+          : (ap.status === "blocked"
             ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
                  <div class="ep-todo-item">
-                   <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
-                   <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">继续补齐</button>
+                   <span style="color:var(--bad)"><b>⛔ 发版门禁已阻断交付（BLOCK）：</b>${esc(ap.error || ap.message || "存在质量门禁阻断项")}</span>
+                   <button class="btn sm" style="height:24px;font-size:11px" onclick="pickStage('M11 审片')">查看门禁阻断明细</button>
                  </div>
                </div>`
-            : "")));
+            : (ap.status === "failed" && ap.error
+              ? `<div class="ep-todo-bar warn" style="margin-bottom:8px">
+                   <div class="ep-todo-item">
+                     <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error)}</span>
+                     <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">继续补齐</button>
+                   </div>
+                 </div>`
+              : ""))));
     const todoHtml = d.is_complete
       ? `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">

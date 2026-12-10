@@ -182,16 +182,31 @@ def resolve_video_route(shot, default_cfg, policy, profiles_by_id):
                 vnd = detect_video_vendor(vid)
                 configured_by_vendor.setdefault(vnd, (prof, vid))
         if len(configured_by_vendor) >= 2:
-            for want_vendor in _TIER_VENDOR_PRIORITY.get(tier, ("wan3",)):
+            # V4.0 Wave 1A（D1 口型主权修复）：tts_r2v 模式下，凡露嘴对白镜（非 L-Cut 闭嘴反应镜）必须优先派给
+            # 真正支持 reference_audio 音频驱动口型的 Wan 3.0，禁止派给会丢弃 audio_url 的静音 Seedance/Kling！
+            _cont_r = shot.get("continuity") if isinstance(shot, dict) and isinstance(shot.get("continuity"), dict) else {}
+            _am_r = str((shot.get("audio_mode") if isinstance(shot, dict) else "") or _cont_r.get("audio_mode") or "").strip().lower()
+            _has_dlg_r = bool(str((shot.get("dialogue") if isinstance(shot, dict) else "") or "").strip())
+            _is_lcut_react = bool(_cont_r.get("is_lcut_reaction") or _cont_r.get("mouth_closed_listener") or _cont_r.get("voice_over"))
+            _sz_r = str((shot.get("size") if isinstance(shot, dict) else "") or "").upper()
+            _need_audio_driven_lipsync = (
+                _am_r == "tts_r2v"
+                and _has_dlg_r
+                and (not _is_lcut_react)
+                and _sz_r in ("CU", "ECU", "MCU", "OTS", "MS", "")
+            )
+            prio = ("wan3", "seedance", "kling") if _need_audio_driven_lipsync else _TIER_VENDOR_PRIORITY.get(tier, ("wan3",))
+            for want_vendor in prio:
                 if want_vendor in configured_by_vendor:
                     prof, vid = configured_by_vendor[want_vendor]
                     is_same = (
                         str(vid.get("model") or "") == str(default_cfg.get("model") or "")
                         and str(vid.get("api_url") or "") == str(default_cfg.get("api_url") or "")
                     )
+                    suffix = "（tts_r2v 音频驱动口型主权锁定 %s）" if _need_audio_driven_lipsync else "（自动匹配 %s）"
                     return {
                         "tier": tier,
-                        "reason": reason + ("（自动匹配 %s）" % want_vendor.upper()),
+                        "reason": reason + (suffix % want_vendor.upper()),
                         "takes": takes,
                         "routed": not is_same,
                         "fallback": False,

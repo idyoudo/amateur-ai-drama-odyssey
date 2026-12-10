@@ -320,42 +320,90 @@ def judge_keyframe_continuity(
     return _normalize_vlm_verdict(parsed, err, "K2-K5:keyframe_vlm", usage=usage)
 
 
+def _run_batched_vlm_grids(valid_frames, sys_p, user_p, text_cfg, gate_name, batch_size=6, cols=3, max_side=1080):
+    """V4.0 分批高清 VLM 网格聚合器：将整集按 ≤6 镜/批切分（分辨率提升 2×），彻底消除 12 镜以上盲区并汇总全部缺陷与用量。"""
+    if not text_cfg or not (text_cfg.get("api_key") and text_cfg.get("api_url") and text_cfg.get("model")):
+        return _normalize_vlm_verdict(None, "未配置视觉文本模型凭据", gate_name)
+    batches = [valid_frames[i:i + batch_size] for i in range(0, len(valid_frames), batch_size)]
+    merged_defects = []
+    merged_reasons = []
+    merged_issues = []
+    merged_hints = []
+    scores = []
+    tot_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    any_verified = False
+    any_fail = False
+    last_err = ""
+    for b in batches:
+        grid = stitch_contact_grid([("#%02d" % sn, p) for sn, p in b], cols=min(cols, len(b)))
+        if grid is None:
+            last_err = "网格图拼接失败"
+            continue
+        parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=max_side, timeout=60)
+        res = _normalize_vlm_verdict(parsed, err, gate_name, usage=usage)
+        if usage and isinstance(usage, dict):
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                tot_usage[k] += int(usage.get(k) or 0)
+        if res.get("verdict") == "not_verified":
+            last_err = str(res.get("error") or err or "VLM 未验证")
+            continue
+        any_verified = True
+        if res.get("score") is not None:
+            scores.append(int(res["score"]))
+        if res.get("verdict") == "fail":
+            any_fail = True
+        for d in (res.get("defects") or []):
+            if d not in merged_defects:
+                merged_defects.append(d)
+        for r in (res.get("reasons") or []):
+            if r and r not in merged_reasons:
+                merged_reasons.append(r)
+        merged_issues.extend(res.get("shot_issues") or [])
+        if res.get("rewrite_hint"):
+            merged_hints.append(str(res["rewrite_hint"]))
+    if not any_verified:
+        return _normalize_vlm_verdict(None, last_err or "VLM 批次均未完成验证", gate_name, usage=tot_usage)
+    return {
+        "ok": not any_fail,
+        "verdict": "fail" if any_fail else "pass",
+        "gate": gate_name,
+        "score": int(min(scores)) if scores else (45 if any_fail else 88),
+        "defects": merged_defects,
+        "reasons": merged_reasons[:8],
+        "shot_issues": merged_issues[:16],
+        "rewrite_hint": "；".join(merged_hints[:2])[:180],
+        "batches_checked": len(batches),
+        "shots_covered": len(valid_frames),
+        "usage": tot_usage,
+    }
+
+
 def judge_episode_contact_sheet(
     shot_frames: Sequence[Tuple[int, str]],
     episode_meta: Optional[Dict[str, Any]] = None,
     text_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """门禁 3（M4）：整集分镜/成片网格图跨镜连续性导演终审。"""
+    """门禁 3（M4）：整集分镜/成片分批高分辨率网格图（≤6 镜/批，全覆盖 1..N 镜无 12 镜盲区）跨镜连续性导演终审。"""
     valid = [(int(sn), p) for sn, p in shot_frames if p and os.path.isfile(p)]
     if not valid:
         return _normalize_vlm_verdict(None, "缺少可终审的成片抽帧", "M4:episode_director_vlm")
-    if len(valid) > 12:
-        idxs = [int(round(i * (len(valid) - 1) / 11.0)) for i in range(12)]
-        picked = [valid[i] for i in sorted(set(idxs))]
-    else:
-        picked = valid
-    grid = stitch_contact_grid([("#%02d" % sn, p) for sn, p in picked], cols=4)
-    if grid is None:
-        return _normalize_vlm_verdict(None, "全集网格图拼接失败", "M4:episode_director_vlm")
-
     em = episode_meta or {}
     sys_p = (
-        "短剧终审总导演。输入为按#镜号排列的成片缩略网格图（左上角#数字为系统编号，底部白色描边字为系统烧录的正规中文字幕，缩略图较小可能导致正常中文字笔画偏细，绝不要把缩略图导致的正常白字误判为乱码）。只输出单个精简JSON对象（禁止数组/Markdown，只列真正硬伤镜，理由<=25字）："
+        "短剧终审总导演。输入为按#镜号排列的高清成片网格图（左上角#数字为系统编号，底部描边字为系统烧录的正规中文字幕）。只输出单个精简JSON对象（禁止数组/Markdown，只列真正硬伤镜，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
         '"defects":["DAY_NIGHT_JUMP|SCENE_SCALE_COLLAPSE|STYLE_DRIFT|CROPPED_CHARACTER|SUBTITLE_CUTOFF"],'
         '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"优先修复建议"}'
     )
     user_p = (
         "《%s》第%s集｜%s｜画风%s。\n"
-        "查：1)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP);2)场景缩水变窄沟/乱换场(SCENE_SCALE_COLLAPSE);3)人物严重裁边或双胞胎分身(CROPPED_CHARACTER);4)画风突变(STYLE_DRIFT)或底部字幕被裁出画外/双行严重重叠(SUBTITLE_CUTOFF)。忽略缩略图正常中文字幕清晰度，无硬伤判pass且shot_issues为空。"
+        "查：1)同场晴日跳夕阳/黑夜(DAY_NIGHT_JUMP);2)场景缩水变窄沟/乱换场(SCENE_SCALE_COLLAPSE);3)人物严重裁边或双胞胎分身(CROPPED_CHARACTER);4)画风突变(STYLE_DRIFT)或底部字幕被裁出画外/双行严重重叠(SUBTITLE_CUTOFF)。无硬伤判pass且shot_issues为空。"
     ) % (
         str(em.get("title") or "")[:24],
         str(em.get("episode") or 1),
         str(em.get("genre") or "")[:12],
         str(em.get("style") or "")[:16],
     )
-    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=960, timeout=60)
-    return _normalize_vlm_verdict(parsed, err, "M4:episode_director_vlm", usage=usage)
+    return _run_batched_vlm_grids(valid, sys_p, user_p, text_cfg, "M4:episode_director_vlm", batch_size=6, cols=3, max_side=1080)
 
 
 def judge_raw_video_clips(
@@ -363,22 +411,13 @@ def judge_raw_video_clips(
     episode_meta: Optional[Dict[str, Any]] = None,
     text_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """新红线 R3：成片烧录字幕前的原始单镜视频抽帧巡检（单次拼图低 Token 拦截 AI 自生乱码字幕、场景缩水、人物分身/裁边）。"""
+    """新红线 R3：成片烧录字幕前的原始单镜视频分批高分辨率抽帧巡检（≤6 镜/批，全覆盖 1..N 镜无 12 镜盲区）。"""
     valid = [(int(sn), p) for sn, p in shot_frames if p and os.path.isfile(p)]
     if not valid:
         return _normalize_vlm_verdict(None, "缺少原始视频抽帧", "R3:raw_video_clip_vlm")
-    if len(valid) > 12:
-        idxs = [int(round(i * (len(valid) - 1) / 11.0)) for i in range(12)]
-        picked = [valid[i] for i in sorted(set(idxs))]
-    else:
-        picked = valid
-    grid = stitch_contact_grid([("#%02d" % sn, p) for sn, p in picked], cols=4)
-    if grid is None:
-        return _normalize_vlm_verdict(None, "原始视频抽帧网格图拼接失败", "R3:raw_video_clip_vlm")
-
     em = episode_meta or {}
     sys_p = (
-        "短剧原始视频质检官。输入为烧录字幕前的单镜视频中帧网格图。重要：每格最左上角黑底黄字编号（如#01/#02）是系统贴的排号标签，绝不算画面文字，必须忽略！只输出单个精简JSON对象（禁止数组/Markdown，只列真正问题镜，理由<=25字）："
+        "短剧原始视频质检官。输入为烧录字幕前的单镜视频高清网格图。重要：每格最左上角黑底黄字编号（如#01/#02）是系统贴的排号标签，绝不算画面文字，必须忽略！只输出单个精简JSON对象（禁止数组/Markdown，只列真正问题镜，理由<=25字）："
         '{"verdict":"pass|fail","score":0-100,'
         '"defects":["GIBBERISH_TEXT|SCENE_SCALE_COLLAPSE|CLONE_OR_DRIFT|CROPPED_CHARACTER|DAY_NIGHT_JUMP"],'
         '"reasons":["简短总评"],"shot_issues":[{"shot_no":1,"code":"缺陷码","detail":"简短说明"}],"rewrite_hint":"重拍修正提示词"}'
@@ -396,8 +435,7 @@ def judge_raw_video_clips(
         str(em.get("genre") or "")[:16],
         str(em.get("cast_summary") or "")[:48],
     )
-    parsed, err, usage = _call_vlm_json(grid, sys_p, user_p, text_cfg, max_tokens=720, max_side=720, timeout=60)
-    return _normalize_vlm_verdict(parsed, err, "R3:raw_video_clip_vlm", usage=usage)
+    return _run_batched_vlm_grids(valid, sys_p, user_p, text_cfg, "R3:raw_video_clip_vlm", batch_size=6, cols=3, max_side=1080)
 
 
 def judge_character_appeal(
