@@ -94,6 +94,8 @@ def main():
     cer_leak = audio_align.compute_cer("行，叔等着看你空军——", "行叔等着看你空军小天竹竿竹空杆")
     check("CER 精确匹配返回 0.0 / 召回 1.0", cer_good["cer"] == 0.0 and cer_good["recall"] == 1.0, str(cer_good))
     check("CER 精准抓出 Wan 3.0 尾部串词多念 7 字", cer_leak["extra_chars"] >= 6 and cer_leak["cer"] > 0.5, str(cer_leak))
+    check("audio_align 导入期自动注入 HF_ENDPOINT 镜像（防 huggingface_hub 冻结不可达端点）",
+          bool(os.environ.get("HF_ENDPOINT")), str(os.environ.get("HF_ENDPOINT")))
 
     asr_words = [
         {"start": 0.62, "end": 0.90, "word": "救命"},

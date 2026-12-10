@@ -11,6 +11,10 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# 必须在首次 import faster_whisper / huggingface_hub 之前设定国内镜像，防止 huggingface_hub.constants.ENDPOINT 被冻结为不可达的 huggingface.co
+if not os.environ.get("HF_ENDPOINT"):
+    os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
 _PUNCT_RE = re.compile(r"[\s，。！？；：、,.!?;:…—\-—\"'“”‘’（）()【】\[\]《》<>~·]+")
 _MODEL_CACHE: Dict[str, Any] = {}
 
@@ -61,6 +65,8 @@ def compute_cer(expected_text: str, actual_text: str) -> Dict[str, Any]:
 
 def is_asr_available() -> bool:
     """检查当前运行环境是否安装了 faster-whisper（不触发下载）。"""
+    if not os.environ.get("HF_ENDPOINT"):
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
     try:
         import faster_whisper  # noqa: F401
         return True
@@ -73,9 +79,14 @@ def _get_whisper_model(model_size: str = "base"):
         return _MODEL_CACHE[model_size]
     if not os.environ.get("HF_ENDPOINT"):
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+    try:
+        import huggingface_hub.constants as _hhc
+        _hhc.ENDPOINT = os.environ["HF_ENDPOINT"]
+    except Exception:  # noqa: BLE001
+        pass
     from faster_whisper import WhisperModel
     cache_dir = os.environ.get("AADO_ASR_CACHE_DIR") or os.path.join(
-        os.environ.get("AADO_MEDIA_DIR") or "/tmp", "_models", "whisper"
+        os.environ.get("AADO_MEDIA_DIR") or os.environ.get("MEDIA_DIR") or "/tmp", "_models", "whisper"
     )
     os.makedirs(cache_dir, exist_ok=True)
     model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root=cache_dir)

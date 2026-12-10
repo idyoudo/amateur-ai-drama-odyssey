@@ -546,7 +546,17 @@ def check_asr_speech_fidelity(
                 capture_output=True, text=True, timeout=20,
             )
             if ex.returncode != 0 or not os.path.isfile(wav_p):
-                continue
+                # Kling 4.0 / Seedance 2.5 在 tts_r2v 锁音色模式下为静音视频轨，回退核验实际混入的 TTS 配音轨
+                voice_p = str(sh.get("voice_path") or "")
+                if dlg and voice_p and os.path.isfile(voice_p):
+                    ex2 = subprocess.run(
+                        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", voice_p, "-vn", "-ar", "16000", "-ac", "1", wav_p],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    if ex2.returncode != 0 or not os.path.isfile(wav_p):
+                        continue
+                else:
+                    continue
             ar = align_mod.align_dialogue_audio(wav_p, dlg, total_dur=float(sh.get("duration") or 0.0))
             if not ar.get("available"):
                 continue
