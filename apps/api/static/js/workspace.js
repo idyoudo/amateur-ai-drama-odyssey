@@ -357,8 +357,8 @@ function syncWorkspaceFlowState(pid, epNo, d) {
       mainBtn.disabled = false;
       mainBtn.className = "btn sm ws-main";
       if (isAnimOnly) {
-        mainBtn.innerHTML = `▶ 审片与下载动态漫`;
-        mainBtn.title = "零视频费动态漫档已合成，点击查看成片";
+        mainBtn.innerHTML = `▶ 审片与下载`;
+        mainBtn.title = "零视频费动态漫档已合成，点击查看成片与下载";
         mainBtn.onclick = () => jumpToComposedEpisode(epNo);
       } else {
         mainBtn.innerHTML = `🚀 放行视频渲染`;
@@ -390,7 +390,7 @@ function syncWorkspaceFlowState(pid, epNo, d) {
       setSingle(false);
       mainBtn.disabled = false;
       mainBtn.className = "btn sm ws-main";
-      mainBtn.innerHTML = `▶ 审片与下载成片`;
+      mainBtn.innerHTML = `▶ 审片与下载`;
       mainBtn.title = `第 ${epNo} 集已 100% 完工，直达审片播放器与下载（点右侧 ▾ 可按需体检）`;
       mainBtn.onclick = () => jumpToComposedEpisode(epNo);
     } else {
@@ -586,9 +586,22 @@ function runProgressAction(pid, epNo, stage, trigger) {
   }
   pickStage(target);
 }
+async function refreshEpisodeWorkspace(pid, epNo) {
+  _apiCache.clear();
+  if (_isUserEditingWorkspace()) {
+    await loadEpisodeProgress(pid, epNo);
+    toast("进度已刷新（当前有未保存编辑，下方画面暂未覆盖）");
+    return;
+  }
+  const savedY = window.scrollY || 0;
+  await viewProject(pid);
+  window.scrollTo(0, savedY);
+}
+window.refreshEpisodeWorkspace = refreshEpisodeWorkspace;
 async function loadEpisodeProgress(pid, epNo) {
   const box = $("#ep_progress_panel");
   if (!box) return;
+  const wasPolicyOpen = Boolean(box.querySelector(".ep-policy-bar") && box.querySelector(".ep-policy-bar").open);
   try {
     const d = await api(`/api/dramas/${pid}/episodes/${epNo}/progress`);
     const cacheKey = `${pid}:${epNo}`;
@@ -626,11 +639,8 @@ async function loadEpisodeProgress(pid, epNo) {
     if (flowState === "running") {
       apBanner = `<div class="ep-todo-bar ok" style="margin-bottom:8px">
            <div class="ep-todo-item">
-             <span><b>⚡ 后台全自动制片执行中：</b>${esc(ap.message || "处理中…")}（页面每 4 秒自动同步进度）</span>
-             <span style="display:flex;gap:6px">
-               <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="viewProject(${pid})">↻ 同步画面</button>
-               <button class="btn ghost sm" style="height:24px;font-size:11px;color:var(--bad)" onclick="cancelEpisodeAutoProduce(${pid},${epNo})">■ 安全停止</button>
-             </span>
+             <span><b>⚡ 后台全自动制片执行中：</b>${esc(ap.message || "处理中…")}</span>
+             <span class="muted" style="font-size:11px;white-space:nowrap">每 4 秒自动刷新 · 右上角可手动刷新或安全停止</span>
            </div>
          </div>`;
     } else if (flowState === "blocked") {
@@ -673,9 +683,9 @@ async function loadEpisodeProgress(pid, epNo) {
            <div class="ep-todo-item">
              <span><b>🎬 Gate 2 零视频费动态漫预演待审（¥0 视频费）：</b>${esc(ap.message || "请预览故事节奏、配音与字幕同步")}</span>
              <span style="display:flex;gap:6px;flex-wrap:wrap">
-               <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="generateEpisodeAnimatic(${pid},${epNo})">↻ 刷新动态漫</button>
+               <button class="btn ghost sm" style="height:24px;font-size:11px" onclick="generateEpisodeAnimatic(${pid},${epNo})">↻ 重新生成预演</button>
                ${isAnimOnly
-                 ? `<button class="btn sm" style="height:24px;font-size:11px" onclick="jumpToComposedEpisode(${epNo})">▶ 审片与下载动态漫成片</button>`
+                 ? `<button class="btn sm" style="height:24px;font-size:11px" onclick="jumpToComposedEpisode(${epNo})">▶ 审片与下载</button>`
                  : `<button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">🚀 预演满意，放行视频渲染</button>`}
              </span>
            </div>
@@ -692,7 +702,7 @@ async function loadEpisodeProgress(pid, epNo) {
       apBanner = `<div class="ep-todo-bar warn" style="margin-bottom:8px">
            <div class="ep-todo-item">
              <span><b>↻ 已有更新素材，当前 MP4 为旧版：</b>无需重跑全集，直接重新合成即可同步最新镜头与配音</span>
-             <button class="btn sm" style="height:24px;font-size:11px" onclick="composeEpisodeMp4(${pid},${epNo})">↻ 重新合成第 ${epNo} 集成片</button>
+             <button class="btn sm" style="height:24px;font-size:11px" onclick="composeEpisodeMp4(${pid},${epNo})">↻ 重新合成 MP4</button>
            </div>
          </div>`;
     }
@@ -713,7 +723,7 @@ async function loadEpisodeProgress(pid, epNo) {
       todoHtml = `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">
             <span><b>✓ 第 ${epNo} 集全部 6 个制作步骤已 100% 完成</b>（剧本 · 连续分镜 · 关键帧 · 台词配音 · ${isAnimOnly ? "动态漫运镜" : "画面渲染"} · 完整 MP4 成片均已就绪）</span>
-            <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 立即审片 / 下载</button>
+            <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 审片与下载</button>
           </div>
         </div>`;
     } else if (flowState === "running") {
@@ -765,22 +775,49 @@ async function loadEpisodeProgress(pid, epNo) {
     const activeImg = d.active_image || {};
     const activeImgModel = String(activeImg.model || "未配置");
     const hasFlagshipImg = /gemini|seedream|imagen/i.test(activeImgModel);
+    const tierShortMap = {
+      commercial_hybrid: "🔥 商业混动",
+      hd_flagship: "⚡ 全高清 1080P",
+      standard_draft: "💰 经济全动态",
+      animatic_preview: "🎬 零视频费动态漫",
+    };
+    const audioLocked = pol.video_coverage_mode === "hybrid_hero" || pol.video_coverage_mode === "none_animatic";
+    const audioShortMap = {
+      first_frame_native: "原生音画",
+      first_frame_tts: "独立角色配音",
+      tts_r2v: "统一角色配音",
+    };
+    const tierBadgeHtml = `<span class="pill" style="font-size:11px">${esc(tierShortMap[curQualityTier] || curQualityTier)}</span>`;
+    const audioBadgeHtml = `<span class="pill" style="font-size:11px">${esc(audioLocked ? "统一角色配音" : (audioShortMap[curAudioMode] || curAudioMode))}</span>`;
     const imgBadgeHtml = `<span class="pill ${hasFlagshipImg ? "ok" : "gold"}" style="font-size:11px" title="当前生效生图路由：${esc(activeImgModel)}${(activeImg.fallbacks || []).length ? " → 降级：" + esc(activeImg.fallbacks.join(" → ")) : ""}">生图：${esc(activeImgModel)}</span>${!hasFlagshipImg ? ` <a href="javascript:void(0)" onclick="event.stopPropagation();go('models')" style="font-size:11px;color:var(--accent);text-decoration:underline">去配 Gemini/Seedream</a>` : ""}`;
-    const overrideBadgeHtml = d.has_policy_overrides ? `<span class="pill acc" style="font-size:11px">已自定义策略</span>` : "";
-    const funnelBadgeHtml = epCost.funnel_boost_applied ? `<span class="pill gold" style="font-size:11px">🔥 前3集漏斗加码 50%</span>` : "";
+    const overrideBadgeHtml = d.has_policy_overrides ? `<span class="pill acc" style="font-size:11px">已自定义</span>` : "";
+    const funnelBadgeHtml = epCost.funnel_boost_applied ? `<span class="pill gold" style="font-size:11px">🔥 前3集加码</span>` : "";
     const lockAttr = apRunning ? 'disabled title="后台自动制片运行中已锁定策略，安全停止后可修改"' : "";
+    const costBreakdown = isAnimOnly
+      ? `${epCost.animatic_shots || 0} 镜 1080P 动态漫 · ¥0 视频费`
+      : `${epCost.video_shots || 0} 镜真视频 ${resVal} + ${epCost.animatic_shots || 0} 镜 1080P 动态漫`;
     const policySummary = epCost.estimated_cny != null
-      ? `本集预估 <b>¥${epCost.estimated_cny}</b>（${epCost.video_shots || 0} 镜真视频${isAnimOnly ? "" : " " + resVal} + ${epCost.animatic_shots || 0} 镜 1080P 动态漫）${totalEps > 1 && seaCost.season_total_cny != null ? ` · 全季 ${totalEps} 集约 <b>¥${seaCost.season_total_cny}</b>` : ""}`
+      ? `本集预估 <b>¥${epCost.estimated_cny}</b>（${costBreakdown}）${totalEps > 1 && seaCost.season_total_cny != null ? ` · 全季 ${totalEps} 集约 <b>¥${seaCost.season_total_cny}</b>` : ""}`
       : "";
     const policyConfigBar = `
-      <details style="margin:8px 0 6px;padding:6px 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2);font-size:12px">
-        <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">⚙️ 混动比例与成本控制策略 ${imgBadgeHtml} ${overrideBadgeHtml} ${funnelBadgeHtml} ${apRunning ? `<span class="pill">运行中已锁定</span>` : ""}</span>
-          <span class="muted">${policySummary}</span>
+      <details class="ep-policy-bar" ${wasPolicyOpen ? "open" : ""}>
+        <summary>
+          <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">⚙️ 制片策略 ${tierBadgeHtml} ${audioBadgeHtml} ${imgBadgeHtml} ${overrideBadgeHtml} ${funnelBadgeHtml} ${apRunning ? `<span class="pill">运行中已锁定</span>` : ""}</span>
+          <span class="muted" style="display:inline-flex;align-items:center;gap:8px"><span>${policySummary}</span><span style="color:var(--accent);font-size:11px">${apRunning ? "查看 ▾" : "调整 ▾"}</span></span>
         </summary>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">
-          <label style="display:inline-flex;align-items:center;gap:6px">真视频占比
-            <select style="height:26px;font-size:12px;padding:0 6px" ${lockAttr} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_coverage_mode: this.value==='1'?'all_shots':(this.value==='0'?'none_animatic':'hybrid_hero'), hybrid_video_ratio: Number(this.value)})">
+        <div class="ep-policy-grid">
+          <label>画质档位
+            <select style="max-width:270px" ${apRunning ? 'disabled title="后台自动制片运行中已锁定画质档位，安全停止后可修改"' : 'title="选择本剧画质与成本控制档位（默认商业混动）"'} onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
+              ${qualityTierOpts.map(([k, lbl]) => `<option value="${k}" ${curQualityTier === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+            </select>
+          </label>
+          <label>音画模式
+            ${audioLocked
+              ? `<select style="max-width:220px;opacity:.85" disabled title="商业混动/动态漫档强制统一单声源（tts_r2v），避免同一角色换声优；切全高清档可自由切换"><option selected>统一角色配音（混动锁单声源）</option></select>`
+              : `<select style="max-width:220px" ${apRunning ? 'disabled title="后台自动制片运行中已锁定音频模式，安全停止后可修改"' : 'title="选择本剧视频与音频主权模式"'} onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}</select>`}
+          </label>
+          <label>真视频占比
+            <select ${lockAttr} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_coverage_mode: this.value==='1'?'all_shots':(this.value==='0'?'none_animatic':'hybrid_hero'), hybrid_video_ratio: Number(this.value)})">
               <option value="0" ${pol.video_coverage_mode==="none_animatic"?"selected":""}>0%（纯 1080P 动态漫）</option>
               <option value="0.2" ${pol.video_coverage_mode==="hybrid_hero" && ratioVal==="0.2"?"selected":""}>20% 极省混动（约 ${est20} 镜）</option>
               <option value="0.3" ${pol.video_coverage_mode==="hybrid_hero" && (ratioVal==="0.3" || !["0.2","0.5"].includes(ratioVal))?"selected":""}>30% 商业混动（推荐·约 ${est30} 镜）</option>
@@ -788,14 +825,14 @@ async function loadEpisodeProgress(pid, epNo) {
               <option value="1" ${pol.video_coverage_mode==="all_shots"?"selected":""}>100% 全镜头真视频（共 ${estShots} 镜）</option>
             </select>
           </label>
-          ${!isAnimOnly ? `<label style="display:inline-flex;align-items:center;gap:6px">云端视频分辨率
-            <select style="height:26px;font-size:12px;padding:0 6px" ${lockAttr} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_gen_resolution: this.value})">
+          ${!isAnimOnly ? `<label>云端视频分辨率
+            <select ${lockAttr} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {video_gen_resolution: this.value})">
               <option value="720P" ${resVal==="720P"?"selected":""}>720P 生成 → 1080P 锐化超分（省 60%）</option>
               <option value="1080P" ${resVal==="1080P"?"selected":""}>原生 1080P 直出（高预算顶流）</option>
             </select>
           </label>` : ""}
-          <label style="display:inline-flex;align-items:center;gap:6px">长季漏斗
-            <select style="height:26px;font-size:12px;padding:0 6px" ${apRunning ? lockAttr : (totalEps < 4 ? 'title="仅在总集数 ≥ 4 集时生效"' : "")} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {season_funnel_mode: this.value})">
+          <label>长季漏斗
+            <select ${apRunning ? lockAttr : (totalEps < 4 ? 'title="仅在总集数 ≥ 4 集时生效"' : "")} onchange="setProjectQualityTier(${pid}, '${esc(curQualityTier)}', ${epNo}, {season_funnel_mode: this.value})">
               <option value="uniform" ${funnelVal==="uniform"?"selected":""}>全季统一策略</option>
               <option value="hook_first_3" ${funnelVal==="hook_first_3"?"selected":""} ${totalEps < 4 ? "disabled" : ""}>前 3 集 50% 真视频冲完播，第 4 集起商业混动${totalEps < 4 ? "（需 ≥4 集）" : ""}</option>
             </select>
@@ -814,41 +851,24 @@ async function loadEpisodeProgress(pid, epNo) {
       idle: `${d.overall_pct}% · 剩 ${todos.length} 项待办`,
     };
     const pillCls = flowState === "complete" ? "ok" : (flowState === "blocked" || flowState === "failed" ? "bad" : (flowState === "running" || d.overall_pct > 0 ? "acc" : ""));
-    // 进度卡操作区：克制精简，不再把 4 个按钮 + na.label 堆成一排
+    // 卡片头部操作区：单行不折行，合并刷新与同步画面，消除与下方横幅/顶栏的重复按钮
+    const refreshBtnHtml = `<button class="btn ghost sm" onclick="refreshEpisodeWorkspace(${pid},${epNo})" title="同步最新进度与当前页面素材（不覆盖未保存编辑）">↻ 刷新</button>`;
     const cardActionsHtml = flowState === "running"
-      ? `<button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="立即同步最新进度">↻ 刷新</button>
+      ? `${refreshBtnHtml}
          <button class="btn ghost sm" style="color:var(--bad)" onclick="cancelEpisodeAutoProduce(${pid},${epNo})">■ 安全停止</button>`
-      : (flowState === "complete"
-        ? `<button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})">↻ 刷新</button>
-           <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 审片与下载</button>`
-        : (flowState === "paused_gate1" || flowState === "paused_gate2" || flowState === "blocked"
-          ? `<button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})">↻ 刷新</button>`
-          : (flowState === "stale"
-            ? `<button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})">↻ 刷新</button>
-               <button class="btn sm" onclick="composeEpisodeMp4(${pid},${epNo})">↻ 重新合成 MP4</button>`
-            : `<button class="btn ghost sm" onclick="_apiCache.clear();loadEpisodeProgress(${pid},${epNo})" title="刷新本集实时进度">↻ 刷新</button>
-               <button class="btn ${!d.assets_locked ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true,false)" title="Gate 1：仅花约 5% 成本先锁定角色定妆+3秒试音+场景+道具">🎨 Gate 1 锁资产+试音</button>
-               ${!isAnimOnly ? `<button class="btn ${d.assets_locked && !(d.animatic && isMediaUrl(d.animatic.url)) ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)" title="Gate 2：零视频费合成 1080P 关键帧推拉+真实配音+字级字幕动态漫预演">🎬 Gate 2 零费动态漫</button>` : ""}
-               <button class="btn ${d.assets_locked && (isAnimOnly || (d.animatic && isMediaUrl(d.animatic.url))) ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)" title="跳过门禁暂停，按当前画质档位后台全自动跑完本集">${isAnimOnly ? "⚡ 一键合成动态漫" : "⚡ 一键自动制作"}</button>`)));
+      : (flowState === "complete" || flowState === "paused_gate1" || flowState === "paused_gate2" || flowState === "blocked" || flowState === "stale"
+        ? refreshBtnHtml
+        : `${refreshBtnHtml}
+           <button class="btn ${!d.assets_locked ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},true,false)" title="Gate 1：仅花约 5% 成本先锁定角色定妆+3秒试音+场景+道具">🎨 Gate 1 锁资产</button>
+           ${!isAnimOnly ? `<button class="btn ${d.assets_locked && !(d.animatic && isMediaUrl(d.animatic.url)) ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,true)" title="Gate 2：零视频费合成 1080P 关键帧推拉+真实配音+字级字幕动态漫预演">🎬 Gate 2 预演</button>` : ""}
+           <button class="btn ${d.assets_locked && (isAnimOnly || (d.animatic && isMediaUrl(d.animatic.url))) ? "" : "ghost "}sm" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)" title="跳过门禁暂停，按当前画质档位后台全自动跑完本集">${isAnimOnly ? "⚡ 合成动态漫" : "⚡ 一键制作"}</button>`);
     box.innerHTML = `
       <div class="ep-prog-head">
         <div class="ep-prog-title">
           <b>第 ${epNo} 集完成进度</b>
           <span class="pill ${pillCls}">${pillTextMap[flowState] || `${d.overall_pct}%`}</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <select style="height:28px;font-size:12px;padding:0 8px;max-width:280px" ${apRunning ? 'disabled title="后台自动制片运行中已锁定画质档位，停止后可修改"' : 'title="选择本剧画质与成本控制档位（默认商业混动）"'} onchange="setProjectQualityTier(${pid}, this.value, ${epNo})">
-            ${qualityTierOpts.map(([k, lbl]) => `<option value="${k}" ${curQualityTier === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
-          </select>
-          ${(() => {
-            const audioLocked = pol.video_coverage_mode === "hybrid_hero" || pol.video_coverage_mode === "none_animatic";
-            if (audioLocked) {
-              return `<select style="height:28px;font-size:12px;padding:0 8px;max-width:250px;opacity:.85" disabled title="商业混动/动态漫档强制统一单声源（tts_r2v），避免同一角色在 I2V 与动态漫镜间换声优；切全高清档可自由切换"><option selected>统一角色配音（混动锁单声源）</option></select>`;
-            }
-            return `<select style="height:28px;font-size:12px;padding:0 8px;max-width:240px" ${apRunning ? 'disabled title="后台自动制片运行中已锁定音频模式，停止后可修改"' : 'title="选择本剧视频与音频主权模式（影响首帧连贯性与角色配音方式）"'} onchange="setProjectAudioMode(${pid}, this.value, ${epNo})">${audioModeOpts.map(([k, lbl]) => `<option value="${k}" ${curAudioMode === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}</select>`;
-          })()}
-          ${cardActionsHtml}
-        </div>
+        <div class="ep-prog-actions">${cardActionsHtml}</div>
       </div>
       ${policyConfigBar}
       <div class="ep-prog-bar"><i class="${d.is_complete ? "done" : ""}" style="width:${Math.min(100, d.overall_pct || 0)}%"></i></div>
@@ -866,7 +886,7 @@ async function loadEpisodeProgress(pid, epNo) {
     // 运行态结束自动无感刷新下方素材（防冲稿：正在编辑/开弹窗时不强制重绘）
     if (prevFlow === "running" && flowState !== "running" && CUR && String(CUR.id) === String(pid) && Number(CUR_EP) === Number(epNo)) {
       if (_isUserEditingWorkspace()) {
-        toast(`第 ${epNo} 集后台制片已更新（${pillTextMap[flowState] || flowState}），请保存当前编辑后点「↻ 同步画面」`);
+        toast(`第 ${epNo} 集后台制片已更新（${pillTextMap[flowState] || flowState}），请保存当前编辑后点「↻ 刷新」`);
       } else {
         const savedY = window.scrollY || 0;
         _apiCache.clear();
