@@ -324,6 +324,22 @@ def main():
         check("Seedance 2.5 单图+尾帧走原生 flf2v（first_frame + last_frame）",
               roles2 == ["first_frame", "last_frame"], str(roles2))
 
+    # 10) 2.39:1 宽银幕项目：生图/视频画幅口径统一为 16:9（合成再居中裁切 1280x536），防 Tier-1 画幅门禁误杀与 Kling 4.0 21:9 报错
+    class _FakeScopeProj:
+        episode_seconds = 60
+        delivery_spec = {"master": "2.39:1"}
+    import apps.api.main as _api_m
+    sp_scope = _api_m._project_aspect_spec(_FakeScopeProj())
+    check("2.39:1 项目 img_aspect/vid_ratio 与 1920*1080 一致(16:9)，成片目标仍为 1280x536",
+          sp_scope["img_size"] == "1920*1080" and sp_scope["img_aspect"] == "16:9"
+          and sp_scope["vid_ratio"] == "16:9"
+          and sp_scope["target_w"] == 1280 and sp_scope["target_h"] == 536,
+          str(sp_scope))
+    with mock.patch("httpx.post", return_value=_MockHttp({"data": {"id": "k4-ar-1"}})) as mk_k4ar:
+        k4.submit({"prompt": "大鲤鱼破水", "reference_images": ["https://a/1.png"], "aspect_ratio": "21:9"})
+        ar_sent = (mk_k4ar.call_args[1]["json"].get("settings") or {}).get("aspect_ratio")
+        check("Kling 4.0 非标准 21:9 自动归一化为 adaptive 防 400", ar_sent == "adaptive", str(ar_sent))
+
     print(json.dumps({"module": "v2-p0-top-tier-refactor", "total": total[0], "pass": total[0] - len(failed), "fail": len(failed)}, ensure_ascii=False))
     if failed:
         for f in failed:

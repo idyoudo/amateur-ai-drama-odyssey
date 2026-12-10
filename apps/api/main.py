@@ -2326,7 +2326,10 @@ def _project_aspect_spec(p):
     is_vert = "9:16" in raw_aspect
     is_scope = ("2.39" in raw_aspect) or ("21:9" in raw_aspect)
     img_size = "1080*1920" if is_vert else "1920*1080"
-    vid_ratio = "9:16" if is_vert else ("21:9" if is_scope else "16:9")
+    img_aspect = "9:16" if is_vert else "16:9"
+    # 商用视频三模型（Wan 3.0 / Seedance 2.5 / Kling 4.0）承接 1920x1080(16:9) 首帧时统一输出 16:9 原始素材（防 21:9 触发 400 或拉伸变形），
+    # 最终合成阶段由 FFmpeg 居中裁切/缩放至 target_w x target_h（2.39:1 -> 1280x536）达成影院宽银幕母版！
+    vid_ratio = "9:16" if is_vert else "16:9"
     target_w, target_h = (720, 1280) if is_vert else ((1280, 536) if is_scope else (1280, 720))
     target_lufs = -16.0 if is_short else -23.0
     return {
@@ -2334,6 +2337,7 @@ def _project_aspect_spec(p):
         "raw_aspect": raw_aspect,
         "is_vert": is_vert,
         "img_size": img_size,
+        "img_aspect": img_aspect,
         "vid_ratio": vid_ratio,
         "target_w": target_w,
         "target_h": target_h,
@@ -2777,7 +2781,7 @@ def batch_shots(project_id: int, body: dict):
         from film.qc import clip_qc as _clip_qc
         scene_last_frame = {}
         aspec = _project_aspect_spec(p)
-        p_aspect = aspec["raw_aspect"]
+        p_aspect = aspec["img_aspect"]
         img_size = aspec["img_size"]
         portrait_keys = list(portraits.keys())
         for r in rows:
@@ -2976,6 +2980,7 @@ def batch_shots(project_id: int, body: dict):
                                       project_id=project_id, episode_id=r.episode_id,
                                       usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
                                       elapsed_ms=sub.get("elapsed_ms") or 0)
+                        s.commit()
                         local_kf = media_cache.local_media_path(url)
                         if not local_kf:
                             break
@@ -3557,7 +3562,7 @@ def refresh_shot_video(shot_id: int):
                     req_sp = bool(cont.get("use_native_audio") and (sh.dialogue or "").strip())
                     vqc = _clip_qc.check_video_clip(
                         local_vid,
-                        expected_aspect=aspec_rf["raw_aspect"],
+                        expected_aspect=aspec_rf["vid_ratio"],
                         require_speech=req_sp,
                     )
                     cont["video_qc"] = vqc
@@ -7610,7 +7615,8 @@ def generate_location_anchors(project_id: int, body: dict = None):
                     lp_loc = media_cache.local_media_path(url)
                     if not lp_loc:
                         break
-                    t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=raw_aspect_loc)
+                    loc_expected_aspect = "9:16" if is_vert_loc else "16:9"
+                    t1_loc = _cqc_loc.check_keyframe_image(lp_loc, expected_aspect=loc_expected_aspect)
                     vlm_loc_res = _vlm_loc.judge_location_anchor(lp_loc, loc, text_cfg=text_cfg_loc) if enable_loc_vlm else {"verdict": "not_verified"}
                     if isinstance(vlm_loc_res, dict) and vlm_loc_res.get("usage") and text_cfg_loc:
                         _record_usage(s, "text", "vlm_gate_location", text_cfg_loc.get("model", ""),

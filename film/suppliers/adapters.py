@@ -867,7 +867,9 @@ class KlingVideoProvider:
                 ref_tags = " ".join("@image_%d" % i for i in range(1, len(refs[:8])))
                 prompt_txt = ("保持 @frame_1 首帧构图与 %s 主体道具一致，" % ref_tags) + prompt_txt
             contents.append({"type": "prompt", "text": prompt_txt})
-            ar_kl = str(payload.get("aspect_ratio") or payload.get("ratio") or "adaptive")
+            ar_kl = str(payload.get("aspect_ratio") or payload.get("ratio") or "adaptive").strip()
+            if ar_kl not in ("16:9", "9:16", "1:1", "adaptive"):
+                ar_kl = "9:16" if "9:16" in ar_kl else ("adaptive" if (is_omni or is_i2v) else "16:9")
             res_kl = str(payload.get("resolution") or "1080p").strip().lower()
             if res_kl not in ("720p", "1080p", "4k"):
                 res_kl = "1080p"
