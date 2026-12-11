@@ -1103,6 +1103,7 @@ def get_episode_progress(project_id: int, episode_no: int):
             int(j.episode_id or ((j.payload or {}).get("episode") if isinstance(j.payload, dict) else 0) or 1)
             for j in _active_ap_jobs
         })
+        _wf_prog = None
         wf_snapshot = None
         try:
             from film.jobs import workflow as _wf_prog
@@ -1317,7 +1318,12 @@ def get_episode_progress(project_id: int, episode_no: int):
         assets_detail = "待锁定角色定妆、场景与道具锚点"
 
     # 按画质档位动态计算 7 阶段权重（零视频费档不再被 30% 假视频权重卡死在 25%）
-    _dyn_w = _wf_prog.compute_dynamic_stage_weights(cov_mode)
+    if _wf_prog is not None:
+        _dyn_w = _wf_prog.compute_dynamic_stage_weights(cov_mode)
+    elif cov_mode == "none_animatic":
+        _dyn_w = {"script": 0.14, "storyboard": 0.10, "assets": 0.14, "keyframes": 0.30, "voice": 0.18, "video": 0.0, "compose": 0.14}
+    else:
+        _dyn_w = {"script": 0.12, "storyboard": 0.08, "assets": 0.12, "keyframes": 0.18, "voice": 0.14, "video": 0.26, "compose": 0.10}
     overall_pct = int(round(
         script_pct * _dyn_w["script"]
         + sb_pct * _dyn_w["storyboard"]
