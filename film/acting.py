@@ -315,6 +315,7 @@ def compile_performance_video_prompt(
     move: str = "",
     target_sec: float = 0.0,
     compact_i2v: bool = False,
+    vendor: str = "",
 ) -> str:
     """将分镜编译为「动作置顶 + 动作无缝衔接 + 声线精准 + 严禁画面字幕 + 尊重固定机位」演戏级动态视频导演指令。"""
     from film import safety as safety_mod
@@ -348,10 +349,16 @@ def compile_performance_video_prompt(
         if is_locked_cam:
             parts.append("固定机位稳拍，人物动作与微表情自然流动，人物闭口不说话")
         else:
-            parts.append("电影感平滑运镜，人物动作连贯自然，人物闭口不说话")
+            parts.append("平稳运镜跟拍，人物动作连贯自然，人物闭口不说话")
         parts.append(no_text_guard)
         motion_clause = "，".join(p for p in parts if p)
-        return "%s。%s。" % (base[:240], motion_clause) if base else motion_clause + "。"
+        res_txt = "%s。%s。" % (base[:240], motion_clause) if base else motion_clause + "。"
+        if vendor:
+            from film.suppliers import dialect as _dialect_v
+            return _dialect_v.compile_video_dialect(
+                res_txt, vendor, move=move, size=size, duration=int(round(target_sec or 0))
+            )["prompt"]
+        return res_txt
 
     acting = resolve_vocal_acting(emotion=emotion, dialogue=dl, vocal_delivery=vocal_delivery)
     pb = safety_mod.scrub_ip_names(str(physical_beat or "").strip().rstrip("。"))
@@ -390,7 +397,7 @@ def compile_performance_video_prompt(
         )
     else:
         perf_parts.append(
-            "说话表演镜头：仅%s面向镜头情绪饱满地开口说话，唇部自然张合"
+            "说话表演镜头：仅%s面向镜头清晰开口说话，唇部自然张合"
             % spk_label
         )
     perf_parts.append(acting["visual_acting_cue"])
@@ -401,7 +408,16 @@ def compile_performance_video_prompt(
     perf_parts.append("严禁人物闭嘴发呆")
     perf_parts.append(no_text_guard)
 
-    return "%s。%s。" % (base[:240], "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
+    res_txt = "%s。%s。" % (base[:240], "，".join(perf_parts)) if base else "，".join(perf_parts) + "。"
+    if vendor:
+        from film.suppliers import dialect as _dialect_v
+        return _dialect_v.compile_video_dialect(
+            res_txt, vendor,
+            audio_mode=("tts_r2v" if audio_driven else ""),
+            has_audio_url=bool(audio_driven),
+            move=move, size=size, duration=int(round(target_sec or 0)),
+        )["prompt"]
+    return res_txt
 
 
 def detect_book_reading_dialogue(line: str) -> Optional[str]:

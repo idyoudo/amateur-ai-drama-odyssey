@@ -1104,3 +1104,78 @@ def generate_continuous_storyboard(
         "elapsed_ms": total_ms,
     }
     return all_shots, meta
+
+
+def bundle_silent_action_multibeat(
+    shots: List[Dict[str, Any]],
+    max_bundle_sec: float = 7.0,
+    max_single_sec: float = 3.2,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """O3 低成本零债替代：上游分镜层「1-Shot Multi-Beat」无对白动作合镜（严禁碰对白镜）。
+
+    规则：
+    - 仅合并同场（scene_no 相同）、同地点、连续 2 个**完全无对白**且非开场全景（WS）/非 L-Cut 反应镜的短动作镜（单镜 ≤ max_single_sec，合计 ≤ max_bundle_sec）；
+    - 合并为 1 条带 `[0s-t1s] ... [t1s-t2s] ...` 时间节拍的单镜 Shot，100% 维持 `1 Shot = 1 Video Task = 1 UsageLog` 不变量，
+      零事后 FFmpeg 切分对齐风险，同时消除短动作镜 4–5s 最小计费浪费与起停冻帧感。
+    """
+    import copy as _copy
+    src = list(shots or [])
+    if len(src) < 2:
+        return src, 0
+
+    def _is_eligible(sh: Dict[str, Any]) -> bool:
+        if str(sh.get("dialogue") or "").strip():
+            return False
+        cont = sh.get("continuity") or {}
+        if cont.get("is_lcut_reaction") or cont.get("mouth_closed_listener") or cont.get("is_flashback"):
+            return False
+        sz = str(sh.get("size") or "").strip().upper()
+        if sz in ("WS", "LS"):
+            return False
+        dur = float(sh.get("duration") or (float(sh.get("duration_ms") or 0) / 1000.0) or 0.0)
+        return 0.8 <= dur <= float(max_single_sec)
+
+    out: List[Dict[str, Any]] = []
+    merged_count = 0
+    i = 0
+    while i < len(src):
+        cur = _copy.deepcopy(src[i])
+        if i + 1 < len(src) and _is_eligible(cur) and _is_eligible(src[i + 1]):
+            nxt = src[i + 1]
+            c1 = cur.get("continuity") or {}
+            c2 = nxt.get("continuity") or {}
+            same_scene = int(cur.get("scene_no") or 0) == int(nxt.get("scene_no") or -1)
+            same_loc = str(c1.get("location_id") or c1.get("location") or "") == str(c2.get("location_id") or c2.get("location") or "")
+            d1 = float(cur.get("duration") or (float(cur.get("duration_ms") or 0) / 1000.0) or 2.5)
+            d2 = float(nxt.get("duration") or (float(nxt.get("duration_ms") or 0) / 1000.0) or 2.5)
+            if same_scene and same_loc and (d1 + d2) <= float(max_bundle_sec):
+                tot = round(d1 + d2, 2)
+                p1 = str(cur.get("prompt") or "").strip().rstrip("。")
+                p2 = str(nxt.get("prompt") or "").strip().rstrip("。")
+                cur["prompt"] = "[0s-%.1fs] %s；[%.1fs-%.1fs] %s。" % (d1, p1, d1, tot, p2)
+                cur["duration"] = tot
+                if "duration_ms" in cur:
+                    cur["duration_ms"] = int(round(tot * 1000))
+                # 合并出场角色（去重保序）
+                ch_merged = list(cur.get("characters") or [])
+                for cn in (nxt.get("characters") or []):
+                    if cn not in ch_merged:
+                        ch_merged.append(cn)
+                cur["characters"] = ch_merged
+                c_new = dict(c1)
+                c_new["multi_beat_merged"] = True
+                c_new["merged_from_shots"] = [int(cur.get("shot_no") or (i + 1)), int(nxt.get("shot_no") or (i + 2))]
+                if c2.get("end_state"):
+                    c_new["end_state"] = c2["end_state"]
+                cur["continuity"] = c_new
+                out.append(cur)
+                merged_count += 1
+                i += 2
+                continue
+        out.append(cur)
+        i += 1
+
+    # 重新严格编号 1..N（遵守 Q5 严格递增不变量）
+    for idx, sh in enumerate(out, 1):
+        sh["shot_no"] = idx
+    return out, merged_count

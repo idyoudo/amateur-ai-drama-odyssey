@@ -168,6 +168,8 @@ def advance_rolling_memory(
     entities_seen=None,
     new_hooks=None,
     resolved_hooks=None,
+    prop_updates=None,
+    costume_updates=None,
 ):
     """每完成一集推进一次滚动记忆，严格执行 5 槽位硬上限（O(1) 空间与提示词预算）。"""
     import copy as _copy
@@ -272,10 +274,11 @@ def advance_rolling_memory(
             hooks.append({"ep": ep_no, "hook": txt})
     m["open_foreshadowing"] = hooks[-ROLLING_LIMITS["open_foreshadowing_max"]:]
 
-    # Wave 2 结构化 Story State Graph（O(1) 实体位置/道具状态/关系图，防 50+ 集吃设定）
+    # Wave 2 / O6 结构化 Story State Graph（O(1) 实体位置/道具状态/服装状态/关系图，防 50+ 集吃设定）
     ssg = dict(m.get("story_state_graph") or {})
     ent_locs = dict(ssg.get("entity_locations") or {})
     prop_states = dict(ssg.get("prop_states") or {})
+    costume_states = dict(ssg.get("costume_states") or {})
     rels = list(ssg.get("relations") or [])
     if isinstance(ep_outline, dict):
         for sc in (ep_outline.get("scenes") or []):
@@ -290,21 +293,87 @@ def advance_rolling_memory(
             if sc_loc:
                 for cn in sc_chars[:6]:
                     ent_locs[cn] = {"location": sc_loc, "ep": ep_no}
+            # 补齐 prop_states 与 costume_states 真实写入（消除原空壳）
+            sc_props = sc.get("props_state") or sc.get("prop_states") or {}
+            if isinstance(sc_props, dict):
+                for pk, pv in sc_props.items():
+                    pkn = _clip(str(pk).strip(), 24)
+                    pvn = _clip(str(pv).strip(), 24)
+                    if pkn and pvn:
+                        prop_states[pkn] = {"state": pvn, "ep": ep_no}
+            sc_costumes = sc.get("costume_states") or sc.get("costumes") or {}
+            if isinstance(sc_costumes, dict):
+                for ck, cv in sc_costumes.items():
+                    ckn = _clip(str(ck).strip(), 24)
+                    cvn = _clip(str(cv).strip(), 28)
+                    if ckn and cvn:
+                        costume_states[ckn] = {"costume": cvn, "ep": ep_no}
             if len(sc_chars) >= 2:
                 pair_key = "%s↔%s" % (sc_chars[0], sc_chars[1])
                 ev_rel = _clip(str(sc.get("conflict") or sc.get("event") or "同场交锋"), 22)
                 rels = [r for r in rels if r.get("pair") != pair_key]
                 rels.append({"pair": pair_key, "state": ev_rel, "ep": ep_no})
+    if isinstance(prop_updates, dict):
+        for pk, pv in prop_updates.items():
+            pkn = _clip(str(pk).strip(), 24)
+            pvn = _clip(str(pv).strip(), 24)
+            if pkn and pvn:
+                prop_states[pkn] = {"state": pvn, "ep": ep_no}
+    if isinstance(costume_updates, dict):
+        for ck, cv in costume_updates.items():
+            ckn = _clip(str(ck).strip(), 24)
+            cvn = _clip(str(cv).strip(), 28)
+            if ckn and cvn:
+                costume_states[ckn] = {"costume": cvn, "ep": ep_no}
     if len(ent_locs) > 16:
         top_el = sorted(ent_locs.items(), key=lambda kv: (-int((kv[1] or {}).get("ep") or 0), kv[0]))[:16]
         ent_locs = dict(top_el)
     ssg["entity_locations"] = ent_locs
-    ssg["prop_states"] = dict(list(prop_states.items())[-12:])
+    ssg["prop_states"] = dict(list(prop_states.items())[-16:])
+    ssg["costume_states"] = dict(list(costume_states.items())[-16:])
     ssg["relations"] = rels[-10:]
     m["story_state_graph"] = ssg
 
     # 确保槽1也受限
     m["world_bible"] = _clip(m.get("world_bible") or "", ROLLING_LIMITS["world_bible_chars"])
+    return m
+
+
+def update_story_state_graph(
+    mem,
+    *,
+    prop_states=None,
+    costume_states=None,
+    entity_locations=None,
+    ep_no=0,
+):
+    """更新滚动记忆中的结构化 Story State Graph（供 O2 局部图编辑与分镜状态回写使用）。"""
+    import copy as _copy
+    m = _copy.deepcopy(mem) if isinstance(mem, dict) else init_rolling_memory()
+    ssg = dict(m.get("story_state_graph") or {})
+    ps = dict(ssg.get("prop_states") or {})
+    cs = dict(ssg.get("costume_states") or {})
+    el = dict(ssg.get("entity_locations") or {})
+    ep_i = int(ep_no or m.get("last_ep") or 0)
+    if isinstance(prop_states, dict):
+        for k, v in prop_states.items():
+            kn, vn = _clip(str(k).strip(), 24), _clip(str(v).strip(), 24)
+            if kn and vn:
+                ps[kn] = {"state": vn, "ep": ep_i}
+    if isinstance(costume_states, dict):
+        for k, v in costume_states.items():
+            kn, vn = _clip(str(k).strip(), 24), _clip(str(v).strip(), 28)
+            if kn and vn:
+                cs[kn] = {"costume": vn, "ep": ep_i}
+    if isinstance(entity_locations, dict):
+        for k, v in entity_locations.items():
+            kn, vn = _clip(str(k).strip(), 24), _clip(str(v).strip(), 24)
+            if kn and vn:
+                el[kn] = {"location": vn, "ep": ep_i}
+    ssg["prop_states"] = dict(list(ps.items())[-16:])
+    ssg["costume_states"] = dict(list(cs.items())[-16:])
+    ssg["entity_locations"] = dict(list(el.items())[-16:])
+    m["story_state_graph"] = ssg
     return m
 
 
@@ -341,6 +410,20 @@ def assemble_rolling_context(mem, active_entities=None):
         if el_map:
             el_txt = "；".join("%s@%s(E%s)" % (k, (v or {}).get("location", ""), (v or {}).get("ep", "?")) for k, v in list(el_map.items())[:8])
             parts.append("【状态图·角色位置】" + _clip(el_txt, 240))
+        ps_map = ssg.get("prop_states") or {}
+        if ps_map:
+            ps_txt = "；".join(
+                "%s=%s(E%s)" % (k, (v.get("state") if isinstance(v, dict) else str(v)), (v.get("ep", "?") if isinstance(v, dict) else "?"))
+                for k, v in list(ps_map.items())[:8]
+            )
+            parts.append("【状态图·核心道具】" + _clip(ps_txt, 220))
+        cs_map = ssg.get("costume_states") or {}
+        if cs_map:
+            cs_txt = "；".join(
+                "%s穿%s(E%s)" % (k, (v.get("costume") if isinstance(v, dict) else str(v)), (v.get("ep", "?") if isinstance(v, dict) else "?"))
+                for k, v in list(cs_map.items())[:8]
+            )
+            parts.append("【状态图·角色服装】" + _clip(cs_txt, 220))
         rel_list = ssg.get("relations") or []
         if rel_list:
             rl_txt = "；".join("%s:%s" % (r.get("pair", ""), r.get("state", "")) for r in rel_list[-4:])

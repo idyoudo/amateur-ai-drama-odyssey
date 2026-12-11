@@ -1041,9 +1041,16 @@ class KlingVideoProvider:
             if payload.get("last_frame_url"):
                 contents.append({"type": "last_frame", "url": str(payload["last_frame_url"]), "id": "frame_end"})
             prompt_txt = str(payload.get("prompt") or "")
-            if is_omni and "@image_1" not in prompt_txt:
+            if payload.get("dialect_vendor") != "kling4":
+                from film.suppliers import dialect as _dialect_k4
+                prompt_txt = _dialect_k4.compile_video_dialect(
+                    prompt_txt, "kling4",
+                    ref_count=len(refs[:8]),
+                    duration=dur,
+                )["prompt"]
+            elif is_omni and "@image_1" not in prompt_txt:
                 ref_tags = " ".join("@image_%d" % i for i in range(1, len(refs[:8])))
-                prompt_txt = ("保持 @frame_1 首帧构图与 %s 主体道具一致，" % ref_tags) + prompt_txt
+                prompt_txt = ("Maintain @frame_1 composition and %s subject consistency. " % ref_tags) + prompt_txt
             contents.append({"type": "prompt", "text": prompt_txt})
             ar_kl = str(payload.get("aspect_ratio") or payload.get("ratio") or "adaptive").strip()
             if ar_kl not in ("16:9", "9:16", "1:1", "adaptive"):
@@ -1472,6 +1479,15 @@ class GeminiImageProvider:
                 parts.append({"inlineData": inl})
         prompt_txt = str(payload.get("prompt") or "").strip()
         neg_txt = str(payload.get("negative_prompt") or "").strip()
+        if payload.get("dialect_vendor") != "gemini":
+            from film.suppliers import dialect as _dialect_gm
+            _gm_c = _dialect_gm.compile_image_dialect(
+                prompt_txt, "gemini",
+                negative_prompt=neg_txt,
+                ref_count=len(refs),
+            )
+            prompt_txt = _gm_c["prompt"]
+            neg_txt = _gm_c["negative_prompt"]
         if neg_txt:
             prompt_txt = "%s\nAvoid / strictly exclude: %s" % (prompt_txt, neg_txt[:260])
         parts.append({"text": prompt_txt})

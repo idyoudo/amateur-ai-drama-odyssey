@@ -371,10 +371,13 @@ def audit_composed_episode_mp4(
 # 新红线 R1 / R2 / R3：短剧节奏密度 + 声画同源耦合 + 原始视频防乱码/防崩坏
 # =====================================================================
 
+from film.preflight_qc import PACING_GATE_THRESHOLDS as _PACING_SSOT
+
+
 def check_pacing_and_subtitle_density(
     shot_timeline: Optional[Sequence[Dict[str, Any]]],
-    min_dialogue_ratio: float = 0.50,
-    max_opening_mute_sec: float = 4.5,
+    min_dialogue_ratio: float = _PACING_SSOT["min_dialogue_ratio"],
+    max_opening_mute_sec: float = _PACING_SSOT["max_opening_mute_sec"],
 ) -> Dict[str, Any]:
     """红线 R1（0 费用）：拦截哑剧灌水（有对白时长占比 < 50%）与违背黄金 3 秒律的开场长静音（> 4.5s）。"""
     tl = [s for s in (shot_timeline or []) if float(s.get("duration") or 0.0) > 0.05]
@@ -498,7 +501,7 @@ def check_audio_motion_coupling(
 
 def check_speech_pacing_cleanliness(
     shots_data: Optional[Sequence[Dict[str, Any]]],
-    max_avg_dialogue_shot_sec: float = 4.3,
+    max_avg_dialogue_shot_sec: float = _PACING_SSOT["max_avg_dialogue_shot_sec"],
 ) -> Dict[str, Any]:
     """红线 R4（0 费用声学与节奏门禁）：拦截静音镜泄露模型原声（防自言自语乱码声）与对白镜平均拖沓超时（>4.3s 死板发呆）。"""
     shots = list(shots_data or [])

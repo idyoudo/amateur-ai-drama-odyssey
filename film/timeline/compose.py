@@ -56,21 +56,38 @@ def _probe_media(path):
     }
 
 
-def extract_tail_frame(video_path, out_png_path, offset_from_end=0.35):
-    """从已完成分镜 MP4 抽取有效尾帧（避开末尾 0.35s 常见漂移帧），供同场下一镜做视觉接力。"""
+def extract_tail_frame(video_path, out_png_path, offset_from_end=0.35, sample_offsets=(0.50, 0.32, 0.15)):
+    """从已完成分镜 MP4 抽取有效尾帧（在片尾 [-0.50s, -0.15s] 采样 3 帧选拉普拉斯最清晰帧），供同场下一镜做视觉接力。"""
     if not ffmpeg_available() or not video_path or not os.path.isfile(video_path):
         return False
     try:
+        import tempfile as _tf_tail
+        from film.qc import clip_qc as _clip_tail
         info = _probe_media(video_path)
-        t = max(0.1, info["duration"] - float(offset_from_end))
+        dur = float(info.get("duration") or 0.0)
         os.makedirs(os.path.dirname(os.path.abspath(out_png_path)), exist_ok=True)
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", "%.3f" % t, "-i", video_path,
-            "-frames:v", "1", "-q:v", "2", out_png_path,
-        ]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        return p.returncode == 0 and os.path.isfile(out_png_path) and os.path.getsize(out_png_path) > 1024
+        offsets = list(sample_offsets or [offset_from_end])
+        if dur < 0.8:
+            offsets = [min(float(offset_from_end), max(0.05, dur * 0.25))]
+        cands = []
+        with _tf_tail.TemporaryDirectory(prefix="aado_tail_") as td:
+            for idx, off in enumerate(offsets):
+                t = max(0.05, dur - float(off))
+                cand_p = os.path.join(td, "tail_%d.png" % idx)
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", "%.3f" % t, "-i", video_path,
+                    "-frames:v", "1", "-q:v", "2", cand_p,
+                ]
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                if p.returncode == 0 and os.path.isfile(cand_p) and os.path.getsize(cand_p) > 1024:
+                    cands.append(cand_p)
+            if not cands:
+                return False
+            picked = _clip_tail.pick_sharpest_frame(cands)
+            win_p = picked.get("best_path") or cands[0]
+            shutil.copyfile(win_p, out_png_path)
+            return os.path.isfile(out_png_path) and os.path.getsize(out_png_path) > 1024
     except Exception:  # noqa: BLE001
         return False
 

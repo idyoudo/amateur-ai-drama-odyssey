@@ -310,11 +310,63 @@ def batch_shots(project_id: int, body: dict):
 
     def _run_scene_group(sc_key, group_snaps):
         """同场顺序执行以保证同场视觉接力；跨场最多 3 路并发提速 3×；每镜短事务落库零长锁。"""
-        from film import props as _props_b
+        from film import props as _props_b, storyboard_grid as _sg_mod
         sc_generated = 0
         sc_failed = []
         last_frame_url = pre_prev_refs.get(sc_key) or ""
+        grid_done_ids = set()
+
+        # O1 Opt-in 4K 2×2 宫格试点通道（默认关闭，仅当显式 enable_2x2_grid=True 且命中原生 4K 非英雄同景别白名单时尝试；
+        # 单格质检不通过自动落入下方单镜主链路重绘，绝不推翻已通过格）
+        if bool(body.get("enable_2x2_grid", False)) and _sg_mod.is_4k_grid_capable_model(img_cfg.get("model") or ""):
+            _g_groups = _sg_mod.select_2x2_grid_groups(group_snaps, model_name=img_cfg.get("model") or "")
+            for _gg in _g_groups:
+                try:
+                    import contextlib as _cl_g, tempfile as _tf_g
+                    _g_prompt = _sg_mod.compile_2x2_grid_prompt(_gg, style_clause=ab_kf.get("style_clause") or "")
+                    with sup_call_logger.call_context(project_id=project_id, episode_id=_gg[0]["episode_id"], action="shot_batch_2x2_grid"):
+                        _g_sub, _g_cfg, _ = resolve_hook("_submit_image_with_fallback", _submit_image_with_fallback)(img_ad, img_cfg, fb_img_cfg, {
+                            "prompt": _g_prompt,
+                            "negative_prompt": neg_kf,
+                            "reference_images": [],
+                            "n": 1,
+                            "size": "2160*3840" if "9:16" in p_aspect else "3840*2160",
+                        })
+                    _g_raw = str(_g_sub.get("url") or "").strip()
+                    if _g_raw:
+                        _g_url = media_cache.persist_remote_media(_g_raw, kind="image", default_ext=".png", strict=True)
+                        _g_lp = media_cache.local_media_path(_g_url)
+                        if _g_lp:
+                            with _tf_g.TemporaryDirectory(prefix="aado_2x2_") as _td_g:
+                                _sl_res = _sg_mod.slice_2x2_storyboard_grid(
+                                    _g_lp, _td_g, expected_aspect=p_aspect, panel_count=len(_gg),
+                                )
+                                for _pi in (_sl_res.get("passed_indices") or []):
+                                    if _pi < len(_gg):
+                                        _p_info = _sl_res["panels"][_pi]
+                                        _p_url = media_cache.persist_local_media(_p_info["path"], kind="image", default_ext=".png")
+                                        _gs = _gg[_pi]
+                                        with (_db_lock if is_sqlite_db else _cl_g.nullcontext()):
+                                            with Session() as _sw_g:
+                                                _rw_g = _sw_g.get(jobs_db.Shot, _gs["id"])
+                                                if _rw_g is not None:
+                                                    _cg = dict(_rw_g.continuity or {})
+                                                    _cg["grid_2x2_sliced"] = True
+                                                    _cg["image_model"] = _g_cfg.get("model", "")
+                                                    _rw_g.image_key = _p_url
+                                                    _rw_g.status = "已出图"
+                                                    _rw_g.continuity = _cg
+                                                    flag_modified(_rw_g, "continuity")
+                                                    _sw_g.commit()
+                                        grid_done_ids.add(_gs["id"])
+                                        last_frame_url = _p_url
+                                        sc_generated += 1
+                except Exception:  # noqa: BLE001
+                    pass
+
         for snap in group_snaps:
+            if snap["id"] in grid_done_ids:
+                continue
             if cancel_check is not None:
                 cancel_check()
             _emit_shot_prog({
@@ -340,10 +392,18 @@ def batch_shots(project_id: int, body: dict):
             sh_size_u = str(snap["size"] or "MCU").upper()
             char_pairs = []
             seen_pu = set()
+            sh_angle_s = str(cont.get("angle") or snap.get("angle") or "").strip()
+            ots_fg_nm = str(cont.get("ots_fg") or "").strip()
+            sh_costume_id = str(cont.get("costume_state_id") or "").strip()
             for cn in raw_chars:
                 m_cn = _pqc._match_char_name(cn, portrait_keys) if cn else ""
                 eff_cn = cn if cn in portraits or cn in anchor_packs else (m_cn or cn)
-                pu = _select_character_anchor_url(eff_cn, sh_size_u, portraits, anchor_packs)
+                pu = _select_character_anchor_url(
+                    eff_cn, sh_size_u, portraits, anchor_packs,
+                    angle=sh_angle_s,
+                    is_ots_fg=bool(ots_fg_nm and (cn == ots_fg_nm or eff_cn == ots_fg_nm)),
+                    costume_state_id=sh_costume_id,
+                )
                 if pu and pu not in seen_pu:
                     seen_pu.add(pu)
                     char_pairs.append((cn, pu))
@@ -494,6 +554,8 @@ def batch_shots(project_id: int, body: dict):
                             fn(sw)
                             sw.commit()
 
+                cur_refs = list(refs)
+                _batch_style_lock = str((p_sm.get("visual_constitution") or {}).get("style_key") or p_style or "").strip()
                 for _kf_att in range(2):
                     if _kf_att > 0:
                         _emit_shot_prog({
@@ -506,9 +568,11 @@ def batch_shots(project_id: int, body: dict):
                         sub, used_img_cfg, fb_img_reason = resolve_hook("_submit_image_with_fallback", _submit_image_with_fallback)(img_ad, img_cfg, fb_img_cfg, {
                             "prompt": cur_prompt,
                             "negative_prompt": neg_kf,
-                            "reference_images": refs,
+                            "reference_images": cur_refs,
                             "n": req_n,
                             "size": img_size,
+                            "style_lock": _batch_style_lock,
+                            "is_animatic": bool(is_planned_anim),
                         })
                     if fb_img_reason:
                         cont["image_fallback_reason"] = fb_img_reason
@@ -633,7 +697,26 @@ def batch_shots(project_id: int, body: dict):
                             vlm_final_failed = True
                             vlm_fail_reasons = list(vlm_qc.get("reasons") or ["VLM 审片二次返工仍不通过"])
                     if retry_hints and _kf_att == 0:
-                        cur_prompt = safe_prompt + "。视觉审片返工修正：" + "；".join(retry_hints)
+                        # O2 外科手术式局部修补：仅当 VLM 判定纯局部瑕疵且无色温漂移时，以当前候选图为母图定点修补，严禁整图重抽换脸！
+                        _has_cd_fail = bool((cont.get("color_drift_qc") or {}).get("verdict") == "fail")
+                        _vlm_fm = _vlm_j.classify_vlm_fix_mode(
+                            (vlm_qc or {}).get("defects") or [],
+                            str((vlm_qc or {}).get("fix_mode") or ""),
+                            has_color_drift=_has_cd_fail,
+                        ) if (vlm_qc and vlm_qc.get("verdict") == "fail") else "structural_reroll"
+                        if _vlm_fm == "local_patch" and url and media_cache.is_media_url(url):
+                            cont["pre_edit_image_key"] = url
+                            cont["surgical_patch_attempted"] = True
+                            cont["edit_depth"] = 1
+                            _u_res = media_cache.resolve_for_provider(url)
+                            cur_refs = [_u_res] + [r for r in refs[:2] if r != _u_res]
+                            cur_prompt = (
+                                "外科手术式局部微调：严格锁定图1现有构图、人物五官、服装、场景布局与光色色温不变，仅定点修正以下局部瑕疵："
+                                + "；".join(retry_hints)
+                            )
+                        else:
+                            cur_refs = list(refs)
+                            cur_prompt = safe_prompt + "。视觉审片返工修正：" + "；".join(retry_hints)
                         continue
                     break
 
@@ -1109,10 +1192,25 @@ def gen_shot_video(shot_id: int, body: dict = None):
                 submit_payload["last_frame_url"] = media_cache.resolve_for_provider(cont.get("last_frame_key"))
             if drive_audio_url:
                 submit_payload["audio_url"] = drive_audio_url
+            # O5 模型方言编译：按目标视频厂商编译确定性方言（保留无方言 raw_prompt 供降级重编译，防跨厂商脏标记泄漏）
+            from film.suppliers import dialect as _sup_dialect
+            _vc_vid = _project_visual_constitution(p_row) if p_row else {}
+            _style_lock_v = str(_vc_vid.get("style_key") or "").strip()
+            _user_ov_v = bool(body.get("prompt"))
+            raw_video_ir_prompt = prompt
+            compiled_vid_payload = _sup_dialect.recompile_video_payload_for_vendor(
+                submit_payload,
+                vid_cfg,
+                raw_prompt=raw_video_ir_prompt,
+                style_lock=_style_lock_v,
+                move=sh.move or "固定",
+                size=sh.size or "MCU",
+                user_override=_user_ov_v,
+            )
             _spec_fb_reason = _forced_fb_reason
             with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_video"):
                 try:
-                    sub = vid_ad.submit(submit_payload)
+                    sub = vid_ad.submit(compiled_vid_payload)
                 except Exception as e:  # noqa: BLE001
                     # 仅在专精路由遇确定性 4xx 拒单（零扣费，如额度不足/参数拒收）时自动降级回主方案，网络超时绝不重复提交防双扣！
                     _emsg = str(e)
@@ -1122,8 +1220,19 @@ def gen_shot_video(shot_id: int, body: dict = None):
                         _fb_ad = sup_adapter.make_adapter("video", _base_vid_cfg)
                         if not isinstance(_fb_ad, sup_adapter.MockProvider):
                             try:
+                                # O5 强制降级重编译：严禁把上游专精方言 payload 透传给降级主方案！
+                                fb_vid_payload = _sup_dialect.recompile_video_payload_for_vendor(
+                                    submit_payload,
+                                    _base_vid_cfg,
+                                    raw_prompt=raw_video_ir_prompt,
+                                    style_lock=_style_lock_v,
+                                    move=sh.move or "固定",
+                                    size=sh.size or "MCU",
+                                    user_override=_user_ov_v,
+                                )
                                 with sup_call_logger.call_context(action="shot_video_fallback"):
-                                    sub = _fb_ad.submit(submit_payload)
+                                    sub = _fb_ad.submit(fb_vid_payload)
+                                compiled_vid_payload = fb_vid_payload
                                 _spec_fb_reason = "专精方案拒单已自动降级主方案：%s" % _emsg[:120]
                                 vid_cfg = _base_vid_cfg
                                 route_res = dict(route_res, profile_id=_base_vid_cfg.get("profile_id"),
@@ -1135,6 +1244,7 @@ def gen_shot_video(shot_id: int, body: dict = None):
                             raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
                     else:
                         raise HTTPException(status_code=502, detail="单镜视频提交失败：%s" % e)
+            prompt = compiled_vid_payload["prompt"]
             import time as _time
             cont["video_task_id"] = sub.get("task_id")
             cont["video_status"] = "生成中"
@@ -1663,6 +1773,178 @@ def surgical_shot_lipsync(shot_id: int, body: dict = None):
         "lipsync_applied": True,
         "real": real_mode,
     }
+
+
+@router.post("/api/shots/{shot_id}/surgical-edit")
+def surgical_shot_image_edit(shot_id: int, body: dict = None):
+    """O2 外科手术式局部图编辑（Opt-in 单镜定点修补 & 同机位母帧表情/道具衍生）。
+
+    遵循五角色选举硬约束：
+    1) 深度上限 edit_depth <= 1（默认始终从干净母帧 pre_edit_image_key 派生，严禁链式递归编辑蜡像化）；
+    2) 落盘不可变回滚栈 pre_edit_image_key + edit_history，支持 0 费用原子回滚；
+    3) 强过 Tier-1 像素守恒门禁（尺寸零变化 + 非 mask MAE <= 2.0/255 PSNR >= 42dB + K1 色偏校验），不达标 Fail-Closed 不覆盖原图；
+    4) 绑定变更类型（prop_state/costume_damage/expression）同步回写 Shot.continuity 与 Project Story State Graph，防图剧双轨分裂。
+    """
+    from film import memory as mem_mod
+    from film.qc import clip_qc as _clip_se, release_gate as _rg_se
+    from film.suppliers import adapter as sup_adapter
+    body = body or {}
+    instruction = str(body.get("instruction") or body.get("prompt") or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=422, detail="请提供局部编辑指令（instruction）")
+    edit_type = str(body.get("edit_type") or "local_fix").strip().lower()
+    if edit_type not in ("local_fix", "expression", "prop_state", "costume_damage"):
+        edit_type = "local_fix"
+    mask_box = body.get("mask_box")
+    if mask_box is not None:
+        if not isinstance(mask_box, (list, tuple)) or len(mask_box) != 4:
+            raise HTTPException(status_code=422, detail="mask_box 必须为 [x0, y0, x1, y1] 四元组")
+        mask_box = tuple(int(v) for v in mask_box)
+    base_from_master = bool(body.get("base_from_master", True))
+    prop_updates = body.get("prop_updates") if isinstance(body.get("prop_updates"), dict) else None
+    costume_updates = body.get("costume_updates") if isinstance(body.get("costume_updates"), dict) else None
+    new_emotion = str(body.get("emotion") or "").strip()
+
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        p_row = s.get(jobs_db.Project, sh.project_id)
+        cont = dict(sh.continuity or {})
+        cur_img = str(sh.image_key or "").strip()
+        if not cur_img:
+            raise HTTPException(status_code=422, detail="请先生成本镜关键帧后再执行外科手术局部编辑")
+        cur_depth = int(cont.get("edit_depth") or 0)
+        master_img = str(cont.get("pre_edit_image_key") or cur_img).strip()
+        if (not base_from_master) and cur_depth >= 1:
+            raise HTTPException(status_code=422, detail="单镜编辑深度已达上限（edit_depth=%d >= 1），禁止链式递归编辑；请设置 base_from_master=true 从母帧重派生或先回滚" % cur_depth)
+        base_img = master_img if base_from_master else cur_img
+        if len(cont.get("edit_history") or []) >= 2:
+            raise HTTPException(status_code=422, detail="单镜局部编辑已达上限（最多 2 次），若仍不满意说明构图/戏核不通，请回退改剧本或整图重抽")
+
+        img_cfg, fb_img_cfg = resolve_hook("_resolve_project_image_cfg", _resolve_project_image_cfg)(sh.project_id)
+        img_ad = sup_adapter.make_adapter("image", img_cfg)
+        real_mode = not isinstance(img_ad, sup_adapter.MockProvider)
+        vc = _project_visual_constitution(p_row) if p_row else {}
+        style_lock = str(vc.get("style_key") or "").strip()
+        aspec = _project_aspect_spec(p_row)
+
+        edit_prompt = (
+            "外科手术式局部微调：严格锁定图1现有构图、机位焦段、人物五官身份、环境布局与整体光影色温完全不变，"
+            "仅执行以下局部修改：%s。纯净无文字无边框单帧画面。" % instruction[:220]
+        )
+
+        fidelity_qc = None
+        if real_mode:
+            _enforce_project_budget_guard(sh.project_id, est_add_cny=0.35)
+            ref_url = media_cache.resolve_for_provider(base_img)
+            try:
+                with sup_call_logger.call_context(project_id=sh.project_id, episode_id=sh.episode_id, shot_id=sh.id, action="shot_surgical_edit"):
+                    sub, used_cfg, _fb_r = resolve_hook("_submit_image_with_fallback", _submit_image_with_fallback)(img_ad, img_cfg, fb_img_cfg, {
+                        "prompt": edit_prompt,
+                        "negative_prompt": _DEFAULT_NEG_PROMPT,
+                        "reference_images": [ref_url],
+                        "n": 1,
+                        "size": aspec["img_size"],
+                        "style_lock": style_lock,
+                        "user_override": False,
+                    })
+                raw_u = str(sub.get("url") or "").strip()
+                if not raw_u:
+                    raise RuntimeError("供应商返回空图片 URL")
+                new_url = media_cache.persist_remote_media(raw_u, kind="image", default_ext=".png", strict=True)
+                _record_usage(s, "image", "shot_surgical_edit", used_cfg.get("model", ""),
+                              project_id=sh.project_id, episode_id=sh.episode_id,
+                              usage=sub.get("usage"), image_count=sub.get("image_count") or 1,
+                              elapsed_ms=sub.get("elapsed_ms") or 0)
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail="外科手术式局部编辑失败：%s" % e)
+            orig_local = media_cache.local_media_path(base_img)
+            edit_local = media_cache.local_media_path(new_url)
+            if orig_local and edit_local:
+                fidelity_qc = _clip_se.check_surgical_edit_fidelity(edit_local, orig_local, mask_box=mask_box)
+                if not fidelity_qc.get("ok"):
+                    s.commit()
+                    raise HTTPException(status_code=422, detail="局部编辑未通过像素守恒门禁（原图已保护）：%s" % "；".join(fidelity_qc.get("reasons") or []))
+                cd_se = _rg_se.check_frame_color_against_anchor(edit_local, orig_local)
+                if cd_se.get("verdict") == "fail":
+                    s.commit()
+                    raise HTTPException(status_code=422, detail="局部编辑色温/亮度漂移过大（原图已保护）：%s" % "；".join(cd_se.get("reasons") or []))
+        else:
+            new_url = "mock/shot_%d_surgical_edit_%d.png" % (sh.shot_no, len(cont.get("edit_history") or []) + 1)
+            fidelity_qc = {"ok": True, "verdict": "pass", "reasons": [], "metrics": {"mock": True}}
+
+        if not cont.get("pre_edit_image_key"):
+            cont["pre_edit_image_key"] = base_img
+        hist = list(cont.get("edit_history") or [])
+        hist.append({
+            "edit_type": edit_type,
+            "instruction": instruction[:160],
+            "base_image_key": base_img,
+            "result_image_key": new_url,
+            "mask_box": list(mask_box) if mask_box is not None else None,
+        })
+        cont["edit_history"] = hist
+        cont["edit_depth"] = 1
+        cont["last_edit_type"] = edit_type
+        cont["surgical_edit_qc"] = fidelity_qc
+
+        if new_emotion:
+            cont["emotion"] = new_emotion
+        if prop_updates:
+            ps_sh = dict(cont.get("props_state") or {}) if isinstance(cont.get("props_state"), dict) else {}
+            ps_sh.update(prop_updates)
+            cont["props_state"] = ps_sh
+        if costume_updates:
+            first_cos = next(iter(costume_updates.values()), "")
+            if first_cos:
+                cont["costume_state_id"] = str(first_cos)
+        if p_row is not None and (prop_updates or costume_updates):
+            pm = dict(p_row.source_meta or {})
+            pm["rolling_memory"] = mem_mod.update_story_state_graph(
+                pm.get("rolling_memory"),
+                prop_states=prop_updates,
+                costume_states=costume_updates,
+                ep_no=sh.episode_id or 1,
+            )
+            p_row.source_meta = pm
+            flag_modified(p_row, "source_meta")
+
+        sh.image_key = new_url
+        sh.status = "已出图"
+        sh.continuity = cont
+        flag_modified(sh, "continuity")
+        s.commit()
+
+    return {
+        "shot_id": shot_id,
+        "image_key": new_url,
+        "pre_edit_image_key": cont["pre_edit_image_key"],
+        "edit_depth": cont["edit_depth"],
+        "edit_type": edit_type,
+        "fidelity_qc": fidelity_qc,
+        "real": real_mode,
+    }
+
+
+@router.post("/api/shots/{shot_id}/surgical-edit/rollback")
+def rollback_surgical_shot_image_edit(shot_id: int):
+    """O2 零费用原子回滚：精确还原 pre_edit_image_key 母帧，不产生任何外部 API 调用。"""
+    with Session() as s:
+        sh = s.get(jobs_db.Shot, shot_id)
+        if sh is None:
+            raise HTTPException(status_code=404, detail="镜头不存在")
+        cont = dict(sh.continuity or {})
+        pre_key = str(cont.get("pre_edit_image_key") or "").strip()
+        if not pre_key:
+            raise HTTPException(status_code=422, detail="当前镜头没有可回滚的母帧记录（pre_edit_image_key）")
+        sh.image_key = pre_key
+        cont["edit_depth"] = 0
+        cont["rolled_back_from"] = str(cont.get("edit_history", [{}])[-1].get("result_image_key") or "")
+        sh.continuity = cont
+        flag_modified(sh, "continuity")
+        s.commit()
+    return {"shot_id": shot_id, "image_key": pre_key, "edit_depth": 0, "rolled_back": True}
 
 
 @router.get("/api/shots/{shot_id}/candidates")

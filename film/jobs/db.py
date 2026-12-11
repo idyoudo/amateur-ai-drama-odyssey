@@ -5,7 +5,7 @@
 """
 import datetime as _dt
 
-from sqlalchemy import DateTime, Float, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from . import state_machine
@@ -700,6 +700,31 @@ class ProviderQuota(Base):
     consecutive_429: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str] = mapped_column(String(256), default="")
     updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class StudioAsset(Base):
+    """工作室级双层跨项目资产母库（O7 / M15-T02）：不可变版本快照，Copy-on-Import 零跨项目外键耦合。"""
+    __tablename__ = "studio_assets"
+    __table_args__ = (
+        UniqueConstraint("asset_key", "version", name="uq_studio_asset_key_ver"),
+        Index("ix_studio_assets_type_style", "asset_type", "style_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    asset_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    style_key: Mapped[str] = mapped_column(String(64), default="")
+    aesthetic_preset: Mapped[str] = mapped_column(String(64), default="")
+    is_lead_character: Mapped[bool] = mapped_column(Boolean, default=False)
+    qc_passed: Mapped[bool] = mapped_column(Boolean, default=False)
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    verified_hash: Mapped[str] = mapped_column(String(64), default="")
+    media_url: Mapped[str] = mapped_column(Text, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    used_project_ids: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
 
 
 def configure_sqlite_pragmas(engine):

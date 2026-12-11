@@ -231,6 +231,43 @@ def _call_vlm_json(
     return parsed, "", usage
 
 
+_STRUCTURAL_DEFECTS = frozenset((
+    "K2_SCENE_DRIFT",
+    "K3_HEADCOUNT_OR_FACE",
+    "K4_EDGE_CROP",
+    "K6_LIGHTING_JUMP",
+    "S1_NARROW_SCALE",
+    "S2_COLLAGE",
+    "S3_LIGHTING_MISMATCH",
+))
+_LOCAL_PATCHABLE_DEFECTS = frozenset((
+    "K5_TEXT_ARTIFACT",
+    "K7_ACTION_PROP_MISMATCH",
+    "S2_HAS_TEXT",
+))
+
+
+def classify_vlm_fix_mode(
+    defects: Sequence[str],
+    raw_fix_mode: str = "",
+    has_color_drift: bool = False,
+) -> str:
+    """O2 确定性缺陷二分路由：结构性硬伤/色偏强制整图重抽，仅纯局部瑕疵走外科手术局部编辑。"""
+    if has_color_drift:
+        return "structural_reroll"
+    dset = {str(d or "").strip().upper() for d in (defects or []) if str(d or "").strip()}
+    if dset & _STRUCTURAL_DEFECTS:
+        return "structural_reroll"
+    rfm = str(raw_fix_mode or "").strip().lower()
+    if rfm == "structural_reroll":
+        return "structural_reroll"
+    if dset and dset.issubset(_LOCAL_PATCHABLE_DEFECTS):
+        return "local_patch"
+    if rfm == "local_patch" and not (dset & _STRUCTURAL_DEFECTS):
+        return "local_patch"
+    return "structural_reroll"
+
+
 def _normalize_vlm_verdict(
     parsed: Optional[Dict[str, Any]],
     err: str,
@@ -278,12 +315,14 @@ def _normalize_vlm_verdict(
         reasons = ["VLM 审片判定不通过"]
     score = parsed.get("score")
     score_int = int(max(0, min(100, round(float(score))))) if isinstance(score, (int, float)) else (85 if passed else 45)
+    fix_mode = "none" if passed else classify_vlm_fix_mode(defects, str(parsed.get("fix_mode") or ""))
     return {
         "gate": gate_name,
         "ok": passed,
         "verdict": "pass" if passed else "fail",
         "score": score_int,
         "defects": defects,
+        "fix_mode": fix_mode,
         "reasons": reasons,
         "rewrite_hint": str(parsed.get("rewrite_hint") or "").strip()[:160],
         "shot_issues": parsed.get("shot_issues") if isinstance(parsed.get("shot_issues"), list) else [],
@@ -381,7 +420,7 @@ def judge_keyframe_continuity(
     sys_p = (
         "电影连续性质检官。左为REF参考图(REF:S场景/REF:C角色/REF:P核心道具)，CHECK为待审关键帧，ZOOM:FACE为其人脸2倍局部放大。"
         "只输出单个精简JSON对象（禁止数组/Markdown，理由<=25字）："
-        '{"verdict":"pass|fail","score":0-100,'
+        '{"verdict":"pass|fail","score":0-100,"fix_mode":"local_patch|structural_reroll",'
         '"defects":["K2_SCENE_DRIFT|K3_HEADCOUNT_OR_FACE|K4_EDGE_CROP|K5_TEXT_ARTIFACT|K6_LIGHTING_JUMP|K7_ACTION_PROP_MISMATCH"],'
         '"reasons":["简短缺陷"],"rewrite_hint":"若fail给一句修正提示词，否则空串"}'
     )

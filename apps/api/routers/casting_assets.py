@@ -414,12 +414,13 @@ def delete_character(project_id: int, char_id: int):
 def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
     """V4.0 旗舰路由 + 统一视觉宪章净版定妆照（支持 front_neutral/clean 正面中性定妆与 full_body 全身立绘，经 A1 VLM 质检）。"""
     from film import aesthetic as aes_mod, art_bible as art_bible_mod
-    from film.casting import character as m3ch
-    from film.qc import vlm_judge as _vlm_p
+    from film.casting import anchors as m3anc, character as m3ch
+    from film.qc import clip_qc as _clip_p, vlm_judge as _vlm_p
     from film.suppliers import adapter as sup_adapter
     body = body or {}
     view = str(body.get("view") or "clean")
-    norm_pack_view = "front_neutral" if view in ("clean", "front_neutral", "front") else view
+    norm_pack_view = m3anc.normalize_anchor_view(view)
+    costume_state_id = str(body.get("costume_state_id") or "").strip()
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
         c = s.get(jobs_db.Character, char_id)
@@ -452,6 +453,23 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                 base_front = (meta.get("anchor_pack") or {}).get("front_neutral") or meta.get("portrait_url") or ""
                 if media_cache.is_media_url(base_front):
                     pack_refs = [media_cache.resolve_for_provider(base_front)]
+        elif norm_pack_view in ("side_3q", "back_ots"):
+            # O4 无切片独立单图懒派生：以过审 front_neutral 为母图派生单人高精侧脸/背面过肩净图
+            costume_desc = ""
+            if costume_state_id:
+                for cv in (meta.get("costume_variants") or []):
+                    if isinstance(cv, dict) and str(cv.get("id") or "") == costume_state_id:
+                        costume_desc = str(cv.get("costume") or cv.get("desc") or "").strip()
+                        break
+            raw_prompt = m3anc.build_derived_angle_prompt(
+                c.name, norm_pack_view, bib,
+                style_clause=aesthetic_preset["style_clause"],
+                aspect_hint=aspect_hint,
+                costume_desc=costume_desc,
+            )
+            base_front = (meta.get("anchor_pack") or {}).get("front_neutral") or meta.get("portrait_url") or ""
+            if media_cache.is_media_url(base_front):
+                pack_refs = [media_cache.resolve_for_provider(base_front)]
         else:
             raw_prompt = m3ch.compile_anchor_prompt(bib, view=view)
             if aesthetic_preset["style_clause"] not in raw_prompt:
@@ -491,6 +509,14 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
                               image_count=sub.get("image_count") or 1,
                               elapsed_ms=sub.get("elapsed_ms") or 0)
                 local_cp = media_cache.local_media_path(url)
+                # B4 机器硬门禁：严禁未裁切三视图/四宫格拼图混入 anchor_pack
+                if local_cp:
+                    mp_qc = _clip_p.check_is_multi_panel_sheet(local_cp)
+                    if not mp_qc.get("ok"):
+                        if _att_p == 0:
+                            cur_p = prompt + "。强制单人完整构图，严禁分屏、三视图或宫格拼图。"
+                            continue
+                        raise HTTPException(status_code=422, detail="定妆图命中 B4 拼图拦截：%s" % "；".join(mp_qc.get("reasons") or []))
                 if local_cp and text_cfg_p and norm_pack_view == "front_neutral":
                     vis_c = (bib.get("visual") or {})
                     with sup_call_logger.call_context(project_id=project_id, action="vlm_gate_character_appeal"):
@@ -512,7 +538,14 @@ def gen_character_portrait(project_id: int, char_id: int, body: dict = None):
         else:
             url = "mock/portrait_%d_%s.png" % (c.id, norm_pack_view)
         anchor_pack = dict(meta.get("anchor_pack") or {})
-        anchor_pack[norm_pack_view] = url
+        if costume_state_id:
+            c_map = dict(anchor_pack.get("costumes") or {}) if isinstance(anchor_pack.get("costumes"), dict) else {}
+            c_slot = dict(c_map.get(costume_state_id) or {})
+            c_slot[norm_pack_view] = url
+            c_map[costume_state_id] = c_slot
+            anchor_pack["costumes"] = c_map
+        else:
+            anchor_pack[norm_pack_view] = url
         meta["anchor_pack"] = anchor_pack
         meta["bible"] = bib
         if norm_pack_view == "front_neutral" or not meta.get("portrait_url"):
@@ -1178,4 +1211,82 @@ def delete_character_costume_variant(project_id: int, char_id: int, variant_id: 
         flag_modified(ch, "source_meta")
         s.commit()
     return {"character_id": char_id, "deleted": variant_id, "costume_variants": variants}
+
+
+# =====================================================================
+# O7 工作室级双层跨项目资产库（Studio Asset Vault，Copy-on-Import 不可变快照）
+# =====================================================================
+
+@router.get("/api/studio-vault")
+def list_studio_vault(asset_type: str = "", style_key: str = "", q: str = "", limit: int = 80):
+    from film.storage import vault as vault_mod
+    with Session() as s:
+        stmt = select(jobs_db.StudioAsset).order_by(jobs_db.StudioAsset.id.desc())
+        if asset_type:
+            stmt = stmt.where(jobs_db.StudioAsset.asset_type == str(asset_type).strip().lower())
+        if style_key:
+            stmt = stmt.where(jobs_db.StudioAsset.style_key == str(style_key).strip())
+        rows = s.scalars(stmt.limit(max(1, min(200, int(limit or 80))))).all()
+        items = [vault_mod.serialize_vault_asset(r) for r in rows]
+        if q:
+            ql = str(q).strip().lower()
+            items = [x for x in items if ql in (x["name"] + " " + x["asset_key"]).lower()]
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/api/studio-vault")
+def promote_studio_vault_asset(body: dict):
+    from film.storage import vault as vault_mod
+    body = body or {}
+    with Session() as s:
+        try:
+            row = vault_mod.promote_to_vault(
+                s,
+                asset_type=body.get("asset_type") or "",
+                name=body.get("name") or "",
+                payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                style_key=body.get("style_key") or "",
+                qc_passed=bool(body.get("qc_passed")),
+                asset_key=body.get("asset_key") or "",
+                aesthetic_preset=body.get("aesthetic_preset") or "",
+                is_lead_character=bool(body.get("is_lead_character")),
+                media_url=body.get("media_url") or "",
+                source_project_id=body.get("source_project_id"),
+            )
+            s.commit()
+            return vault_mod.serialize_vault_asset(row)
+        except vault_mod.VaultError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/api/studio-vault/{vault_id}/import/{project_id}")
+def import_studio_vault_asset(vault_id: int, project_id: int, body: dict = None):
+    from film.storage import vault as vault_mod
+    body = body or {}
+    with Session() as s:
+        try:
+            res = vault_mod.import_from_vault(
+                s,
+                vault_asset_id=vault_id,
+                target_project_id=project_id,
+                allow_lead_reuse=bool(body.get("allow_lead_reuse")),
+                force_style_mismatch=bool(body.get("force_style_mismatch")),
+            )
+            s.commit()
+            return res
+        except vault_mod.VaultError as e:
+            code = 404 if e.code in ("NOT_FOUND", "PROJECT_NOT_FOUND") else 422
+            raise HTTPException(status_code=code, detail=str(e))
+
+
+@router.delete("/api/studio-vault/{vault_id}")
+def delete_studio_vault_asset(vault_id: int):
+    """仅删除母库索引条目，绝不 unlink 任何可能仍被项目快照引用的共享磁盘文件。"""
+    with Session() as s:
+        row = s.get(jobs_db.StudioAsset, vault_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="母库资产不存在")
+        s.delete(row)
+        s.commit()
+    return {"deleted": vault_id}
 

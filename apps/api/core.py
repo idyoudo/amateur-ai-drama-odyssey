@@ -848,14 +848,34 @@ def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
     """
     import time as _t_img
     from film.jobs import rate_limit as _rl_img
-    from film.suppliers import adapter as sup_adapter, adapters as sup_adapters
+    from film.suppliers import adapter as sup_adapter, adapters as sup_adapters, dialect as sup_dialect
 
     vendor = sup_call_logger.detect_vendor((img_cfg or {}).get("api_url"), (img_cfg or {}).get("model"), type(img_ad).__name__)
     max_conc = 2 if vendor == "google" else 3
 
+    def _compile_img_payload_for(cfg_item):
+        p_copy = dict(payload or {})
+        if p_copy.get("prompt"):
+            c_res = sup_dialect.compile_image_dialect(
+                str(p_copy.get("prompt") or ""),
+                cfg_item or {},
+                style_lock=str(p_copy.get("style_lock") or ""),
+                negative_prompt=str(p_copy.get("negative_prompt") or ""),
+                ref_count=len(p_copy.get("reference_images") or []),
+                is_animatic=bool(p_copy.get("is_animatic")),
+                user_override=bool(p_copy.get("user_override")),
+            )
+            p_copy["prompt"] = c_res["prompt"]
+            p_copy["negative_prompt"] = c_res["negative_prompt"]
+            p_copy["dialect_vendor"] = c_res["vendor"]
+            p_copy["dialect_version"] = c_res["dialect_version"]
+        return p_copy
+
+    primary_payload = _compile_img_payload_for(img_cfg)
+
     def _call_primary():
         with _rl_img.provider_slot(Session, vendor, "image", max_concurrency=max_conc):
-            res = img_ad.submit(payload)
+            res = img_ad.submit(primary_payload)
             _rl_img.clear_rate_limit(Session, vendor, "image")
             return res
 
@@ -897,8 +917,9 @@ def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
             try:
                 fb_vendor = sup_call_logger.detect_vendor(fb.get("api_url"), fb.get("model"), "image")
                 fb_ad = sup_adapter.make_adapter("image", fb)
+                fb_payload = _compile_img_payload_for(fb)
                 with _rl_img.provider_slot(Session, fb_vendor, "image", max_concurrency=(2 if fb_vendor == "google" else 3)):
-                    sub_fb = fb_ad.submit(payload)
+                    sub_fb = fb_ad.submit(fb_payload)
                 lbl = "降级主方案" if idx_fb == len(fb_list) - 1 else "降级备选"
                 return sub_fb, fb, ("旗舰生图(%s)%s(%s)：%s" % (prev_model, lbl, fb.get("model") or "fallback", str(last_err)[:110]))
             except sup_adapters.ProviderError as e_fb:
@@ -1686,7 +1707,7 @@ def _project_character_maps(s, project_id):
 
 
 def _project_character_anchor_packs(s, project_id):
-    """返回项目各角色的多视角锚点包 {name: {'front_neutral': url, 'full_body': url}}。"""
+    """返回项目各角色的多视角独立锚点包（支持 front_neutral/full_body/side_3q/back_ots 与按服装版本化 costumes）。"""
     rows = s.scalars(select(jobs_db.Character).where(
         jobs_db.Character.project_id == project_id)).all()
     packs = {}
@@ -1695,26 +1716,48 @@ def _project_character_anchor_packs(s, project_id):
         ap = dict(meta.get("anchor_pack") or {}) if isinstance(meta.get("anchor_pack"), dict) else {}
         if not ap.get("front_neutral") and meta.get("portrait_url"):
             ap["front_neutral"] = meta["portrait_url"]
+        # 归并 costume_variants[] 中已上传/生成的服装专属参考图，供 O4 按 costume_state_id 版本化路由
+        costumes = dict(ap.get("costumes") or {}) if isinstance(ap.get("costumes"), dict) else {}
+        for cv in (meta.get("costume_variants") or []):
+            if not isinstance(cv, dict):
+                continue
+            vid = str(cv.get("id") or cv.get("variant_id") or "").strip()
+            vimg = str(cv.get("image_key") or cv.get("portrait_url") or "").strip()
+            if vid and vimg:
+                slot_d = dict(costumes.get(vid) or {})
+                slot_d.setdefault("front_neutral", vimg)
+                costumes[vid] = slot_d
+        if costumes:
+            ap["costumes"] = costumes
         if ap:
             packs[c.name] = ap
     return packs
 
 
-def _select_character_anchor_url(char_name, shot_size, portraits, anchor_packs=None):
-    """V4.0 Wave 2 景别自适应角色参考图选择：
-    - 全景/远景/中景（WS/LS/MLS/MS）优先取 full_body 全身装束立绘锁衣裤鞋履与身形比例；
-    - 中近景/特写（MCU/CU/ECU）优先取 front_neutral 正面中性定妆锁清晰五官与神情迁移。
-    """
+def _select_character_anchor_url(
+    char_name,
+    shot_size,
+    portraits,
+    anchor_packs=None,
+    *,
+    angle="",
+    is_ots_fg=False,
+    costume_state_id="",
+):
+    """O4 多视角独立锚点动态路由（无切片单图 + 按景别/机位/过肩前景/服装槽位精准仅注 1 张净图）。"""
+    from film.casting import anchors as _anchors_mod
     ap = (anchor_packs or {}).get(char_name) or {}
-    sz = str(shot_size or "MCU").upper()
-    if sz in ("WS", "LS", "MLS", "MS"):
-        fb = ap.get("full_body") or ""
-        if fb and media_cache.is_media_url(fb):
-            return fb
-    fn = ap.get("front_neutral") or ""
-    if fn and media_cache.is_media_url(fn):
-        return fn
-    return (portraits or {}).get(char_name) or ""
+    fb = (portraits or {}).get(char_name) or ""
+    url, _slot = _anchors_mod.select_character_anchor(
+        ap,
+        shot_size=shot_size,
+        angle=angle,
+        is_ots_fg=is_ots_fg,
+        costume_state_id=costume_state_id,
+        fallback_portrait=fb,
+        url_validator=media_cache.is_media_url,
+    )
+    return url or fb
 
 
 def _apply_safety_prompt(prompt, characters=None, character_bibles=None, compact_slots=None, aesthetic_preset_key="pixar_cute_3d"):

@@ -134,6 +134,228 @@ def score_keyframe_candidate(img_path: str, expected_aspect: str = "9:16") -> Op
     return int(max(40, min(99, round(sharp_score + dyn_score + asp_score))))
 
 
+def check_is_multi_panel_sheet(img_path: str) -> Dict[str, Any]:
+    """B4 机器硬门禁：检测图像是否为未裁切的多格拼图/三视图/四宫格（零付费、纯 Pillow/NumPy 离线可跑）。
+
+    检测原理：在内部典型分割带（1/2、1/3、2/3）扫描贯穿 >=85% 边长的低方差纯色分割线（白/黑/灰缝），
+    且分割线两侧存在显著亮度跳变（区分正常纯色背景单人定妆照 vs 多格拼图分割线）。
+    """
+    if not img_path or not os.path.isfile(img_path):
+        return {"ok": False, "is_multi_panel": False, "verdict": "fail", "reasons": ["文件不存在"], "metrics": {}}
+    try:
+        from PIL import Image
+        with Image.open(img_path) as im:
+            arr = np.asarray(im.convert("RGB").resize((240, 240)), dtype=np.float32)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "is_multi_panel": False, "verdict": "fail", "reasons": ["解码失败：%s" % str(e)[:60]], "metrics": {}}
+
+    luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+
+    def _has_gutter(mat: np.ndarray, frac_positions: Tuple[float, ...]) -> List[float]:
+        """沿 axis=1 扫描各列（输入转置可扫描行），寻找满足低方差 + 两侧高对比的贯穿分割带。"""
+        h_m, w_m = mat.shape
+        hits: List[float] = []
+        for fp in frac_positions:
+            c0 = max(6, int(round(w_m * (fp - 0.04))))
+            c1 = min(w_m - 7, int(round(w_m * (fp + 0.04))))
+            found = False
+            for c in range(c0, c1 + 1):
+                col = mat[:, c]
+                col_std = float(np.std(col))
+                if col_std > 4.5:
+                    continue
+                # 分割线需与左右相邻图像区存在真实内容跳变（排除纯色纯底图）
+                left_band = mat[:, max(0, c - 12):max(1, c - 4)]
+                right_band = mat[:, min(w_m - 1, c + 5):min(w_m, c + 13)]
+                left_diff = float(np.mean(np.abs(left_band - col[:, None])))
+                right_diff = float(np.mean(np.abs(right_band - col[:, None])))
+                left_std = float(np.std(left_band))
+                right_std = float(np.std(right_band))
+                if left_diff >= 18.0 and right_diff >= 18.0 and (left_std >= 8.0 or right_std >= 8.0):
+                    found = True
+                    break
+            if found:
+                hits.append(fp)
+        return hits
+
+    v_hits_half = _has_gutter(luma, (0.50,))
+    h_hits_half = _has_gutter(luma.T, (0.50,))
+    v_hits_thirds = _has_gutter(luma, (0.333, 0.667))
+
+    is_2x2 = bool(v_hits_half and h_hits_half)
+    is_3view = len(v_hits_thirds) >= 2
+    is_split = is_2x2 or is_3view or bool(v_hits_half)
+    reasons: List[str] = []
+    if is_2x2:
+        reasons.append("检测到 2×2 四宫格分割线（严禁未裁切拼图入锚点包）")
+    elif is_3view:
+        reasons.append("检测到 3 格三视图竖向分割线（严禁未裁切三视图入锚点包）")
+    elif v_hits_half:
+        reasons.append("检测到中线左右分屏分割线（疑似双格拼图）")
+
+    return {
+        "ok": not is_split,
+        "is_multi_panel": is_split,
+        "verdict": "fail" if is_split else "pass",
+        "reasons": reasons,
+        "metrics": {
+            "v_half": v_hits_half,
+            "h_half": h_hits_half,
+            "v_thirds": v_hits_thirds,
+        },
+    }
+
+
+def check_anchor_torso_color_consistency(
+    derived_img_path: str,
+    front_img_path: str,
+    max_color_dist: float = 65.0,
+) -> Dict[str, Any]:
+    """检测衍生视角定妆图与正面母图的躯干服装主色一致性（拦截明显换衣漂移）。"""
+    if not derived_img_path or not os.path.isfile(derived_img_path) or not front_img_path or not os.path.isfile(front_img_path):
+        return {"ok": None, "verdict": "not_verified", "reasons": ["缺少母图或衍生图文件"], "metrics": {}}
+    try:
+        from PIL import Image
+        def _torso_rgb(p: str) -> np.ndarray:
+            with Image.open(p) as im:
+                arr = np.asarray(im.convert("RGB").resize((120, 160)), dtype=np.float32)
+            patch = arr[92:136, 36:84, :]
+            return np.median(patch.reshape(-1, 3), axis=0)
+        c1 = _torso_rgb(derived_img_path)
+        c0 = _torso_rgb(front_img_path)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": None, "verdict": "not_verified", "reasons": ["读取图像失败：%s" % str(e)[:60]], "metrics": {}}
+
+    dist = float(np.linalg.norm(c1 - c0))
+    ok = dist <= float(max_color_dist)
+    reasons = [] if ok else ["衍生视角躯干服装主色与正面母图漂移过大（RGB 欧氏距离 %.1f > %.1f）" % (dist, max_color_dist)]
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "fail",
+        "reasons": reasons,
+        "metrics": {"torso_rgb_dist": round(dist, 2), "max_color_dist": float(max_color_dist)},
+    }
+
+
+def check_surgical_edit_fidelity(
+    edited_img_path: str,
+    original_img_path: str,
+    mask_box: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    max_outside_mae: float = 2.0,
+    min_inside_mae: float = 1.5,
+    feather_px: int = 4,
+) -> Dict[str, Any]:
+    """O2 外科手术式局部图编辑像素守恒门禁（纯 Pillow/NumPy 离线可跑，fail-closed）：
+
+    校验四项硬不变量：
+    1) 输出分辨率零变化（Δw == 0 and Δh == 0）；
+    2) 有 mask_box=(x0,y0,x1,y1) 时：非编辑区（mask 外扩 feather_px 之外）MAE <= max_outside_mae（≈ PSNR >= 42dB），防假局部整图重绘；
+    3) 编辑区内部存在真实修改（inside_mae >= min_inside_mae），防返回原图假编辑；
+    4) 编辑后图像自身仍通过基本解码与 K1 亮度/色偏不剧变校验。
+    """
+    if not edited_img_path or not os.path.isfile(edited_img_path) or not original_img_path or not os.path.isfile(original_img_path):
+        return {"ok": False, "verdict": "fail", "reasons": ["缺少原图或编辑后图像文件"], "metrics": {}}
+    try:
+        from PIL import Image
+        with Image.open(original_img_path) as im0:
+            arr0 = np.asarray(im0.convert("RGB"), dtype=np.float32)
+        with Image.open(edited_img_path) as im1:
+            arr1 = np.asarray(im1.convert("RGB"), dtype=np.float32)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "verdict": "fail", "reasons": ["图像解码失败：%s" % str(e)[:60]], "metrics": {}}
+
+    h0, w0 = arr0.shape[:2]
+    h1, w1 = arr1.shape[:2]
+    if w0 != w1 or h0 != h1:
+        return {
+            "ok": False,
+            "verdict": "fail",
+            "reasons": ["输出尺寸发生变形（原 %dx%d vs 改后 %dx%d）" % (w0, h0, w1, h1)],
+            "metrics": {"orig_size": [w0, h0], "edit_size": [w1, h1]},
+        }
+
+    diff = np.abs(arr1 - arr0)
+    full_mae = float(np.mean(diff))
+    reasons: List[str] = []
+    metrics: Dict[str, Any] = {
+        "width": w1,
+        "height": h1,
+        "full_mae": round(full_mae, 3),
+    }
+
+    if mask_box is not None and len(mask_box) == 4:
+        x0, y0, x1, y1 = [int(v) for v in mask_box]
+        x0, x1 = max(0, min(w0, x0)), max(0, min(w0, x1))
+        y0, y1 = max(0, min(h0, y0)), max(0, min(h0, y1))
+        if x1 <= x0 or y1 <= y0:
+            return {"ok": False, "verdict": "fail", "reasons": ["非法 mask_box 坐标"], "metrics": metrics}
+        inside = diff[y0:y1, x0:x1, :]
+        inside_mae = float(np.mean(inside))
+        # 非编辑区掩码（外扩 feather_px 像素排除羽化过渡带）
+        out_mask = np.ones((h0, w0), dtype=bool)
+        fy0, fy1 = max(0, y0 - feather_px), min(h0, y1 + feather_px)
+        fx0, fx1 = max(0, x0 - feather_px), min(w0, x1 + feather_px)
+        out_mask[fy0:fy1, fx0:fx1] = False
+        if np.any(out_mask):
+            out_diff = diff[out_mask]
+            outside_mae = float(np.mean(out_diff))
+            outside_mse = float(np.mean(out_diff ** 2))
+            outside_psnr = 99.0 if outside_mse < 1e-6 else float(10.0 * np.log10((255.0 ** 2) / outside_mse))
+        else:
+            outside_mae = 0.0
+            outside_psnr = 99.0
+        metrics["inside_mae"] = round(inside_mae, 3)
+        metrics["outside_mae"] = round(outside_mae, 3)
+        metrics["outside_psnr_db"] = round(outside_psnr, 2)
+        if outside_mae > float(max_outside_mae):
+            reasons.append(
+                "非编辑区像素发生静默漂移（outside_mae=%.2f > %.2f，PSNR=%.1fdB），疑似假局部整图重绘"
+                % (outside_mae, max_outside_mae, outside_psnr)
+            )
+        if inside_mae < float(min_inside_mae):
+            reasons.append("编辑区内部未检测到有效修改（inside_mae=%.2f < %.2f），疑似原图空跑" % (inside_mae, min_inside_mae))
+    else:
+        # 无显式 mask 时校验：必须有变化且整体不能全图剧烈翻车（颜色/构图守恒）
+        if full_mae < 0.8:
+            reasons.append("编辑后与原图几乎无变化（full_mae=%.2f），疑似空跑未生效" % full_mae)
+        elif full_mae > 48.0:
+            reasons.append("编辑后整图像素剧变（full_mae=%.1f > 48.0），违背局部修补原则" % full_mae)
+        # 校验整体色温均值漂移（防整图变色）
+        mean_rgb_shift = float(np.linalg.norm(np.mean(arr1, axis=(0, 1)) - np.mean(arr0, axis=(0, 1))))
+        metrics["mean_rgb_shift"] = round(mean_rgb_shift, 2)
+        if mean_rgb_shift > 28.0:
+            reasons.append("编辑后整体影调/色温发生剧烈漂移（rgb_shift=%.1f > 28.0）" % mean_rgb_shift)
+
+    ok = len(reasons) == 0
+    return {"ok": ok, "verdict": "pass" if ok else "fail", "reasons": reasons, "metrics": metrics}
+
+
+def pick_sharpest_frame(frame_paths: List[str]) -> Dict[str, Any]:
+    """片尾 3 帧拉普拉斯最清晰帧精选（替代 O3 尾帧运动模糊痛点，纯 Pillow/NumPy 离线可测）。"""
+    best_path = ""
+    best_sharp = -1.0
+    scores: List[Dict[str, Any]] = []
+    for fp in (frame_paths or []):
+        if not fp or not os.path.isfile(fp):
+            continue
+        qc = check_keyframe_image(fp, expected_aspect="", min_short_edge=64)
+        m = qc.get("metrics") or {}
+        sharp = float(m.get("sharpness") or 0.0)
+        is_black = any("全黑" in r or "纯色" in r for r in (qc.get("reasons") or []))
+        eff_sharp = -1.0 if is_black else sharp
+        scores.append({"path": fp, "sharpness": round(sharp, 2), "rejected_blank": is_black})
+        if eff_sharp > best_sharp:
+            best_sharp = eff_sharp
+            best_path = fp
+    return {
+        "ok": bool(best_path),
+        "best_path": best_path,
+        "best_sharpness": round(max(0.0, best_sharp), 2),
+        "scores": scores,
+    }
+
+
 def _speech_band_rms(mono: np.ndarray, sr: int) -> Tuple[float, float]:
     """在 300–3400Hz 人声语音频带内计算整体 RMS 与 90 分位短时帧 RMS（过滤 60Hz 嗡声与低频风噪）。"""
     if len(mono) < 64 or sr <= 0:

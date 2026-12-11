@@ -23,15 +23,11 @@ _PACING_CHAR_BUDGET = {
     "cinematic_beat": 22,
 }
 
-_SLOW_OPENING_PATTERNS = (
-    "很久以前", "从前有", "清晨的阳光洒在", "阳光洒在", "这一天风和日丽",
-    "介绍一下", "平时总是", "安静的早晨", "宁静的午后",
-)
+from film.suppliers import dialect as _dialect_mod
 
-_AI_CLICHE_PATTERNS = (
-    "众所周知", "其实我一直", "总而言之", "作为一名", "你要明白",
-    "不仅如此", "命运的齿轮", "综上所述", "由此可见",
-)
+_SLOW_OPENING_PATTERNS = _dialect_mod.SLOW_OPENING_SLOP
+
+_AI_CLICHE_PATTERNS = _dialect_mod.DIALOGUE_AI_SLOP
 
 _BGM_ALIAS_MAP = {
     "suspense": "mystery_tension",

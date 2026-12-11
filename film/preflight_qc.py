@@ -132,6 +132,20 @@ def _find_raw_ip_name(text):
     return ""
 
 
+# O6 单一阈值事实来源（SSOT）：供 preflight_qc (Q8–Q10) 与 release_gate (R1/R4) 共用，保证单调性
+PACING_GATE_THRESHOLDS: Dict[str, Any] = {
+    "min_dialogue_ratio": 0.50,
+    "max_opening_mute_sec": 4.5,
+    "max_opening_mute_fast_hook_sec": 3.5,
+    "max_avg_dialogue_shot_sec": 4.3,
+    "max_chars_per_sec_blocker": 6.2,
+    "max_chars_per_sec_warn": 5.2,
+    "max_static_streak_warn": 3,
+    "max_static_streak_blocker": 4,
+    "min_shots_for_episode_block": 4,
+}
+
+
 def run_preflight_qc(
     project_meta: Optional[Dict[str, Any]] = None,
     characters: Optional[List[Dict[str, Any]]] = None,
@@ -161,7 +175,7 @@ def run_preflight_qc(
 
     blockers: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
-    rule_hits = {k: 0 for k in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7")}
+    rule_hits = {k: 0 for k in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10")}
 
     def _block(rule, code, scope, detail, fix_hint, shot_no=None, shot_id=None, field=""):
         rule_hits[rule] += 1
@@ -239,7 +253,30 @@ def run_preflight_qc(
     scene_loc_map: Dict[int, str] = {}
     scene_dn_map: Dict[int, str] = {}
     scene_prev_prompt: Dict[int, Tuple[int, str, str, str, Tuple[str, ...]]] = {}
-    scene_props_history: Dict[int, Dict[str, str]] = {}
+    scene_props_history: Dict[int, Dict[str, Any]] = {}
+    # O6 Q8–Q10 跨场状态机与节拍追踪器
+    episode_props_history: Dict[str, Any] = {}
+    ssg_seed = ((pm.get("rolling_memory") or {}).get("story_state_graph") or {})
+    if isinstance(ssg_seed, dict):
+        for _pk, _pv in (ssg_seed.get("prop_states") or {}).items():
+            _pkn = str(_pk or "").strip().lower()
+            _pvs = str((_pv.get("state") if isinstance(_pv, dict) else _pv) or "").strip().lower()
+            if _pkn and _pvs:
+                episode_props_history.setdefault(_pkn, set()).add(_pvs)
+    scene_costume_map: Dict[int, Dict[str, str]] = {}
+    scene_char_side: Dict[int, Dict[str, Tuple[str, int]]] = {}
+    static_streak = 0
+    static_streak_sig: Tuple[str, str] = ("", "")
+    static_streak_shots: List[int] = []
+    total_dur_q8 = 0.0
+    dlg_dur_q8 = 0.0
+    dlg_shots_q8 = 0
+    dlg_durs_q8: List[float] = []
+    opening_mute_q8 = 0.0
+    seen_dlg_q8 = False
+    is_silent_art = bool(pm.get("silent_art") or smeta.get("silent_art"))
+    narrative_pacing = str(pm.get("narrative_pacing") or smeta.get("narrative_pacing") or "").strip().lower()
+    enough_for_ep_block = bool(real_mode and len(shot_list) >= int(PACING_GATE_THRESHOLDS["min_shots_for_episode_block"]))
 
     for sh in shot_list:
         sno = int(sh.get("shot_no") or 0)
@@ -425,6 +462,112 @@ def run_preflight_qc(
                       "镜 #%d 有台词但尚未编译说话表演视频指令或音频驱动，易出现人物闭嘴发呆" % sno,
                       "在生视频前启用 Audio-First 音频驱动或重新执行 AI 导演连续分镜", shot_no=sno)
 
+        # ---------- O6 Q8: 单镜台词可说性（字数/秒）与集级节奏统计 ----------
+        overrides = set(str(x).strip().upper() for x in (cont.get("director_override_rules") or []) if str(x).strip())
+        dur_s = float(sh.get("duration") or cont.get("duration") or 0.0)
+        if dur_s > 0.05:
+            total_dur_q8 += dur_s
+            if dialogue:
+                dlg_shots_q8 += 1
+                dlg_dur_q8 += dur_s
+                dlg_durs_q8.append(dur_s)
+                seen_dlg_q8 = True
+            elif not seen_dlg_q8:
+                opening_mute_q8 += dur_s
+        if dialogue and dur_s > 0.2:
+            clean_dlg_q8 = re.sub(r"[\s，。！？；：、,.!?;:…—\"'“”]+", "", dialogue)
+            cps = len(clean_dlg_q8) / float(dur_s)
+            if len(clean_dlg_q8) >= 8 and cps > float(PACING_GATE_THRESHOLDS["max_chars_per_sec_blocker"]) and "Q8" not in overrides:
+                _block("Q8", "Q8_UNSPEAKABLE_RATE", "shot",
+                       "镜 #%d 台词语速物理不可演（%d 字 / %.1fs = %.1f 字/秒 > %.1f 字/秒上限），必致配音超速或截尾" % (
+                           sno, len(clean_dlg_q8), dur_s, cps, float(PACING_GATE_THRESHOLDS["max_chars_per_sec_blocker"])),
+                       "将台词拆为两镜或压缩至 %d 字以内（或延长镜长）" % max(6, int(dur_s * 4.5)),
+                       shot_no=sno, shot_id=sid, field="dialogue")
+            elif len(clean_dlg_q8) >= 8 and cps > float(PACING_GATE_THRESHOLDS["max_chars_per_sec_warn"]) and "Q8" not in overrides:
+                _warn("Q8", "Q8_FAST_SPEECH_RATE", "shot",
+                      "镜 #%d 台词语速偏快（%d 字 / %.1fs = %.1f 字/秒），建议精简至 4.5 字/秒以内" % (sno, len(clean_dlg_q8), dur_s, cps),
+                      "精简口语短打或适当增加镜长", shot_no=sno)
+
+        # ---------- O6 Q9: 180° 轴线跳变与连续静态站桩大头照检查 ----------
+        sh_size_u = str(sh.get("size") or "").strip().upper()
+        sh_move_s = str(sh.get("move") or "固定").strip()
+        is_neutral_bridge = sh_size_u in ("WS", "LS", "ECU") or bool(cont.get("is_cutaway"))
+        if scno > 0:
+            side_map = scene_char_side.setdefault(scno, {})
+            if is_neutral_bridge:
+                side_map.clear()
+            else:
+                cur_side = str(cont.get("screen_side") or "").strip().lower()
+                cur_subj = str(cont.get("speaker") or (sh_chars[0] if sh_chars else "")).strip()
+                if cur_subj and cur_side in ("left", "right"):
+                    prev_rec = side_map.get(cur_subj)
+                    if prev_rec is not None and prev_rec[0] != cur_side and "Q9" not in overrides:
+                        _block("Q9", "Q9_AXIS_180_FLIP", "shot",
+                               "场 %d 镜 #%d 角色「%s」画内站位由 %s 突变为 %s（无中性过渡镜，180° 越轴跳切）" % (
+                                   scno, sno, cur_subj, prev_rec[0], cur_side),
+                               "保持同场角色 screen_side 站位一致，或在变位前插入全景/空镜/过轴中性过渡镜",
+                               shot_no=sno, shot_id=sid, field="screen_side")
+                    side_map[cur_subj] = (cur_side, sno)
+
+        if dialogue and sh_size_u in ("MCU", "MS", "CU") and sh_move_s == "固定":
+            cur_sig = (sh_size_u, sh_move_s)
+            if cur_sig == static_streak_sig:
+                static_streak += 1
+                static_streak_shots.append(sno)
+            else:
+                static_streak = 1
+                static_streak_sig = cur_sig
+                static_streak_shots = [sno]
+            if static_streak >= int(PACING_GATE_THRESHOLDS["max_static_streak_blocker"]) and enough_for_ep_block and "Q9" not in overrides:
+                _block("Q9", "Q9_STATIC_PPT_STREAK", "shot",
+                       "连续 %d 镜（镜 %s）均为相同景别 %s + 固定机位站桩对口型，呈现静态 PPT 观感" % (
+                           static_streak, ",".join(str(x) for x in static_streak_shots[-4:]), sh_size_u),
+                       "在连镜中插入过肩反打、特写切镜、手部/道具细节插入镜或微推运镜",
+                       shot_no=sno, shot_id=sid, field="size")
+            elif static_streak == int(PACING_GATE_THRESHOLDS["max_static_streak_warn"]) and "Q9" not in overrides:
+                _warn("Q9", "Q9_MONOTONOUS_TALKING_HEADS", "shot",
+                      "连续 3 镜（镜 %s）均为 %s + 固定机位对白，建议切换景别或插反应镜打破单调" % (
+                          ",".join(str(x) for x in static_streak_shots[-3:]), sh_size_u),
+                      "插入 OTS / 听者反应镜 / 道具特写", shot_no=sno)
+        else:
+            static_streak = 0
+            static_streak_sig = ("", "")
+            static_streak_shots = []
+
+        # ---------- O6 Q10: 跨场/跨集不可逆道具状态回退 + 同场服装状态漂移 ----------
+        if isinstance(props, dict) and not bool(cont.get("is_flashback")):
+            for pk, pv in props.items():
+                pk_norm = str(pk or "").strip().lower()
+                pvs = str(pv or "").strip().lower()
+                seen_ep = episode_props_history.setdefault(pk_norm, set())
+                seen_sc = scene_props_history.get(scno, {}).get(pk_norm, set()) if scno > 0 else set()
+                if pvs and seen_ep and "Q10" not in overrides:
+                    for terminal_set, initial_set in _IRREVERSIBLE_REGRESSIONS:
+                        hit_term = next((ov for ov in seen_ep if ov in terminal_set), None)
+                        # 同场内已由 Q5 拦截；此处专抓跨场/跨集回退，避免重复报双条
+                        hit_same_scene = any(ov in terminal_set for ov in seen_sc)
+                        if hit_term and (not hit_same_scene) and pvs in initial_set:
+                            _block("Q10", "Q10_CROSS_SCENE_PROP_REGRESSION", "shot",
+                                   "镜 #%d（场 %d）道具「%s」跨场/跨集状态倒退：前序状态已为 %s，本镜非闪回却恢复为 %s" % (
+                                       sno, scno, pk, hit_term, pvs),
+                                   "保持不可逆道具战损/损毁状态连贯，或显式标记 is_flashback=true",
+                                   shot_no=sno, shot_id=sid, field="props_state")
+                if pvs:
+                    seen_ep.add(pvs)
+
+        costume_id = str(cont.get("costume_state_id") or "").strip()
+        if costume_id and scno > 0 and not bool(cont.get("costume_change_event")) and "Q10" not in overrides:
+            sc_cm = scene_costume_map.setdefault(scno, {})
+            subj_c = str(cont.get("speaker") or (sh_chars[0] if sh_chars else "")).strip()
+            if subj_c:
+                if subj_c in sc_cm and sc_cm[subj_c] != costume_id:
+                    _block("Q10", "Q10_COSTUME_DRIFT_IN_SCENE", "shot",
+                           "场 %d 镜 #%d 角色「%s」服装槽位从 %s 突变为 %s（无换装事件标记）" % (
+                               scno, sno, subj_c, sc_cm[subj_c], costume_id),
+                           "统一同场角色服装槽位，或显式标注 costume_change_event=true",
+                           shot_no=sno, shot_id=sid, field="costume_state_id")
+                sc_cm.setdefault(subj_c, costume_id)
+
     # Q7 集级音色碰撞预警（>=3 名不同角色撞用同一音色）
     voice_to_chars: Dict[str, List[str]] = {}
     for cname, cinfo in char_by_name.items():
@@ -444,6 +587,70 @@ def run_preflight_qc(
                "同集混入 %d 种互斥画风（%s），合成后将出现严重画风撕裂" % (len(episode_buckets), desc),
                "全集必须统一为同一画风锁后重生成冲突镜头")
 
+    # ---------- O6 Q8/Q10 集级节奏密度、开场静音、慢开场与平收左移拦截 ----------
+    if shot_list and not is_silent_art:
+        if dlg_shots_q8 > 0 and total_dur_q8 > 0.1:
+            dlg_ratio_q8 = dlg_dur_q8 / total_dur_q8
+            if dlg_ratio_q8 < float(PACING_GATE_THRESHOLDS["min_dialogue_ratio"]):
+                msg_r = "哑剧灌水拦截：有对白时长仅占 %.1f%%（%d/%d 镜），低于红线 %.0f%%（付费前左移拦截 R1）" % (
+                    dlg_ratio_q8 * 100.0, dlg_shots_q8, len(shot_list),
+                    float(PACING_GATE_THRESHOLDS["min_dialogue_ratio"]) * 100.0,
+                )
+                if enough_for_ep_block:
+                    _block("Q8", "Q8_LOW_DIALOGUE_DENSITY", "episode", msg_r,
+                           "精简冗余空镜并补齐对手戏短打对白，使有台词时长占比 ≥ 50%")
+                else:
+                    _warn("Q8", "Q8_LOW_DIALOGUE_DENSITY", "episode", msg_r,
+                          "建议提高对白镜头密度至 ≥ 50%")
+            open_lim = float(
+                PACING_GATE_THRESHOLDS["max_opening_mute_fast_hook_sec"]
+                if narrative_pacing == "fast_hook"
+                else PACING_GATE_THRESHOLDS["max_opening_mute_sec"]
+            )
+            if opening_mute_q8 > open_lim:
+                msg_o = "开场静音过长（%.1fs > %.1fs），违背黄金 3 秒钩子律（付费前左移拦截 R1）" % (opening_mute_q8, open_lim)
+                if enough_for_ep_block:
+                    _block("Q8", "Q8_OPENING_MUTE_TOO_LONG", "episode", msg_o,
+                           "把首句冲突台词提前至前 3 秒内，压缩开场纯空镜时长")
+                else:
+                    _warn("Q8", "Q8_OPENING_MUTE_TOO_LONG", "episode", msg_o,
+                          "建议将首句对白提前至前 3 秒内")
+            avg_dlg_q8 = sum(dlg_durs_q8) / float(len(dlg_durs_q8))
+            if avg_dlg_q8 > float(PACING_GATE_THRESHOLDS["max_avg_dialogue_shot_sec"]):
+                _warn("Q8", "Q8_AVG_DIALOGUE_TOO_SLOW", "episode",
+                      "对白镜平均时长偏长（%.2fs > %.1fs，对齐 R4），易导致节奏拖沓" % (
+                          avg_dlg_q8, float(PACING_GATE_THRESHOLDS["max_avg_dialogue_shot_sec"])),
+                      "拆短长对白镜，控制在 2.4–3.8s/镜")
+
+        # Q10 慢热开场与平淡收尾黑名单检测（共用 dialect / retention 词表）
+        from film.script import retention as _ret_q10
+        from film.suppliers import dialect as _dia_q10
+        first_sh = shot_list[0]
+        first_txt = "%s %s" % (str(first_sh.get("prompt") or ""), str(first_sh.get("dialogue") or ""))
+        first_ov = set(str(x).strip().upper() for x in ((first_sh.get("continuity") or {}).get("director_override_rules") or []))
+        hit_slow = next((w for w in _dia_q10.SLOW_OPENING_SLOP if w in first_txt), None)
+        if hit_slow and "Q10" not in first_ov:
+            msg_s = "开篇首镜命中慢热套话「%s」，违背黄金 3 秒强钩子原则" % hit_slow
+            if enough_for_ep_block:
+                _block("Q10", "Q10_SLOW_OPENING_CLICHE", "shot", msg_s,
+                       "删除铺垫独白/缓慢日出开场，首镜直接切入冲突或悬念瞬间",
+                       shot_no=int(first_sh.get("shot_no") or 1), shot_id=first_sh.get("id"))
+            else:
+                _warn("Q10", "Q10_SLOW_OPENING_CLICHE", "shot", msg_s, shot_no=int(first_sh.get("shot_no") or 1))
+
+        last_sh = shot_list[-1]
+        last_txt = "%s %s" % (str(last_sh.get("prompt") or ""), str(last_sh.get("dialogue") or ""))
+        last_ov = set(str(x).strip().upper() for x in ((last_sh.get("continuity") or {}).get("director_override_rules") or []))
+        hit_flat = next((w for w in _ret_q10._FLAT_ENDING_BLACKLIST if w in last_txt), None)
+        if hit_flat and "Q10" not in last_ov:
+            msg_f = "集尾终镜命中平淡收尾黑名单「%s」，缺失断章钩子将严重拉低下一集完播" % hit_flat
+            if enough_for_ep_block:
+                _block("Q10", "Q10_FLAT_ENDING_CLICHE", "shot", msg_f,
+                       "改写集尾为反转/质问/危机打断/身份炸弹等悬念卡点",
+                       shot_no=int(last_sh.get("shot_no") or len(shot_list)), shot_id=last_sh.get("id"))
+            else:
+                _warn("Q10", "Q10_FLAT_ENDING_CLICHE", "shot", msg_f, shot_no=int(last_sh.get("shot_no") or len(shot_list)))
+
     checks = [
         {"rule": "Q1", "name": "占位词与脏数据", "pass": rule_hits["Q1"] == 0, "issues": rule_hits["Q1"]},
         {"rule": "Q2", "name": "全剧唯一画风锁", "pass": rule_hits["Q2"] == 0, "issues": rule_hits["Q2"]},
@@ -452,6 +659,9 @@ def run_preflight_qc(
         {"rule": "Q5", "name": "时序状态机与防重复", "pass": rule_hits["Q5"] == 0, "issues": rule_hits["Q5"]},
         {"rule": "Q6", "name": "肖像风控前置脱敏", "pass": rule_hits["Q6"] == 0, "issues": rule_hits["Q6"]},
         {"rule": "Q7", "name": "音画表演合一", "pass": rule_hits["Q7"] == 0, "issues": rule_hits["Q7"]},
+        {"rule": "Q8", "name": "台词可说性与节奏密度", "pass": rule_hits["Q8"] == 0, "issues": rule_hits["Q8"]},
+        {"rule": "Q9", "name": "180°轴线与防静态站桩", "pass": rule_hits["Q9"] == 0, "issues": rule_hits["Q9"]},
+        {"rule": "Q10", "name": "钩子断章与跨场服化道连续性", "pass": rule_hits["Q10"] == 0, "issues": rule_hits["Q10"]},
     ]
     return {
         "ok": len(blockers) == 0,
