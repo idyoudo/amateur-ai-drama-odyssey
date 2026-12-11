@@ -1103,8 +1103,13 @@ def get_episode_progress(project_id: int, episode_no: int):
             int(j.episode_id or ((j.payload or {}).get("episode") if isinstance(j.payload, dict) else 0) or 1)
             for j in _active_ap_jobs
         })
-        from film.jobs import workflow as _wf_prog
-        wf_snapshot = _wf_prog.get_latest_episode_run_snapshot(s, project_id, ep, event_limit=20)
+        wf_snapshot = None
+        try:
+            from film.jobs import workflow as _wf_prog
+            with Session() as _s_wf:
+                wf_snapshot = _wf_prog.get_latest_episode_run_snapshot(_s_wf, project_id, ep, event_limit=20)
+        except Exception:  # noqa: BLE001
+            wf_snapshot = None
 
     scenes = list((sc.scenes if sc and isinstance(sc.scenes, list) else []) or [])
     st_meta = (sc.structure if sc and isinstance(sc.structure, dict) else {}) or {}
