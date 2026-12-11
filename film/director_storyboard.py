@@ -889,6 +889,105 @@ def _enforce_fast_hook_inserts(
     return out
 
 
+def apply_visual_subcut(
+    shots: List[Dict[str, Any]],
+    max_subcuts_per_scene: int = 2,
+    min_dialogue_chars: int = 16,
+    min_duration_sec: float = 3.6,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Wave 2 Visual Sub-Cut 快剪分镜引擎：压出红果/番茄 1.8–2.4s 顶流 ASL 节奏。
+
+    当单镜台词较长（≥16 汉字且 ≥3.6s）时，自动拆成「主说近景镜（~56%）+ 听者反应/细节特写 L-Cut 镜（~44%）」，
+    配合 Master EDL 的 L-Cut 音频延展，彻底消除 5–6 秒站桩说话的沉闷感，同时零增加额外配音成本。
+    """
+    out: List[Dict[str, Any]] = []
+    scene_cuts: Dict[int, int] = {}
+    total_subcuts = 0
+    for sh in (shots or []):
+        if not isinstance(sh, dict):
+            continue
+        cont = dict(sh.get("continuity") or {})
+        sno_sc = int(sh.get("scene_no") or 1)
+        dlg = str(sh.get("dialogue") or "").strip()
+        dur = float(sh.get("duration") or 0.0)
+        dlg_cjk = re.sub(r"[\s，。！？；：、,.!?;:…—\"'“”‘’（）()]+", "", dlg)
+        can_cut = (
+            len(dlg_cjk) >= int(min_dialogue_chars)
+            and dur >= float(min_duration_sec)
+            and scene_cuts.get(sno_sc, 0) < int(max_subcuts_per_scene)
+            and not bool(cont.get("is_hook"))
+            and not bool(cont.get("is_cliffhanger"))
+            and not bool(cont.get("is_insert_ecu"))
+            and not bool(cont.get("is_lcut_reaction"))
+            and not bool(cont.get("voice_over"))
+        )
+        if not can_cut:
+            out.append(sh)
+            continue
+
+        lead_dur = round(max(1.8, min(dur - 1.4, dur * 0.56)), 2)
+        react_dur = round(max(1.4, dur - lead_dur), 2)
+        lead_sh = dict(sh)
+        lead_cont = dict(cont)
+        lead_cont["subcut_role"] = "speaker_lead"
+        lead_cont["lcut_carry"] = True
+        lead_sh["duration"] = lead_dur
+        lead_sh["continuity"] = lead_cont
+        out.append(lead_sh)
+
+        # 选择听者角色（优先选同镜非说话人；无第二人时切手部/神情微特写）
+        speaker = str(cont.get("speaker") or "").strip()
+        chars = [str(c).strip() for c in (sh.get("characters") or []) if str(c).strip()]
+        listeners = [c for c in chars if c != speaker]
+        react_chars = listeners[:1] if listeners else chars[:1]
+        base_prompt = str(sh.get("prompt") or "")
+        if listeners:
+            react_prompt = (
+                "电影反打反应特写（L-Cut 藏嘴听者镜头）：%s神情骤然定格、眼神微震、嘴唇紧闭无说话动作，"
+                "前景带虚化过肩边缘，浅景深电影光影延续同场色温；严禁人物张嘴说话。"
+                % listeners[0]
+            )
+            react_size = "CU"
+            react_angle = "over_shoulder"
+        else:
+            react_prompt = (
+                "电影局部细节极特写（L-Cut 节奏切镜）：紧扣本场情绪节拍的手部动作/关键道具/眼神微特写，"
+                "不露正脸嘴部，浅景深延续同场光线色温（承接：%s）。"
+                % base_prompt[:48]
+            )
+            react_size = "ECU"
+            react_angle = "eye_level"
+
+        react_cont = {
+            k: v for k, v in cont.items()
+            if k not in ("is_hook", "is_cliffhanger", "is_insert_ecu", "speaker")
+        }
+        react_cont["is_lcut_reaction"] = True
+        react_cont["mouth_closed_listener"] = True
+        react_cont["subcut_role"] = "reaction_lcut"
+        react_cont["subcut_parent_shot_no"] = int(sh.get("shot_no") or len(out))
+        react_cont["speaker"] = ""
+        react_cont["pin_render_mode"] = "animatic_hybrid"
+        out.append({
+            "shot_no": 0,
+            "scene_no": sno_sc,
+            "size": react_size,
+            "angle": react_angle,
+            "move": "微推",
+            "duration": react_dur,
+            "characters": react_chars,
+            "dialogue": "",
+            "prompt": react_prompt,
+            "continuity": react_cont,
+        })
+        scene_cuts[sno_sc] = scene_cuts.get(sno_sc, 0) + 1
+        total_subcuts += 1
+
+    for i, sh in enumerate(out, start=1):
+        sh["shot_no"] = i
+    return out, total_subcuts
+
+
 def generate_continuous_storyboard(
     scenes: List[Dict[str, Any]],
     visual_constitution: Optional[Dict[str, Any]] = None,
@@ -976,8 +1075,10 @@ def generate_continuous_storyboard(
         if sc_shots:
             prev_scene_end = (sc_shots[-1].get("continuity") or {}).get("end_state") or prev_scene_end
 
+    visual_subcuts = 0
     if str(narrative_pacing or "").strip().lower() == "fast_hook":
         all_shots = _enforce_fast_hook_inserts(all_shots, props, preset, aspect=aspect)
+        all_shots, visual_subcuts = apply_visual_subcut(all_shots, max_subcuts_per_scene=2)
 
     # 同地点同时段调色锁（E2）：同一 (location_id, day_night) 非闪回镜头统一 grade_preset，消除切场 LUT 跳色
     loc_grade_lock: Dict[Tuple[str, str], str] = {}
@@ -998,6 +1099,7 @@ def generate_continuous_storyboard(
         "llm_scenes": llm_scenes,
         "total_scenes": len(scenes or []),
         "total_shots": len(all_shots),
+        "visual_subcuts": visual_subcuts,
         "usage": total_usage,
         "elapsed_ms": total_ms,
     }

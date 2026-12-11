@@ -386,6 +386,32 @@ def select_hybrid_video_shots(
     }
 
 
+def build_hybrid_composition_hint(shot: Dict[str, Any], is_animatic: bool = True) -> str:
+    """Wave 2 Plan-Before-Paint 混动前置藏嘴构图锁：
+    在关键帧生图之前，对已规划为 2.5D 静态动态漫的有台词镜头注入「过肩/背影/听者反应/手部道具特写」约束，
+    从第一性原理彻底根治「声音在说话、画面正面大脸却闭嘴不动」的腹语蜡像感（¥0 额外算力）。
+    """
+    if not is_animatic or not isinstance(shot, dict):
+        return ""
+    dlg = str(shot.get("dialogue") or "").strip()
+    if not dlg:
+        return ""
+    cont = shot.get("continuity") or {}
+    pr_txt = str(shot.get("prompt") or "")
+    is_vo = bool(cont.get("voice_over")) or any(k in dlg for k in ("画外音", "旁白", "内心独白", "（OS", "(OS"))
+    if is_vo or bool(cont.get("is_lcut_reaction")) or bool(cont.get("mouth_closed_listener")):
+        return ""
+    if any(k in pr_txt for k in ("背影", "侧背影", "背对镜头", "后脑", "藏嘴", "不露嘴", "听者反应")):
+        return ""
+    sz_u = str(shot.get("size") or "MCU").strip().upper()
+    if sz_u in ("WS", "LS", "EWS"):
+        return ""
+    return (
+        "【2.5D 动态漫藏嘴构图锁】本镜走 1080P 精修 2.5D 电影动态漫：优先采用过肩 OTS 侧背影、听者微表情反应、"
+        "或手部动作/关键道具局部特写构图，避免说话人正面大脸张嘴特写，人物唇部自然闭合，杜绝静态画面腹语感"
+    )
+
+
 def resolve_render_dimensions(raw_aspect: str, tier_id: Optional[str] = "") -> Dict[str, Any]:
     """按画幅与画质流水线档位返回最终合成宽高、CRF、preset 与锐化开关。"""
     tier = get_quality_tier(tier_id)

@@ -4,7 +4,7 @@
 > 开工在 [§2 任务登记](#2-任务登记) 新增/更新一行（编号 `M#-TNN`），完成在 [§4 变更记录](#4-变更记录) 回写。
 > 规则全文见 [AGENTS.md](../../AGENTS.md) 与 [.agents/rules/module-dev-record.md](../../.agents/rules/module-dev-record.md)。
 
-**更新日期**：2026-12-10
+**更新日期**：2026-12-11
 
 ## 1. 现行状态速览
 
@@ -29,6 +29,7 @@
 | M4-T07 | P0 工程硬伤根治（E2/E3）：内/外景打光解耦、同地调色锁、道具与 180° 视线连续性及 JSON 容错 | 已完成 | 2026-12-08 | [工程硬伤多路调研与选举决议](../plans/AADO-工程硬伤多路调研与选举决议.md) | `director_storyboard.py` 区分内/外景打光避免室内注入晴朗日光、同 `(location_id, day_night)` 锁死 `grade_preset`、注入 `signature_prop`/`props_state`/`eyeline`、`max_tokens=3200` + 坏 JSON 自动 1 次重试；`preflight_qc` 修复 `photoreal` 桶与单字误匹配 |
 | M4-T08 | V2.1 红果 `fast_hook` 导演节奏与无台词 ECU 道具极特写插入护栏 + 定景无牌匾字约束 | 已完成 | 2026-12-10 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard.py` 接通 `narrative_pacing` 与 `props`，`fast_hook` 压紧对白镜目标 ≤3600ms 并自动保底插入 ≥3 个 2s 静音 ECU 道具/物证极特写；`batch_locations` 严禁墙面牌匾文字防 S2 违规与跨镜乱字，新增 `/locations/recheck-qc` 刷新缓存 |
 | M4-T09 | V4.0 Wave 1B 关系型 180° 轴线机位契约、默认 AI 导演分镜与显式 L-Cut 放行 | 已完成 | 2026-12-10 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard.py` 新增 `assign_scene_relational_blocking` 按角色身份锁定 `screen_side`/`eyeline`/`ots_fg`（废除 `bi % 2`）、短剧 `fast_hook`/`warm_engaging` 禁第 1 镜静默 WS、复活 OTS 并消灭「关键证物道具」占位；`rewrite_episode_script` 默认开启 `use_director_llm=True` 并透传 `narrative_pacing`/`props`；`preflight_qc` 仅放行显式 L-Cut 闭口听者 |
+| M4-T10 | Wave 2 Visual Sub-Cut 快剪分镜、Plan-Before-Paint 藏嘴构图锁、跨场 3 路并发出图与导演翻页精修抽屉 | 已完成 | 2026-12-11 | [P1-实施计划](../plans/P1-实施计划.md) | `director_storyboard.py` 新增 `apply_visual_subcut` 自动拆长台词为「主说+听者 L-Cut 反应镜」压低 ASL；`pipeline_tiers.py`+`shots.py` 落地生图前藏嘴构图联动与跨场 3 路并发短事务落库；`media_storyboard.js` 升级连续翻页导演精修抽屉（`tools/verify_wave2_top_tier.py` 28/28） |
 
 ## 3. 专题文档索引
 
@@ -57,3 +58,4 @@
 | 2026-12-10 | Agent | 完成 M4-T08：`director_storyboard.py` 接入 `narrative_pacing` 与 `props`，为红果 `fast_hook` 压紧单镜台词 ≤16 字/目标 ≤3600ms（治 R4 超 4.3s）并自动插入 ≥3 个 2s 静音 `ECU` 道具极特写（打破双人舞台感且自然派给 Kling 4.0）；定景提示词严禁墙面汉字牌匾，新增 `POST /api/dramas/{id}/locations/recheck-qc` 刷新 `anchor_qc` 缓存 |
 | 2026-12-10 | Agent | V2.2 对标番茄漫剧 OTS 纵深与单口型根治：`director_storyboard.py` 对双人说话中近景强制过肩 `over_shoulder` 构图（前景虚化对手背影不露嘴、中景焦点与高光全给说话人正脸），从画面物理层根治双人并排导致视频模型张错嘴错位 |
 | 2026-12-10 | Agent | 完成 M4-T09（V4.0 Wave 1B）：落地关系型 180° 轴线机位契约（按角色身份恒定锁定 `screen_side`/`eyeline`/`ots_fg`，零跳轴）、修复确定性分镜漏传 `speaker`/`narrative_pacing`/`compact_i2v` 与短剧首镜静默 WS、清除字面「关键证物道具」幻觉、`rewrite_episode_script` 默认 `use_director_llm=True` 且 Props 提取前置、`preflight_qc` 为显式 L-Cut 闭口反应镜开白名单同时拦截意外错配（`tools/verify_v4_wave1b_wave2.py` 21/21） |
+| 2026-12-11 | Agent | 完成 M4-T10（Wave 2 顶流分镜与并发出图）：新增 `apply_visual_subcut`（≥16 字长镜自动拆主说+听者 L-Cut 反应镜压出 ≤2.5s 快剪 ASL）、`build_hybrid_composition_hint`（生图前对动态漫对白镜自动锁藏嘴构图）；`batch_shots` 重构为短事务快照+同场接力+跨场 3 路并发提速 3×；前端 `media_storyboard.js` 上线「← 上一镜 / 下一镜 →」连续翻页导演精修抽屉（`tools/verify_wave2_top_tier.py` 28/28） |

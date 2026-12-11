@@ -152,6 +152,11 @@ def init_rolling_memory(world_bible="", pinned_entities=None):
         "pinned_entities": pinned[:6],
         "entity_ledger": {n: {"status": "出场待定", "last_ep": 0} for n in pinned[:6]},
         "open_foreshadowing": [],
+        "story_state_graph": {
+            "entity_locations": {},
+            "prop_states": {},
+            "relations": [],
+        },
     }
 
 
@@ -267,6 +272,37 @@ def advance_rolling_memory(
             hooks.append({"ep": ep_no, "hook": txt})
     m["open_foreshadowing"] = hooks[-ROLLING_LIMITS["open_foreshadowing_max"]:]
 
+    # Wave 2 结构化 Story State Graph（O(1) 实体位置/道具状态/关系图，防 50+ 集吃设定）
+    ssg = dict(m.get("story_state_graph") or {})
+    ent_locs = dict(ssg.get("entity_locations") or {})
+    prop_states = dict(ssg.get("prop_states") or {})
+    rels = list(ssg.get("relations") or [])
+    if isinstance(ep_outline, dict):
+        for sc in (ep_outline.get("scenes") or []):
+            if not isinstance(sc, dict):
+                continue
+            sc_loc = str(sc.get("location") or sc.get("location_id") or "").strip()[:24]
+            sc_chars = [str(c).strip() for c in (sc.get("characters") or []) if str(c).strip() and str(c).strip() not in ("旁白", "画外音", "主角", "配角")]
+            for sp_t in (sc.get("dialogue_turns") or []):
+                sp_n = str((sp_t.get("speaker") if isinstance(sp_t, dict) else "") or "").strip()
+                if sp_n and sp_n not in ("旁白", "画外音", "主角", "配角") and sp_n not in sc_chars:
+                    sc_chars.append(sp_n)
+            if sc_loc:
+                for cn in sc_chars[:6]:
+                    ent_locs[cn] = {"location": sc_loc, "ep": ep_no}
+            if len(sc_chars) >= 2:
+                pair_key = "%s↔%s" % (sc_chars[0], sc_chars[1])
+                ev_rel = _clip(str(sc.get("conflict") or sc.get("event") or "同场交锋"), 22)
+                rels = [r for r in rels if r.get("pair") != pair_key]
+                rels.append({"pair": pair_key, "state": ev_rel, "ep": ep_no})
+    if len(ent_locs) > 16:
+        top_el = sorted(ent_locs.items(), key=lambda kv: (-int((kv[1] or {}).get("ep") or 0), kv[0]))[:16]
+        ent_locs = dict(top_el)
+    ssg["entity_locations"] = ent_locs
+    ssg["prop_states"] = dict(list(prop_states.items())[-12:])
+    ssg["relations"] = rels[-10:]
+    m["story_state_graph"] = ssg
+
     # 确保槽1也受限
     m["world_bible"] = _clip(m.get("world_bible") or "", ROLLING_LIMITS["world_bible_chars"])
     return m
@@ -298,6 +334,17 @@ def assemble_rolling_context(mem, active_entities=None):
     if hooks:
         hk_txt = "；".join("E%s:%s" % (h.get("ep", "?"), h.get("hook", "")) for h in hooks[-6:])
         parts.append("【待回收伏笔】" + _clip(hk_txt, 320))
+
+    ssg = mem.get("story_state_graph") or {}
+    if isinstance(ssg, dict):
+        el_map = ssg.get("entity_locations") or {}
+        if el_map:
+            el_txt = "；".join("%s@%s(E%s)" % (k, (v or {}).get("location", ""), (v or {}).get("ep", "?")) for k, v in list(el_map.items())[:8])
+            parts.append("【状态图·角色位置】" + _clip(el_txt, 240))
+        rel_list = ssg.get("relations") or []
+        if rel_list:
+            rl_txt = "；".join("%s:%s" % (r.get("pair", ""), r.get("state", "")) for r in rel_list[-4:])
+            parts.append("【状态图·关系动向】" + _clip(rl_txt, 220))
 
     out = "\n".join(parts)
     return _clip(out, ROLLING_LIMITS["total_prompt_chars_max"])

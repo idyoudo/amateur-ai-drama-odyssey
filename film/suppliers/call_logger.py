@@ -117,14 +117,20 @@ def call_context(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
+    item_id: Optional[int] = None,
     action: Optional[str] = None,
     default_action: Optional[str] = None,
     stage: Optional[str] = None,
+    label: Optional[str] = None,
+    inflight_hook: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     replace: bool = False,
 ):
-    """在当前协程/线程上下文内绑定项目/分集/镜头/动作标签（支持嵌套叠加）。
+    """在当前协程/线程上下文内绑定项目/分集/镜头/工作流运行与动作标签（支持嵌套叠加）。
 
     action 用于显式业务环节（高优先级）；default_action 用于路由/流水线级兜底（可被 VLM 门禁名覆盖）。
+    inflight_hook(phase, info) 用于向工作流监控器实时上报外部模型调用起止（全异常隔离）。
     """
     base = {} if replace else get_call_context()
     if project_id is not None:
@@ -139,17 +145,52 @@ def call_context(
         sid = _coerce_int(shot_id)
         if sid is not None:
             base["shot_id"] = sid
+    if run_id is not None:
+        rid = _coerce_int(run_id)
+        if rid is not None:
+            base["run_id"] = rid
+    if stage_key:
+        base["stage_key"] = str(stage_key).strip()[:32]
+    if item_id is not None:
+        iid = _coerce_int(item_id)
+        if iid is not None:
+            base["item_id"] = iid
     if action:
         base["action"] = str(action).strip()[:64]
     if default_action:
         base["default_action"] = str(default_action).strip()[:64]
     if stage:
         base["stage"] = str(stage).strip()[:32]
+    if label:
+        base["label"] = str(label).strip()[:96]
+    if inflight_hook is not None:
+        base["inflight_hook"] = inflight_hook
     token = _CALL_CTX.set(base)
     try:
         yield base
     finally:
         _CALL_CTX.reset(token)
+
+
+def _notify_inflight(phase: str, info: Dict[str, Any]) -> None:
+    """安全触发当前上下文绑定的活跃调用钩子（绝不抛出异常干扰业务）。"""
+    ctx = get_call_context()
+    hook = ctx.get("inflight_hook")
+    if not callable(hook):
+        return
+    try:
+        payload = dict(info)
+        if "run_id" not in payload and ctx.get("run_id") is not None:
+            payload["run_id"] = ctx.get("run_id")
+        if "stage_key" not in payload and ctx.get("stage_key"):
+            payload["stage_key"] = ctx.get("stage_key")
+        if "item_id" not in payload and ctx.get("item_id") is not None:
+            payload["item_id"] = ctx.get("item_id")
+        if "label" not in payload and ctx.get("label"):
+            payload["label"] = ctx.get("label")
+        hook(phase, payload)
+    except Exception as exc:  # noqa: BLE001
+        _warn_rate_limited("inflight_hook 异常已隔离：%s" % str(exc)[:160])
 
 
 def compute_call_date(dt_utc: _dt.datetime) -> str:
@@ -611,6 +652,9 @@ def _build_record(
         "project_id": ctx.get("project_id"),
         "episode_id": ctx.get("episode_id"),
         "shot_id": ctx.get("shot_id"),
+        "run_id": ctx.get("run_id"),
+        "stage_key": ctx.get("stage_key"),
+        "item_id": ctx.get("item_id"),
         "call_date": compute_call_date(started_at),
         "started_at": started_at,
         "ended_at": ended_at,
@@ -731,25 +775,95 @@ def instrument_adapter_class(cls, default_kind: str, async_query: bool = False):
 
     @functools.wraps(orig_submit)
     def _wrapped_submit(self, payload, *args, **kwargs):
-        if get_log_sink() is None:
+        ctx_now = get_call_context()
+        has_hook = callable(ctx_now.get("inflight_hook"))
+        has_sink = get_log_sink() is not None
+        if not has_sink and not has_hook:
             return orig_submit(self, payload, *args, **kwargs)
         kind = str(getattr(self, "kind", None) or default_kind)
         api_url = str(getattr(self, "api_url", "") or "")
         model = str(getattr(self, "model", "") or "")
         vendor = detect_vendor(api_url, model, type(self).__name__)
-        try:
-            req_sum = summarize_request(kind, "submit", payload)
-        except Exception:  # noqa: BLE001
+        call_action = str(ctx_now.get("action") or ctx_now.get("default_action") or ("%s_submit" % kind))[:64]
+        call_id = "%s:%d:%d" % (kind, threading.get_ident(), int(time.time() * 1000))
+        if has_sink:
+            try:
+                req_sum = summarize_request(kind, "submit", payload)
+            except Exception:  # noqa: BLE001
+                req_sum = {}
+        else:
             req_sum = {}
         started_at = _dt.datetime.utcnow()
+        started_epoch = round(time.time(), 2)
         t0 = time.monotonic()
+        if has_hook:
+            _notify_inflight("start", {
+                "call_id": call_id,
+                "kind": kind,
+                "action": call_action,
+                "vendor": vendor,
+                "model": model,
+                "started_at": started_epoch,
+            })
         try:
             res = orig_submit(self, payload, *args, **kwargs)
         except Exception as exc:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            st, h_st, e_code, e_msg, res_sum = summarize_exception(exc)
+            if has_hook:
+                _notify_inflight("end", {
+                    "call_id": call_id,
+                    "kind": kind,
+                    "action": call_action,
+                    "vendor": vendor,
+                    "model": model,
+                    "status": st,
+                    "duration_ms": dur_ms,
+                    "error_code": e_code,
+                    "error_message": e_msg,
+                })
+            if has_sink:
+                try:
+                    ended_at = _dt.datetime.utcnow()
+                    rec = _build_record(
+                        started_at=started_at,
+                        ended_at=ended_at,
+                        duration_ms=dur_ms,
+                        kind=kind,
+                        operation="submit",
+                        vendor=vendor,
+                        model=model,
+                        endpoint=api_url,
+                        status=st,
+                        http_status=h_st,
+                        provider_task_id=None,
+                        metrics={},
+                        error_code=e_code,
+                        error_message=e_msg,
+                        request_summary=req_sum,
+                        result_summary=res_sum,
+                    )
+                    emit_call_log(rec)
+                except Exception as log_exc:  # noqa: BLE001
+                    _warn_rate_limited("submit 异常日志构建失败已隔离：%s" % str(log_exc)[:160])
+            raise
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        st, tid, metrics, res_sum, e_code, e_msg = summarize_result(kind, "submit", res)
+        if has_hook:
+            _notify_inflight("end", {
+                "call_id": call_id,
+                "kind": kind,
+                "action": call_action,
+                "vendor": vendor,
+                "model": model,
+                "status": st,
+                "duration_ms": dur_ms,
+                "error_code": e_code,
+                "error_message": e_msg,
+            })
+        if has_sink:
             try:
                 ended_at = _dt.datetime.utcnow()
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                st, h_st, e_code, e_msg, res_sum = summarize_exception(exc)
                 rec = _build_record(
                     started_at=started_at,
                     ended_at=ended_at,
@@ -760,9 +874,9 @@ def instrument_adapter_class(cls, default_kind: str, async_query: bool = False):
                     model=model,
                     endpoint=api_url,
                     status=st,
-                    http_status=h_st,
-                    provider_task_id=None,
-                    metrics={},
+                    http_status=200,
+                    provider_task_id=tid,
+                    metrics=metrics,
                     error_code=e_code,
                     error_message=e_msg,
                     request_summary=req_sum,
@@ -770,33 +884,7 @@ def instrument_adapter_class(cls, default_kind: str, async_query: bool = False):
                 )
                 emit_call_log(rec)
             except Exception as log_exc:  # noqa: BLE001
-                _warn_rate_limited("submit 异常日志构建失败已隔离：%s" % str(log_exc)[:160])
-            raise
-        try:
-            ended_at = _dt.datetime.utcnow()
-            dur_ms = int((time.monotonic() - t0) * 1000)
-            st, tid, metrics, res_sum, e_code, e_msg = summarize_result(kind, "submit", res)
-            rec = _build_record(
-                started_at=started_at,
-                ended_at=ended_at,
-                duration_ms=dur_ms,
-                kind=kind,
-                operation="submit",
-                vendor=vendor,
-                model=model,
-                endpoint=api_url,
-                status=st,
-                http_status=200,
-                provider_task_id=tid,
-                metrics=metrics,
-                error_code=e_code,
-                error_message=e_msg,
-                request_summary=req_sum,
-                result_summary=res_sum,
-            )
-            emit_call_log(rec)
-        except Exception as log_exc:  # noqa: BLE001
-            _warn_rate_limited("submit 成功日志构建失败已隔离：%s" % str(log_exc)[:160])
+                _warn_rate_limited("submit 成功日志构建失败已隔离：%s" % str(log_exc)[:160])
         return res
 
     cls.submit = _wrapped_submit

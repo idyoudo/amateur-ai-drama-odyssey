@@ -2,9 +2,13 @@
 /* ---------- 独立大模型调用日志模块（侧栏一级入口 #/model-logs） ---------- */
 let _MLOG_INITIAL_PROJECT = "";
 let _MLOG_INITIAL_PROJECT_TITLE = "";
-function openStandaloneModelLogs(projectId, projectTitle) {
+let _MLOG_INITIAL_RUN_ID = "";
+let _MLOG_INITIAL_STAGE_KEY = "";
+function openStandaloneModelLogs(projectId, projectTitle, runId, stageKey) {
   _MLOG_INITIAL_PROJECT = projectId != null && projectId !== "" ? String(projectId) : "";
   _MLOG_INITIAL_PROJECT_TITLE = projectTitle ? String(projectTitle) : "";
+  _MLOG_INITIAL_RUN_ID = runId != null && runId !== "" ? String(runId) : "";
+  _MLOG_INITIAL_STAGE_KEY = stageKey ? String(stageKey) : "";
   go("model-logs");
 }
 async function viewModelLogs() {
@@ -23,10 +27,14 @@ async function viewModelLogs() {
   } catch (e) { initItems = []; initTotal = 0; }
   const initPid = _MLOG_INITIAL_PROJECT || "";
   const initTitle = _MLOG_INITIAL_PROJECT_TITLE || "";
+  const initRunId = _MLOG_INITIAL_RUN_ID || "";
+  const initStageKey = _MLOG_INITIAL_STAGE_KEY || "";
   _MLOG_INITIAL_PROJECT = "";
   _MLOG_INITIAL_PROJECT_TITLE = "";
+  _MLOG_INITIAL_RUN_ID = "";
+  _MLOG_INITIAL_STAGE_KEY = "";
   setMain({
-    title: "调用日志",
+    title: initRunId ? `调用日志 · 运行 #${initRunId}` : "调用日志",
     top: `<div class="right">
       <button class="btn ghost sm" onclick="loadModelLogsPanel('standalone_model_logs_panel',{preserveState:true})">${ico("refresh")} 刷新</button>
       <button class="btn sm" onclick="exportModelLogsCsv('standalone_model_logs_panel')">导出 CSV</button>
@@ -39,6 +47,8 @@ async function viewModelLogs() {
     projectsTotal: initTotal,
     initialProjectId: initPid,
     initialProjectTitle: initTitle,
+    initialRunId: initRunId,
+    initialStageKey: initStageKey,
     limit: 50,
   });
 }
@@ -240,6 +250,7 @@ function resetModelLogsFilter(targetId) {
     if (st.picker) { st.picker.q = ""; st.picker.offset = 0; st.picker.open = false; }
   }
   st.dateFrom = ""; st.dateTo = ""; st.kind = ""; st.status = ""; st.model = "";
+  st.runId = ""; st.stageKey = "";
   st.quickRange = "all"; st.offset = 0;
   _MLOG_STATE[targetId] = st;
   loadModelLogsPanel(targetId, { preserveState: true });
@@ -308,6 +319,8 @@ function _mlogQueryParams(targetId, extra) {
   if (st.kind) q.set("kind", st.kind);
   if (st.status) q.set("status", st.status);
   if (st.model) q.set("model", st.model);
+  if (st.runId) q.set("run_id", String(st.runId));
+  if (st.stageKey) q.set("stage_key", String(st.stageKey));
   if (extra) Object.entries(extra).forEach(([k, v]) => { if (v != null && v !== "") q.set(k, String(v)); });
   return q.toString();
 }
@@ -377,6 +390,8 @@ async function loadModelLogsPanel(targetId, opts) {
         loading: false, loadedOnce: initItems.length > 0, reqSeq: 0, timer: null,
       },
       dateFrom: "", dateTo: "", kind: "", status: "", model: "",
+      runId: String(opts.initialRunId || ""),
+      stageKey: String(opts.initialStageKey || ""),
       quickRange: "all", tab: "logs",
       offset: 0, limit: Number(opts.limit || 30),
       reqSeq: prevSeq,
@@ -779,7 +794,12 @@ async function renderCast() {
             <div class="k">反差与执念</div><div>${esc(per.flaw_contrast || "—")} · 执念：${esc(per.obsession || "—")}</div>
             <div class="k">说话风格</div><div>${esc(per.speech_style || "—")}</div>
             <div class="k">外貌锁定词</div><div>${esc(vis.appearance || "—")}</div>
-            <div class="k">服装与道具</div><div>${esc(vis.costume || "—")} · 道具：${esc(vis.signature_prop || "—")}</div>
+            <div class="k">服装与道具</div><div>${esc(vis.costume || "—")} · 道具：${esc(vis.signature_prop || "—")}
+              ${Array.isArray(c.costume_variants) && c.costume_variants.length
+                ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${c.costume_variants.map(cv => `<span class="pill" style="font-size:11px" title="${esc(cv.costume_desc || "")}">👗 ${esc(cv.label || cv.variant_id)}${cv.episodes ? " (" + esc(cv.episodes) + ")" : ""}</span>`).join("")}</div>`
+                : ""}
+              <div style="margin-top:6px"><button class="btn ghost sm" onclick="addCharCostumeVariant(${c.id}, this.dataset.name)" data-name="${esc(c.name)}">＋ 添加多季服装变体</button></div>
+            </div>
             <div class="k">画风基调</div><div>${esc(vis.art_style || "—")}</div>
           </div>
         </div>
@@ -873,6 +893,25 @@ function pickUploadAssetRef(assetType, assetId) {
     reader.readAsDataURL(file);
   };
   inp.click();
+}
+async function addCharCostumeVariant(charId, charName) {
+  if (!CUR || !CUR.id) return;
+  const label = window.prompt(`为角色「${charName}」新增服装变体名称（如：晚宴礼服 / 战损装 / 校服）：`, "");
+  if (!label || !label.trim()) return;
+  const desc = window.prompt(`填写「${label.trim()}」的视觉服装描述（颜色、款式、配饰，确保换装不换脸）：`, "");
+  if (!desc || !desc.trim()) return;
+  const eps = window.prompt("适用集数范围（可选，如 E05-E12）：", "") || "";
+  try {
+    await api(`/api/dramas/${CUR.id}/characters/${charId}/costumes`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: label.trim(), costume_desc: desc.trim(), episodes: eps.trim() }),
+    });
+    toast(`已为「${charName}」登记服装变体「${label.trim()}」`, "ok");
+    _apiCache.clear();
+    await renderCast();
+  } catch (e) {
+    toast("登记服装变体失败：" + (e.message || e), "bad");
+  }
 }
 async function genCharVoiceSample(charId, charName) {
   if (!CUR || !CUR.id) return;

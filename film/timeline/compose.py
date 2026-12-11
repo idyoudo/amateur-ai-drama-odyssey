@@ -856,6 +856,8 @@ def compose_episode_mp4(
     enable_film_grain=True,
     enable_jl_cuts=True,
     enable_kinetic_fx=True,
+    export_stems_dir=None,
+    clean_feed_path=None,
 ):
     """V4.5 商业混动无缝合成器：原生支持 I2V 真视频与 1080P 关键帧缓动动态漫同轨混剪，
     统一经解耦 EDL 四轨混音 + 情绪动态人声与空间混响 + 同场 CIE-Lab 校色/胶片颗粒 + J/L-Cut 交付。
@@ -1485,10 +1487,57 @@ def compose_episode_mp4(
         if pm.returncode != 0:
             raise RuntimeError("四轨混音封装失败：%s" % (pm.stderr or "")[:350])
 
+        # Wave 2 商业交付闭环：导出 4 轨独立 48kHz WAV Stems + Clean Feed 无字幕纯净母版（-c:v copy <0.3s）
+        exported_stems = {}
+        if export_stems_dir:
+            import shutil as _sh_st
+            os.makedirs(export_stems_dir, exist_ok=True)
+            stem_candidates = [
+                ("dialogue", dlg_full),
+                ("ambience", amb_full if enable_ambience else ""),
+                ("bgm", bgm_full if enable_bgm else ""),
+                ("sfx", sfx_full if (enable_sfx and sfx_count > 0) else ""),
+            ]
+            for skey, ssrc in stem_candidates:
+                if ssrc and os.path.isfile(ssrc) and os.path.getsize(ssrc) > 44:
+                    sdst = os.path.join(export_stems_dir, "%s.wav" % skey)
+                    try:
+                        _sh_st.copy2(ssrc, sdst)
+                        exported_stems[skey] = sdst
+                    except OSError:
+                        pass
+
+        exported_clean_feed = ""
+        if clean_feed_path:
+            if not esc_master_ass:
+                import shutil as _sh_cf
+                try:
+                    _sh_cf.copy2(out_path, clean_feed_path)
+                    exported_clean_feed = clean_feed_path
+                except OSError:
+                    pass
+            else:
+                try:
+                    cf_cmd = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", video_only, "-i", out_path,
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy", "-c:a", "copy",
+                        "-movflags", "+faststart", "-t", "%.4f" % mux_dur,
+                        clean_feed_path,
+                    ]
+                    pcf = subprocess.run(cf_cmd, capture_output=True, text=True, timeout=90)
+                    if pcf.returncode == 0 and os.path.isfile(clean_feed_path) and os.path.getsize(clean_feed_path) > 1024:
+                        exported_clean_feed = clean_feed_path
+                except Exception:  # noqa: BLE001
+                    pass
+
     out_info = _probe_media(out_path)
     return {
         "ok": True,
         "path": out_path,
+        "clean_feed_path": exported_clean_feed,
+        "stems": exported_stems,
         "clips": len(valid),
         "hybrid_i2v_clips": hybrid_i2v_clips,
         "hybrid_animatic_clips": hybrid_animatic_clips,

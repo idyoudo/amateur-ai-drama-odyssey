@@ -420,21 +420,80 @@ def export_production_kit(project_id: int, episode: int = 1):
         char_dump = [{
             "name": c.name, "voice_key": c.voice_key, "status": c.status,
             "portrait_url": (c.source_meta or {}).get("portrait_url") or "",
+            "costume_variants": (c.source_meta or {}).get("costume_variants") or [],
             "bible": (c.source_meta or {}).get("bible") or {},
         } for c in chars]
         zf.writestr("04-characters.json", json.dumps(char_dump, ensure_ascii=False, indent=2).encode("utf-8"))
 
-        # 5. 剪映/达芬奇导入说明
+        # 5. Wave 2 商业精修闭环：原生剪映专业版草稿 + FCPXML 1.9 + 4 轨独立 WAV Stems + Clean Feed 无字幕纯净母版
+        from film.delivery import jianying as jy_mod
+        sm_kit = p.source_meta or {}
+        comp_ep = (sm_kit.get("composed_episodes") or {}).get(str(int(episode))) or {}
+        ep_w = int(comp_ep.get("width") or 1080)
+        ep_h = int(comp_ep.get("height") or 1920)
+        ep_fps = int(comp_ep.get("fps") or 24)
+        stems_zip_map = {}
+        for skey, surl in (comp_ep.get("stems") or {}).items():
+            slp = media_cache.local_media_path(str(surl or ""))
+            if slp and os.path.isfile(slp):
+                zrel = "stems/%s.wav" % skey
+                zf.write(slp, zrel)
+                stems_zip_map[skey] = zrel
+        clean_feed_rel = ""
+        cf_lp = media_cache.local_media_path(str(comp_ep.get("clean_feed_url") or ""))
+        if cf_lp and os.path.isfile(cf_lp):
+            clean_feed_rel = "06-clean-feed-ep%02d.mp4" % episode
+            zf.write(cf_lp, clean_feed_rel)
+        jy_clips = []
+        seg_durs_k = comp_ep.get("segment_durations") or []
+        for idx_k, sh in enumerate(shots):
+            cont_k = sh.continuity or {}
+            d_k = float(seg_durs_k[idx_k]) if idx_k < len(seg_durs_k) else float(sh.duration or 3.0)
+            v_rel = ("media/shot_%03d.mp4" % int(sh.shot_no or (idx_k + 1))) if cont_k.get("video_url") else ("media/shot_%03d.png" % int(sh.shot_no or (idx_k + 1)))
+            jy_clips.append({
+                "shot_no": int(sh.shot_no or (idx_k + 1)),
+                "scene_no": int(sh.scene_no or 1),
+                "duration": d_k,
+                "rel_path": v_rel,
+            })
+        sub_cues_k = []
+        t_sub = 0.0
+        for idx_k, sh in enumerate(shots):
+            d_k = float(seg_durs_k[idx_k]) if idx_k < len(seg_durs_k) else float(sh.duration or 3.0)
+            dl_k = (sh.dialogue or "").strip()
+            if dl_k:
+                sub_cues_k.append({"start": round(t_sub, 3), "end": round(t_sub + d_k, 3), "text": dl_k})
+            t_sub += d_k
+        jy_draft = jy_mod.build_jianying_draft(
+            project_title=p.title or ("Drama%d" % project_id),
+            episode_no=episode,
+            width=ep_w, height=ep_h, fps=ep_fps,
+            clips=jy_clips,
+            subtitle_cues=sub_cues_k,
+            stems_map=stems_zip_map,
+            clean_feed_relpath=clean_feed_rel,
+        )
+        zf.writestr("jianying_draft/draft_content.json", json.dumps(jy_draft["draft_content"], ensure_ascii=False, indent=2).encode("utf-8"))
+        zf.writestr("jianying_draft/draft_meta_info.json", json.dumps(jy_draft["draft_meta_info"], ensure_ascii=False, indent=2).encode("utf-8"))
+        fcpxml_str = jy_mod.build_fcpxml(
+            project_title=p.title or ("Drama%d" % project_id),
+            episode_no=episode,
+            width=ep_w, height=ep_h, fps=ep_fps,
+            clips=jy_clips,
+            subtitle_cues=sub_cues_k,
+        )
+        zf.writestr("05-timeline-ep%02d.fcpxml" % episode, fcpxml_str.encode("utf-8"))
+
+        # 6. 剪映/达芬奇导入说明
         readme = (
-            "AADO 剪辑素材包 · 《%s》 第 %d 集\n"
-            "====================================\n"
-            "1. 01-script-ep%02d.md：本集剧本结构与场次冲突表。\n"
-            "2. 02-storyboard-ep%02d.csv：逐镜景别、运镜、提示词与已生成的关键帧/视频/配音下载链接。\n"
-            "   注意：阿里云百炼 OSS 签名链接有效期约 24 小时，建议导出后立即批量下载到本地工程文件夹。\n"
-            "3. 03-subtitles-ep%02d.srt：可直接拖入剪映「字幕 → 导入字幕」自动对齐时间轴。\n"
-            "4. 04-characters.json：角色圣经与定妆参考图链接，用于跨集保持一致性。\n"
-            "5. 剪辑建议：掐掉 AI 视频头尾 0.3–0.5s 僵直帧，垫入剪映商用免版权 BGM 与动作音效，上传平台勾选 AI 辅助生成标识。\n"
-        ) % (p.title, episode, episode, episode, episode)
+            "AADO 商业级精修素材包（AI 80 分预制 → 剪映 15 分钟出 95 分）· 《%s》 第 %d 集\n"
+            "========================================================================\n"
+            "1. jianying_draft/draft_content.json & draft_meta_info.json：剪映专业版原生草稿工程（微秒级时间轴 + 4 轨音频 + 字幕轨）。\n"
+            "2. 05-timeline-ep%02d.fcpxml：DaVinci Resolve / Premiere Pro / Final Cut Pro 通用标准时间线。\n"
+            "3. 06-clean-feed-ep%02d.mp4（已合成时自动内嵌）：无硬烧字幕的纯净画面母版，方便国内精修花字或 ReelShort 出海多语配音。\n"
+            "4. stems/{dialogue,ambience,bgm,sfx}.wav（已合成时自动内嵌）：48kHz 4 轨独立分轨母带，可单独调节人声/底噪/BGM/SFX 电平。\n"
+            "5. 01-script / 02-storyboard.csv / 03-subtitles.srt / 04-characters.json：全套结构化剧本、镜头表、字幕与角色服装圣经。\n"
+        ) % (p.title, episode, episode, episode)
         zf.writestr("README-剪映导入指南.txt", readme.encode("utf-8"))
 
     fname = "aado-ep%02d-kit.zip" % episode
@@ -544,8 +603,12 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
         raise HTTPException(status_code=422, detail="第 %d 集还没有已生成的本地镜头视频或关键帧，请先生成分镜画面后再合成。" % episode_no)
 
     import tempfile as _tf, datetime as _dt
+    stems_urls = {}
+    clean_feed_url = ""
     with _tf.TemporaryDirectory(prefix="aado_ep_out_") as out_dir:
         tmp_mp4 = os.path.join(out_dir, "drama%d_ep%02d.mp4" % (project_id, episode_no))
+        tmp_clean = os.path.join(out_dir, "drama%d_ep%02d_clean.mp4" % (project_id, episode_no))
+        tmp_stems_dir = os.path.join(out_dir, "stems")
         try:
             res = m9comp.compose_episode_mp4(
                 clips, tmp_mp4,
@@ -562,10 +625,17 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
                 crf=aspec_ep["crf"],
                 preset=aspec_ep["preset"],
                 enable_unsharp=aspec_ep["unsharp"],
+                export_stems_dir=tmp_stems_dir,
+                clean_feed_path=tmp_clean,
             )
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=500, detail="单集成片合成失败：%s" % e)
         ep_url = media_cache.persist_local_media(tmp_mp4, kind="episode", default_ext=".mp4")
+        if res.get("clean_feed_path") and os.path.isfile(res["clean_feed_path"]):
+            clean_feed_url = media_cache.persist_local_media(res["clean_feed_path"], kind="episode", default_ext=".mp4")
+        for _sk, _sp in (res.get("stems") or {}).items():
+            if _sp and os.path.isfile(_sp):
+                stems_urls[_sk] = media_cache.persist_local_media(_sp, kind="audio", default_ext=".wav")
 
     # 门禁 3（0 费用黑盒验收）：成片合成后自动从磁盘读取最终 MP4 实测 M1/M3/R1/R2
     from film.qc import release_gate as _rg_ep
@@ -604,6 +674,8 @@ def compose_episode_video(project_id: int, episode_no: int, body: dict = None):
     meta = {
         "episode": int(episode_no),
         "url": ep_url,
+        "clean_feed_url": clean_feed_url,
+        "stems": stems_urls,
         "clips": res["clips"],
         "hybrid_i2v_clips": int(res.get("hybrid_i2v_clips") or 0),
         "hybrid_animatic_clips": int(res.get("hybrid_animatic_clips") or 0),
@@ -1031,6 +1103,8 @@ def get_episode_progress(project_id: int, episode_no: int):
             int(j.episode_id or ((j.payload or {}).get("episode") if isinstance(j.payload, dict) else 0) or 1)
             for j in _active_ap_jobs
         })
+        from film.jobs import workflow as _wf_prog
+        wf_snapshot = _wf_prog.get_latest_episode_run_snapshot(s, project_id, ep, event_limit=20)
 
     scenes = list((sc.scenes if sc and isinstance(sc.scenes, list) else []) or [])
     st_meta = (sc.structure if sc and isinstance(sc.structure, dict) else {}) or {}
@@ -1142,7 +1216,7 @@ def get_episode_progress(project_id: int, episode_no: int):
     if vid_missing:
         v_notes.append("%d 镜待生" % len(vid_missing))
     if cov_mode == "none_animatic":
-        vid_label = "5. 动态漫运镜（¥0）"
+        vid_label = "6. 动态漫运镜（¥0）"
         if total_shots == 0:
             vid_detail = "0/0 镜（待生成关键帧后自动推拉运镜）"
         else:
@@ -1150,13 +1224,13 @@ def get_episode_progress(project_id: int, episode_no: int):
                 vid_done, total_shots, (" · 缺 %d 镜关键帧" % len(vid_missing)) if vid_missing else ""
             )
     elif cov_mode == "hybrid_hero":
-        vid_label = "5. 混动视频渲染"
+        vid_label = "6. 混动视频渲染"
         vid_detail = "真视频 %d + 动态漫 %d（%d/%d 镜）%s" % (
             real_vid_done, hybrid_anim_ready, vid_done, total_shots,
             (" · " + " / ".join(v_notes)) if v_notes else "",
         )
     else:
-        vid_label = "5. 动态视频"
+        vid_label = "6. 动态视频"
         vid_detail = "%d/%d 镜成片%s" % (vid_done, total_shots, (" · " + " / ".join(v_notes)) if v_notes else "")
 
     # 5. 台词配音（仅统计有台词的镜头）
@@ -1213,8 +1287,40 @@ def get_episode_progress(project_id: int, episode_no: int):
         comp_pct = 0
         comp_detail = "待合成完整 MP4 成片"
 
+    # 3. 显式一等阶段「资产锚定」（角色定妆 + 场景母图 + 核心道具/生物，不再藏在分镜步骤后面）
+    _locs_p = [x for x in ((p.source_meta or {}).get("locations") or []) if isinstance(x, dict)]
+    _props_p = [x for x in ((p.source_meta or {}).get("props") or []) if isinstance(x, dict)]
+    locs_total = len(_locs_p)
+    locs_locked = sum(1 for x in _locs_p if media_cache.is_media_url(x.get("image_key")))
+    props_total = len(_props_p)
+    props_locked = sum(1 for x in _props_p if media_cache.is_media_url(x.get("image_key")))
+    assets_total = chars_total + locs_total + props_total
+    assets_done = chars_locked + locs_locked + props_locked
+    if assets_total > 0:
+        assets_pct = int(round(assets_done / float(assets_total) * 100))
+        assets_status = "done" if assets_done >= assets_total else ("in_progress" if assets_done > 0 else "pending")
+        assets_detail = "角色 %d/%d · 场景 %d/%d · 道具 %d/%d" % (
+            chars_locked, chars_total, locs_locked, locs_total, props_locked, props_total,
+        )
+    elif kf_status == "done":
+        assets_pct = 100
+        assets_status = "done"
+        assets_detail = "下游关键帧已全部就绪"
+    else:
+        assets_pct = 0
+        assets_status = "pending"
+        assets_detail = "待锁定角色定妆、场景与道具锚点"
+
+    # 按画质档位动态计算 7 阶段权重（零视频费档不再被 30% 假视频权重卡死在 25%）
+    _dyn_w = _wf_prog.compute_dynamic_stage_weights(cov_mode)
     overall_pct = int(round(
-        script_pct * 0.15 + sb_pct * 0.10 + kf_pct * 0.20 + vid_pct * 0.30 + voice_pct * 0.15 + comp_pct * 0.10
+        script_pct * _dyn_w["script"]
+        + sb_pct * _dyn_w["storyboard"]
+        + assets_pct * _dyn_w["assets"]
+        + kf_pct * _dyn_w["keyframes"]
+        + voice_pct * _dyn_w["voice"]
+        + vid_pct * _dyn_w["video"]
+        + comp_pct * _dyn_w["compose"]
     ))
 
     def _fmt_nos(arr, lim=8):
@@ -1286,21 +1392,34 @@ def get_episode_progress(project_id: int, episode_no: int):
     steps = [
         {"key": "script", "label": "1. 剧本", "status": script_status, "done": len(scenes), "total": max(1, len(scenes)), "pct": script_pct, "detail": script_detail, "stage": "M2 剧本"},
         {"key": "storyboard", "label": "2. 连续分镜", "status": sb_status, "done": total_shots, "total": max(1, total_shots), "pct": sb_pct, "detail": sb_detail, "stage": "M4 分镜"},
-        {"key": "keyframes", "label": "3. 关键帧", "status": kf_status, "done": kf_done, "total": total_shots, "pct": kf_pct, "detail": kf_detail, "missing_shots": kf_missing, "stage": "M4 分镜"},
-        {"key": "voice", "label": "4. 台词配音", "status": voice_status, "done": dlg_done, "total": dlg_total, "pct": voice_pct, "detail": voice_detail, "missing_shots": dlg_missing, "stage": "M5 摄影"},
+        {"key": "assets", "label": "3. 资产锚定", "status": assets_status, "done": assets_done, "total": max(1, assets_total), "pct": assets_pct, "detail": assets_detail, "chars_locked": chars_locked, "chars_total": chars_total, "locs_locked": locs_locked, "locs_total": locs_total, "props_locked": props_locked, "props_total": props_total, "stage": "M3 选角"},
+        {"key": "keyframes", "label": "4. 关键帧", "status": kf_status, "done": kf_done, "total": total_shots, "pct": kf_pct, "detail": kf_detail, "missing_shots": kf_missing, "stage": "M4 分镜"},
+        {"key": "voice", "label": "5. 台词配音", "status": voice_status, "done": dlg_done, "total": dlg_total, "pct": voice_pct, "detail": voice_detail, "missing_shots": dlg_missing, "stage": "M5 摄影"},
         {"key": "video", "label": vid_label, "status": vid_status, "done": vid_done, "total": total_shots, "pct": vid_pct, "detail": vid_detail, "missing_shots": vid_missing, "running_shots": vid_running, "failed_shots": vid_failed, "real_vid_done": real_vid_done, "hybrid_anim_ready": hybrid_anim_ready, "stage": "M5 摄影"},
-        {"key": "compose", "label": "6. 整集成片", "status": comp_status, "done": comp_clips if has_comp else 0, "total": total_shots, "pct": comp_pct, "detail": comp_detail, "composed_url": comp.get("url") or "", "composed_at": comp.get("composed_at") or "", "duration_sec": comp_dur, "stale": comp_stale, "stage": "M5 摄影"},
+        {"key": "compose", "label": "7. 整集成片", "status": comp_status, "done": comp_clips if has_comp else 0, "total": total_shots, "pct": comp_pct, "detail": comp_detail, "composed_url": comp.get("url") or "", "composed_at": comp.get("composed_at") or "", "duration_sec": comp_dur, "stale": comp_stale, "stage": "M5 摄影"},
     ]
 
-    # 运行中将后台当前执行步骤实时映射到 6 步进度条，避免全灰「待完成」误导
+    # 融合工作流实时阶段耗时与子进度（若有活跃或最近 Run）
+    _wf_stage_map = {
+        st["stage_key"]: st
+        for st in ((wf_snapshot or {}).get("stages") or [])
+        if isinstance(st, dict) and st.get("stage_key")
+    }
+    for _st in steps:
+        _wst = _wf_stage_map.get(_st["key"])
+        if _wst:
+            _st["duration_ms"] = int(_wst.get("duration_ms") or 0)
+            _st["wf_status"] = _wst.get("status") or ""
+
+    # 运行中将后台当前执行步骤实时映射到 7 步进度条（资产定妆/场景/道具显式归口到 3. 资产锚定）
     _ap_step_map = {
         "script": "script",
-        "casting": "storyboard",
-        "locations": "storyboard",
-        "props": "storyboard",
+        "casting": "assets",
+        "locations": "assets",
+        "props": "assets",
         "keyframes": "keyframes",
         "voice": "voice",
-        "animatic": "video",
+        "animatic": "compose",
         "video": "video",
         "video_qc": "video",
         "compose": "compose",
@@ -1314,8 +1433,10 @@ def get_episode_progress(project_id: int, episode_no: int):
                 _st["active"] = True
                 if _st["status"] == "pending":
                     _st["status"] = "in_progress"
-                    if _ap_msg:
-                        _st["detail"] = _ap_msg[:44]
+                if _ap_msg:
+                    _st["live_detail"] = _ap_msg[:64]
+                    if _st["status"] in ("pending", "in_progress"):
+                        _st["detail"] = _ap_msg[:56]
                 break
 
     # 严格优先级 6 态状态机（running > blocked > failed > paused_gate1 > paused_gate2 > stale > complete > idle）
@@ -1389,6 +1510,7 @@ def get_episode_progress(project_id: int, episode_no: int):
         "pending_count": len(pending_todos),
         "next_action": next_action,
         "auto_produce": ap_state,
+        "workflow": wf_snapshot,
     }
 
 

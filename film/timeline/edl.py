@@ -268,10 +268,11 @@ def format_commercial_ass_event(start_sec, end_sec, text, emotion_tier="calm", i
     )
 
 
-def build_eased_animatic_motion_filter(move, width, height, n_frames, fps=24, impact_shake=False):
-    """V4.0 缓动曲线动态漫（Animatic）运镜滤镜：余弦 Ease-In-Out 替代机械匀速 + 可选冲突震屏。
-
-    保持 1.25× 超采样与单帧直入 zoompan（无冗余 -loop 1），兼顾流畅丝滑与高速渲染。
+def build_eased_animatic_motion_filter(move, width, height, n_frames, fps=24, impact_shake=False, cinematic_25d=True):
+    """V4.0/Wave 2 2.5D 电影级缓动动态漫（Animatic）运镜滤镜：
+    - 余弦 Ease-In-Out 电影阻尼曲线替代机械匀速；
+    - 手持呼吸微漂移（organic handheld micro-drift）打破静帧 PPT 僵硬感；
+    - 可选 2.5D 电影边缘景深暗角（vignette）强化主体立体层次，0 GPU 依赖。
     """
     w = max(2, int(width) - (int(width) % 2))
     h = max(2, int(height) - (int(height) % 2))
@@ -287,8 +288,11 @@ def build_eased_animatic_motion_filter(move, width, height, n_frames, fps=24, im
     ) % (sw, sh, sw, sh)
     # 余弦平滑缓动进度 p(on) = 0.5*(1 - cos(PI*on/denom))，起步与落幅均具电影阻尼感
     ease = "(0.5*(1-cos(PI*on/%d)))" % denom
-    shake_x = "+if(lt(on,10),sin(on*2.7)*14*(1-on/10),0)" if impact_shake else ""
-    shake_y = "+if(lt(on,10),cos(on*3.3)*10*(1-on/10),0)" if impact_shake else ""
+    # Wave 2 有机手持呼吸微漂移（~2.5px 缓慢起伏，模拟真实电影摄影机呼吸感）
+    drift_x = "+sin(on*0.16)*2.5" if cinematic_25d else ""
+    drift_y = "+cos(on*0.13)*2.0" if cinematic_25d else ""
+    shake_x = ("+if(lt(on,10),sin(on*2.7)*14*(1-on/10),0)" if impact_shake else "") + drift_x
+    shake_y = ("+if(lt(on,10),cos(on*3.3)*10*(1-on/10),0)" if impact_shake else "") + drift_y
     # 竖屏 9:16 聚焦上三分之一眼线（0.35），横屏聚焦中轴（0.50），避免推镜把演员额头/发顶裁出画外
     y_anchor = "ih*0.35-(ih/zoom*0.35)" if h > w else "ih/2-(ih/zoom/2)"
     if any(k in mv for k in ("急推", "punch")):
@@ -310,5 +314,6 @@ def build_eased_animatic_motion_filter(move, width, height, n_frames, fps=24, im
     elif any(k in mv for k in ("下移", "俯", "tilt_down")):
         zp = "zoompan=z='1.09':x='iw/2-(iw/zoom/2)%s':y='(ih-ih/zoom)*%s%s':d=%d:s=%dx%d:fps=%d" % (shake_x, ease, shake_y, nf, w, h, fps_i)
     else:
-        zp = "zoompan=z='1+0.04*%s':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
-    return "%s,%s,setsar=1,format=yuv420p" % (pre, zp)
+        zp = "zoompan=z='1+0.045*%s':x='iw/2-(iw/zoom/2)%s':y='%s%s':d=%d:s=%dx%d:fps=%d" % (ease, shake_x, y_anchor, shake_y, nf, w, h, fps_i)
+    post = ",vignette=angle=PI/5.2" if cinematic_25d else ""
+    return "%s,%s%s,setsar=1,format=yuv420p" % (pre, zp, post)

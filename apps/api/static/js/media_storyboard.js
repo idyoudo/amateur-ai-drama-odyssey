@@ -569,6 +569,7 @@ async function renderStoryboard() {
         <button class="btn ghost sm" onclick="sbSelect('all')">全选</button>
         <button class="btn ghost sm" onclick="sbSelect('none')">取消</button>
         <button class="btn ghost sm" onclick="sbSelect('pending')">选未生成</button>
+        <a class="btn ghost sm" href="/api/dramas/${CUR.id}/production-kit.zip?episode=${CUR_EP}" target="_blank">📦 导出剪映草稿+4轨分轨</a>
         <button class="btn sm" data-ep-write-lock="1" onclick="sbBatch()">${ico("sparkle")} 批量生成所选</button>
       </div>
     </div>
@@ -733,13 +734,20 @@ async function genShots() {
   );
 }
 
-/* 镜头详情弹窗：导演单镜工作台（编辑参数 + 关键帧抽卡 + 图生视频 + 台词配音） */
+/* 镜头详情弹窗：Wave 2 导演连续翻页精修抽屉（上一镜/下一镜连续翻页 + 模式切换 + 关键帧抽卡 + 图生视频 + 配音） */
 async function sbOpen(shotId, shotNo) {
+  closeModal();
   const shots = await api("/api/dramas/" + CUR.id + "/shots?episode=" + CUR_EP);
-  const sh = shots.find(x => String(x.id) === String(shotId));
+  SB_SHOTS = Array.isArray(shots) ? shots : [];
+  const curIdx = SB_SHOTS.findIndex(x => String(x.id) === String(shotId));
+  const sh = curIdx >= 0 ? SB_SHOTS[curIdx] : null;
   if (!sh) return;
+  const prevSh = curIdx > 0 ? SB_SHOTS[curIdx - 1] : null;
+  const nextSh = (curIdx >= 0 && curIdx < SB_SHOTS.length - 1) ? SB_SHOTS[curIdx + 1] : null;
   const cands = await api("/api/shots/" + shotId + "/candidates");
   const cont = sh.continuity || {};
+  const curPin = cont.pin_render_mode || "";
+  const curPlanMode = cont.planned_render_mode || cont.render_mode || sh.planned_render_mode || "i2v";
   const vUrl = cont.video_url || "";
   const vIsUrl = isMediaUrl(vUrl);
   const vSt = cont.video_status || "未生成";
@@ -747,10 +755,27 @@ async function sbOpen(shotId, shotNo) {
   const aIsUrl = isMediaUrl(aUrl);
   const modal = document.createElement("div");
   modal.className = "modal"; modal.id = "sbmodal";
-  modal.innerHTML = `<div class="box" style="max-width:780px">
-    <div class="mhead"><h2>导演单镜台 · 镜 ${sh.shot_no} · 场 ${sh.scene_no}</h2>
-      <button class="btn ghost sm" onclick="closeModal()">关闭</button></div>
+  modal.innerHTML = `<div class="box" style="max-width:820px">
+    <div class="mhead" style="gap:8px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h2>导演精修抽屉 · 镜 ${sh.shot_no} / ${SB_SHOTS.length} · 场 ${sh.scene_no}</h2>
+        <span class="pill ${curPlanMode === "animatic_hybrid" ? "acc" : "gold"}" style="font-size:var(--fs-micro)">${curPlanMode === "animatic_hybrid" ? "2.5D 动态漫" : "真视频 I2V"}${curPin ? " · 已钉选" : ""}</span>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="btn ghost sm" ${prevSh ? `onclick="sbOpen('${prevSh.id}', ${prevSh.shot_no})"` : "disabled"}>← 上一镜</button>
+        <button class="btn ghost sm" ${nextSh ? `onclick="sbOpen('${nextSh.id}', ${nextSh.shot_no})"` : "disabled"}>下一镜 →</button>
+        <button class="btn ghost sm" onclick="closeModal()">关闭</button>
+      </div>
+    </div>
     <div class="mbody">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;margin-bottom:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-2)">
+        <span class="muted" style="font-size:var(--fs-sm)">商业混动单镜渲染模式：${cont.mouth_hidden_planned ? "<b>已启用藏嘴构图锁</b>" : "按策略自动分配"}</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn ${curPin === "i2v" ? "" : "ghost"} sm" onclick="pinShotModeFromDrawer('${shotId}','i2v',${sh.shot_no})">⚡ 锁定真视频</button>
+          <button class="btn ${curPin === "animatic_hybrid" ? "" : "ghost"} sm" onclick="pinShotModeFromDrawer('${shotId}','animatic_hybrid',${sh.shot_no})">🎬 锁定2.5D动态漫</button>
+          ${curPin ? `<button class="btn ghost sm" onclick="pinShotModeFromDrawer('${shotId}','auto',${sh.shot_no})">恢复自动</button>` : ""}
+        </div>
+      </div>
       <div class="prov-form-grid" style="margin-bottom:10px">
         <label class="fld"><small>景别（画面远近）</small><select id="sh_size">${[["WS","WS 全景"],["LS","LS 远景"],["MLS","MLS 中远景"],["MS","MS 中景"],["MCU","MCU 中近景"],["CU","CU 特写"],["ECU","ECU 大特写"]].map(([v,l]) => `<option value="${v}"${v===sh.size?" selected":""}>${l}</option>`).join("")}</select></label>
         <label class="fld"><small>拍摄角度</small><select id="sh_angle">${[["eye_level","平视 (eye_level)"],["low","仰拍 (low)"],["high","俯拍 (high)"],["over_shoulder","过肩 (over_shoulder)"],["dutch","倾斜 (dutch)"]].map(([v,l]) => `<option value="${v}"${v===sh.angle?" selected":""}>${l}</option>`).join("")}</select></label>
@@ -804,6 +829,17 @@ async function sbOpen(shotId, shotNo) {
   document.body.appendChild(modal);
 }
 function closeModal() { $$(".modal").forEach(m => m.remove()); }
+async function pinShotModeFromDrawer(shotId, mode, shotNo) {
+  try {
+    await api(`/api/shots/${shotId}/render-mode`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ render_mode: mode }),
+    });
+    toast(mode === "auto" ? "已恢复混动自动分配" : (mode === "i2v" ? "已钉选为真视频 I2V" : "已钉选为 2.5D 动态漫"), "ok");
+    await sbOpen(shotId, shotNo);
+    refreshShotView();
+  } catch (e) { toast("切换渲染模式失败：" + (e.message || e), "bad"); }
+}
 function refreshShotView() {
   if (CUR.stage === "M5 摄影") return renderMediaGallery();
   return renderStoryboard();
