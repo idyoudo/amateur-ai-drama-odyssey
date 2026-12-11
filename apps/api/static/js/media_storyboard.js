@@ -43,7 +43,13 @@ async function renderMediaGallery() {
   });
   if (EP_PLAYER.idx >= EP_PLAYER.shots.length) EP_PLAYER.idx = 0;
 
-  const composedEp = ((CUR && CUR.source_meta && CUR.source_meta.composed_episodes) || {})[String(CUR_EP)] || null;
+  const _smM5 = (CUR && CUR.source_meta) || {};
+  const _rawCompEp = (_smM5.composed_episodes || {})[String(CUR_EP)] || null;
+  const _rawAnimEp = (_smM5.animatic_episodes || {})[String(CUR_EP)] || null;
+  const composedEp = (_rawCompEp && isMediaUrl(_rawCompEp.url))
+    ? _rawCompEp
+    : ((_rawAnimEp && isMediaUrl(_rawAnimEp.url)) ? _rawAnimEp : null);
+  const isAnimaticComposed = Boolean(composedEp && composedEp === _rawAnimEp);
   const hasComposed = Boolean(composedEp && isMediaUrl(composedEp.url));
   const compW = Number((composedEp && composedEp.width) || 720);
   const compH = Number((composedEp && composedEp.height) || 1280);
@@ -84,7 +90,7 @@ async function renderMediaGallery() {
     ? `<div class="card" id="ep_composed_card" style="margin-bottom:18px;padding:18px;border-color:var(--ok);background:linear-gradient(135deg, rgba(16,185,129,.05), rgba(16,185,129,.01) 45%, transparent)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px">
           <div>
-            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-h2)">${ico("film")} 第 ${CUR_EP} 集完整合成成片 <span class="pill ok" style="font-size:11px;font-weight:500">MP4 成片 · ${composedEp.clips}/${composedEp.total_shots} 镜</span></b>
+            <b style="display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-h2)">${ico("film")} 第 ${CUR_EP} 集完整合成成片 <span class="pill ok" style="font-size:11px;font-weight:500">${isAnimaticComposed ? "1080P 动态漫成片" : "MP4 成片"} · ${composedEp.clips}/${composedEp.total_shots} 镜</span></b>
             <div class="muted" style="font-size:var(--fs-meta);margin-top:3px">
               时长 ${compDurLabel} · ${compW}×${compH} @ ${composedEp.fps || 24}fps · ${((composedEp.size_bytes || 0) / 1048576).toFixed(1)} MB · 已混入 ${composedEp.voice_clips || 0} 条配音 &amp; 烧录 ${composedEp.subtitle_clips || 0} 句中文字幕 · 合成于 ${esc(composedEp.composed_at || "")}
             </div>
@@ -93,7 +99,7 @@ async function renderMediaGallery() {
             ${isVerticalEp ? `<button class="btn ghost sm" id="ep_safezone_btn" onclick="togglePhoneSafeZone()">📱 手机安全区遮罩</button>` : ""}
             <a class="btn sm" href="${esc(composedEp.url)}" download="drama-${CUR.id}-ep${String(CUR_EP).padStart(2, "0")}.mp4">⬇ 下载第 ${CUR_EP} 集完整 MP4</a>
             <a class="btn ghost sm" href="${esc(composedEp.url)}" target="_blank">↗ 全屏新窗口播放</a>
-            <button class="btn ghost sm" id="ep_recompose_btn" onclick="composeEpisodeMp4()">↻ 重新合成</button>
+            <button class="btn ghost sm" id="ep_recompose_btn" onclick="${isAnimaticComposed ? `generateEpisodeAnimatic(${CUR.id},${CUR_EP})` : "composeEpisodeMp4()"}">↻ 重新合成</button>
           </div>
         </div>
         ${isVerticalEp

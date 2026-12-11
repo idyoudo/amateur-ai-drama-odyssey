@@ -107,7 +107,7 @@ async function viewProject(id) {
         </div>
         <div id="ep_quick_jump" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           ${(() => {
-            const comp = (sm && sm.composed_episodes) || {};
+            const comp = Object.assign({}, (sm && sm.animatic_episodes) || {}, (sm && sm.composed_episodes) || {});
             const eps = Object.keys(comp).filter(k => comp[k] && isMediaUrl(comp[k].url)).sort((a, b) => Number(a) - Number(b));
             if (!eps.length) return "";
             const targetEp = comp[String(CUR_EP)] ? CUR_EP : Number(eps[0]);
@@ -199,7 +199,7 @@ async function viewProject(id) {
       vj.innerHTML = `<button class="btn ghost sm" style="height:26px;font-size:11px" onclick="pickStage('M5 摄影')">▶ 本集 ${vid} 段视频</button>`;
     }
   }).catch(() => {});
-  window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); viewProject(id); };
+  window.pickStage = (n) => { CUR.stage = n; syncHash(hashFor("project", id, n)); return viewProject(id); };
   replaceHash(hashFor("project", id, CUR.stage));
 }
 function confirmRunPipeline(id) {

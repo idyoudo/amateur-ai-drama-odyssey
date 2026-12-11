@@ -1152,8 +1152,22 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
 
     deliverable = bool(run and (run.result or {}).get("summary", {}).get("deliverable"))
     stages_passed = int(((run.result or {}).get("summary", {}).get("passed") if run else 0) or 0)
-    composed_eps = (p.source_meta or {}).get("composed_episodes") if isinstance(p.source_meta, dict) else {}
-    composed_count = len([k for k, v in (composed_eps or {}).items() if isinstance(v, dict) and v.get("video_url")])
+    sm_dict = p.source_meta if isinstance(p.source_meta, dict) else {}
+    composed_eps = sm_dict.get("composed_episodes") or {}
+    animatic_eps = sm_dict.get("animatic_episodes") or {}
+    merged_eps = {}
+    if isinstance(animatic_eps, dict):
+        merged_eps.update(animatic_eps)
+    if isinstance(composed_eps, dict):
+        merged_eps.update(composed_eps)
+    composed_count = len([
+        k for k, v in merged_eps.items()
+        if isinstance(v, dict) and (v.get("url") or v.get("video_url"))
+    ])
+    is_anim_only_proj = bool(
+        str(sm_dict.get("quality_tier") or "") == "animatic_preview"
+        or str((sm_dict.get("production_policy") or {}).get("video_coverage_mode") or "") == "none_animatic"
+    )
 
     def _pct(done, total):
         if not total or not done:
@@ -1161,14 +1175,14 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
         v = min(100, round(done / total * 100))
         return 1 if v == 0 else v
 
-    # 5 阶段加权真实进度（0-100%；配音按「实际有台词镜头数」计分，避免无台词空镜把已完工项目永远卡在 97%）
+    # 5 阶段加权真实进度（0-100%；配音按「实际有台词镜头数」计分；零视频费动态漫档以关键帧完成度视作动态漫运镜完成度）
     p_script = _pct(scripts_n, total_eps)
     p_cast = _pct(chars_locked, chars_total) if chars_total else (100 if scripts_n else 0)
     p_kf = _pct(shots_gen, shots_total)
-    p_vid = _pct(shots_vid_done, shots_total)
+    p_vid = p_kf if is_anim_only_proj else _pct(shots_vid_done, shots_total)
     if shots_need_voice > 0:
         voice_score = min(1.0, shots_voice / shots_need_voice) * 60.0
-    elif shots_total > 0 and shots_vid_done >= shots_total:
+    elif shots_total > 0 and (shots_vid_done >= shots_total or (is_anim_only_proj and shots_gen >= shots_total)):
         voice_score = 60.0
     else:
         voice_score = 0.0
@@ -1183,7 +1197,7 @@ def _project_progress_stats(s, p, run=None, preloaded=None):
         next_step = "在 M3 选角为 %d 名角色生成真实定妆照" % (chars_total - chars_locked)
     elif shots_total and shots_gen < shots_total:
         next_step = "在 M4 分镜继续抽取关键帧（已完成 %d/%d 镜）" % (shots_gen, shots_total)
-    elif shots_total and shots_vid_done < shots_total:
+    elif (not is_anim_only_proj) and shots_total and shots_vid_done < shots_total:
         next_step = "为关键镜头生成动态视频（已完成 %d/%d 镜）" % (shots_vid_done, shots_total)
     elif composed_count >= total_eps:
         next_step = "全剧 %d 集均已合成成片，可审片下载或导出剪辑包" % total_eps
