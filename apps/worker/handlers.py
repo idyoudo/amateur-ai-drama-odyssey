@@ -37,6 +37,13 @@ def make_handler(model_config, queue=None):
                 pid = int(payload.get("project_id") or (job.get("project_id") if isinstance(job, dict) else job.project_id))
                 ep = int(payload.get("episode_no") or (job.get("episode_id") if isinstance(job, dict) else getattr(job, "episode_id", 1)) or 1)
                 return auto_orch.execute_persisted_auto_produce(pid, ep, job_id=jid, lease_epoch=epoch)
+            if job_type == "season_batch":
+                # M13 Phase 2 统一调度：多集长季批量生产通过持久化 Worker 队列异步执行，不再阻塞 API 线程
+                from apps.api.routers import season as season_router
+                payload = (job.get("payload") if isinstance(job, dict) else getattr(job, "payload", None)) or {}
+                pid = int(payload.get("project_id") or (job.get("project_id") if isinstance(job, dict) else job.project_id))
+                bid = int(payload.get("batch_id") or (job.get("batch_id") if isinstance(job, dict) else getattr(job, "batch_id", 0)) or 0)
+                return season_router.execute_persisted_season_batch(pid, bid)
             # 其余队列项未携带真实业务 prompt/shot 负载，绝不允许用占位词扣真实付费额度
             if job_type in ("adapt", "script_revise"):
                 _, cp = script_gen.generate_outline("默认 logline", _safe_mock_only(adapters.get("text"), "text"))

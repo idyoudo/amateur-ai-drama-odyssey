@@ -454,9 +454,51 @@ def _serialize_batch(br):
     }
 
 
+def _use_external_worker_queue_season() -> bool:
+    return os.environ.get("AADO_USE_WORKER_QUEUE", "").strip().lower() in ("1", "true", "yes")
+
+
+def execute_persisted_season_batch(project_id: int, batch_id: int) -> dict:
+    """持久化多集批次执行入口（供独立 Worker 进程消费 season_batch 队列任务）。"""
+    br = _execute_batch_range(project_id, batch_id)
+    if br is None:
+        return {"batch_id": batch_id, "status": "not_found"}
+    return _serialize_batch(br)
+
+
+def _enqueue_season_batch_job(project_id: int, batch_id: int, ep_start: int, ep_end: int) -> dict:
+    """将多集批量生产任务统一写入 PG jobs 表（type='season_batch'），消除 API 进程同步长阻塞。"""
+    import time as _t
+    with Session() as s:
+        existing = s.scalars(select(jobs_db.Job).where(
+            jobs_db.Job.project_id == str(int(project_id)),
+            jobs_db.Job.batch_id == int(batch_id),
+            jobs_db.Job.type == "season_batch",
+            jobs_db.Job.status.in_(("queued", "running")),
+        ).order_by(jobs_db.Job.id.desc())).first()
+        if existing is not None:
+            return {"job_id": existing.id, "queued": True}
+        row = jobs_db.Job(
+            project_id=str(int(project_id)),
+            episode_id=int(ep_start),
+            batch_id=int(batch_id),
+            type="season_batch",
+            status="queued",
+            available_at=int(_t.time()),
+            attempt_limit=2,
+            priority=5,
+            idempotency_key="season_batch:p%d:b%d:%d" % (project_id, batch_id, int(_t.time() * 1000)),
+            payload={"project_id": int(project_id), "batch_id": int(batch_id), "ep_start": int(ep_start), "ep_end": int(ep_end)},
+            checkpoint={"step": "queued", "message": "已入队第 %d–%d 集批量生产（Worker 队列）…" % (ep_start, ep_end)},
+        )
+        s.add(row)
+        s.commit()
+        return {"job_id": row.id, "queued": True}
+
+
 @router.post("/api/dramas/{project_id}/season/batch-run")
 def start_season_batch(project_id: int, body: dict = None):
-    """按集区间发起可恢复批次生产（单批 ≤20 集护栏；支持 dry_run 费用预估与预算硬熔断）。"""
+    """按集区间发起可恢复批次生产（单批 ≤20 集护栏；支持 dry_run 费用预估、预算硬熔断与生产 Worker 异步队列）。"""
     body = body or {}
     ep_start = max(1, int(body.get("ep_start") or 1))
     ep_end = max(ep_start, int(body.get("ep_end") or ep_start))
@@ -475,6 +517,9 @@ def start_season_batch(project_id: int, body: dict = None):
     budget_cap = max(0.0, float(body.get("budget_cap_cny") or 0.0))
     dry_run = bool(body.get("dry_run", False))
     use_dir_llm = bool(body.get("use_director_llm", False))
+    use_async = bool(body.get("async_queue")) or (
+        _use_external_worker_queue_season() and not bool(body.get("sync", False))
+    )
 
     with Session() as s:
         p = s.get(jobs_db.Project, project_id)
@@ -502,7 +547,7 @@ def start_season_batch(project_id: int, body: dict = None):
             ep_start=ep_start,
             ep_end=ep_end,
             stages=stages,
-            status="running",
+            status=("queued" if use_async else "running"),
             budget_cap_cny=budget_cap,
             spent_cny=0.0,
             current_ep=ep_start,
@@ -511,6 +556,14 @@ def start_season_batch(project_id: int, body: dict = None):
         s.add(br)
         s.commit()
         bid = br.id
+        br_snap = _serialize_batch(br)
+
+    if use_async:
+        qinfo = _enqueue_season_batch_job(project_id, bid, ep_start, ep_end)
+        br_snap["queued"] = True
+        br_snap["job_id"] = qinfo["job_id"]
+        br_snap["worker_mode"] = "external_worker"
+        return br_snap
 
     br_final = _execute_batch_range(project_id, bid)
     return _serialize_batch(br_final)
@@ -552,11 +605,22 @@ def control_season_batch(project_id: int, batch_id: int, action: str, body: dict
             s.commit()
             return _serialize_batch(br)
         # resume
+        use_async = bool(body.get("async_queue")) or (
+            _use_external_worker_queue_season() and not bool(body.get("sync", False))
+        )
         if body.get("budget_cap_cny") is not None:
             br.budget_cap_cny = max(0.0, float(body["budget_cap_cny"]))
-        br.status = "running"
+        br.status = "queued" if use_async else "running"
         br.error_summary = ""
         s.commit()
+        br_snap = _serialize_batch(br)
+        ep_s, ep_e = int(br.ep_start), int(br.ep_end)
+    if use_async:
+        qinfo = _enqueue_season_batch_job(project_id, batch_id, ep_s, ep_e)
+        br_snap["queued"] = True
+        br_snap["job_id"] = qinfo["job_id"]
+        br_snap["worker_mode"] = "external_worker"
+        return br_snap
     br_final = _execute_batch_range(project_id, batch_id)
     return _serialize_batch(br_final)
 

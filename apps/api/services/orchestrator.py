@@ -126,18 +126,19 @@ def _is_auto_produce_cancelled(project_id: int, episode_no: int, job_id: int = N
 
 
 def execute_persisted_auto_produce(project_id: int, episode_no: int, job_id: int = None, lease_epoch: int = 0) -> dict:
-    """持久化单集全自动制片执行器（供独立 worker 进程与本地内联队列共用；自动绑定项目/分集调用日志上下文）。"""
+    """持久化单集全自动制片执行器（供独立 worker 进程与本地内联队列共用；自动绑定项目/分集/工作流运行日志上下文）。"""
     with sup_call_logger.call_context(project_id=int(project_id), episode_id=int(episode_no), default_action="auto_produce", replace=True):
         return _execute_persisted_auto_produce_impl(project_id, episode_no, job_id=job_id, lease_epoch=lease_epoch)
 
 
 def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_id: int = None, lease_epoch: int = 0) -> dict:
     """持久化单集全自动制片执行器实现：
-    单集剧本/分镜 → 选角定妆/定景 → 7 项门禁 → 关键帧 → 按音频主权模式配音 → 同场串行/跨场并发视频 → 4轨MP4合成。
+    单集剧本/分镜 → 显式资产锚定（短事务逐项落盘）→ 7 项门禁 → 关键帧 → 配音 → 视频与自愈 → 4轨MP4合成与门禁。
     """
     import time as _t
     from film import acting as acting_mod, pipeline_tiers as pt_mod
     from film.jobs import worker as jobs_worker
+    from film.jobs import workflow as wf_mod
 
     worker_deadline = _t.time() + 45 * 60.0  # 45 分钟总上限，绝不无限死锁
 
@@ -151,41 +152,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
     pause_after_assets = bool(job_payload_init.get("pause_after_assets"))
     pause_after_animatic = bool(job_payload_init.get("pause_after_animatic"))
 
-    def _beat(step=None, message=None, error=None, composed_url=None):
-        _update_auto_produce_job(
-            job_id,
-            lease_epoch=lease_epoch if lease_epoch else None,
-            step=step,
-            message=message,
-            error=error,
-            composed_url=composed_url,
-        )
-
-    def _abort_if_cancelled():
-        if _is_auto_produce_cancelled(project_id, episode_no, job_id=job_id):
-            _update_auto_produce_job(
-                job_id,
-                status_override="cancelled",
-                lease_epoch=lease_epoch if lease_epoch else None,
-                step="cancelled",
-                message="已手动取消自动制片（已完成资产均保留）",
-                error="",
-            )
-            raise jobs_worker.JobCancelled("cancelled")
-
-    def _fail(step: str, message: str, error: str):
-        _update_auto_produce_job(
-            job_id,
-            lease_epoch=lease_epoch if lease_epoch else None,
-            step=step,
-            message=message,
-            error=error[:280],
-        )
-        raise jobs_worker.JobError("business", error[:64], error[:240])
-
-    # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
-    _abort_if_cancelled()
-    _beat(step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
+    # 预读项目策略并初始化四层工作流追踪器（Run → Stage → Item → Event）
     with Session() as s:
         p_cur = s.get(jobs_db.Project, project_id)
         audio_mode = acting_mod.normalize_audio_mode(((p_cur.source_meta or {}).get("audio_mode")) if p_cur else "")
@@ -199,8 +166,6 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             episode_no=episode_no,
             overrides=job_payload_init.get("production_policy"),
         )
-        # V4.5 导演单声源铁律：商业混动模式下若仍为 first_frame_native，自动统一为 tts_r2v，
-        # 确保 30% 真视频镜与 70% 动态漫镜由同一 CosyVoice/Qwen-Audio 声优驱动，杜绝同集双声优割裂！
         if str(tier_spec.get("video_coverage_mode") or "") == "hybrid_hero" and audio_mode == "first_frame_native":
             audio_mode = "tts_r2v"
         sc = s.scalars(select(jobs_db.Script).where(
@@ -213,84 +178,390 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         )).all()
         is_real_sc = bool(sc and isinstance(sc.structure, dict) and sc.structure.get("real_llm"))
         has_paid_media = any(_shot_has_real_media(x) for x in ep_shots_cur)
+        est_cny = 0.0
+        try:
+            est_ep = pt_mod.estimate_episode_cost(
+                max(1, len(ep_shots_cur) or 20),
+                tier_id=quality_tier,
+                overrides=(p_cur.source_meta or {}).get("production_policy") if p_cur else None,
+                episode_no=episode_no,
+                total_episodes=int((p_cur.episodes if p_cur else 1) or 1),
+            )
+            est_cny = float(est_ep.get("estimated_cny") or 0.0)
+        except Exception:  # noqa: BLE001
+            est_cny = 0.0
+
+    cov_mode = str(tier_spec.get("video_coverage_mode") or "hybrid_hero")
+    run_kind = "gate1_assets" if pause_after_assets else ("gate2_animatic" if pause_after_animatic else "episode_produce")
+    tracker = wf_mod.WorkflowTracker(
+        Session,
+        project_id=project_id,
+        episode_id=episode_no,
+        job_id=job_id,
+        quality_tier=quality_tier,
+        cov_mode=cov_mode,
+        run_kind=run_kind,
+        policy_snapshot=dict(tier_spec),
+        estimated_cny=est_cny,
+    )
+
+    def _beat(step=None, message=None, error=None, composed_url=None):
+        _update_auto_produce_job(
+            job_id,
+            lease_epoch=lease_epoch if lease_epoch else None,
+            run_id=tracker.run_id,
+            step=step,
+            message=message,
+            error=error,
+            composed_url=composed_url,
+        )
+
+    def _abort_if_cancelled():
+        if _is_auto_produce_cancelled(project_id, episode_no, job_id=job_id):
+            tracker.finish_run("cancelled", message="已手动取消自动制片（已完成资产均保留）")
+            _update_auto_produce_job(
+                job_id,
+                status_override="cancelled",
+                lease_epoch=lease_epoch if lease_epoch else None,
+                run_id=tracker.run_id,
+                step="cancelled",
+                message="已手动取消自动制片（已完成资产均保留）",
+                error="",
+            )
+            raise jobs_worker.JobCancelled("cancelled")
+
+    def _fail(step: str, message: str, error: str):
+        stage_map = {
+            "script": "script", "qc": "assets", "keyframes": "keyframes",
+            "voice": "voice", "video": "video", "compose": "compose",
+        }
+        tracker.complete_stage(stage_map.get(step, step), status="failed", detail=error[:240])
+        tracker.finish_run("failed", message=message, error=error[:280])
+        _update_auto_produce_job(
+            job_id,
+            lease_epoch=lease_epoch if lease_epoch else None,
+            run_id=tracker.run_id,
+            step=step,
+            message=message,
+            error=error[:280],
+        )
+        raise jobs_worker.JobError("business", error[:64], error[:240])
+
+    # 在整个执行周期内绑定 run_id + inflight_hook，自动捕获全部模型调用实时状态与耗时
+    with sup_call_logger.call_context(
+        project_id=int(project_id),
+        episode_id=int(episode_no),
+        run_id=tracker.run_id,
+        stage_key="script",
+        inflight_hook=tracker.inflight_hook,
+        default_action="auto_produce",
+        replace=True,
+    ):
+        try:
+            return _run_auto_produce_stages(
+                project_id=project_id,
+                episode_no=episode_no,
+                job_id=job_id,
+                lease_epoch=lease_epoch,
+                worker_deadline=worker_deadline,
+                pause_after_assets=pause_after_assets,
+                pause_after_animatic=pause_after_animatic,
+                audio_mode=audio_mode,
+                quality_tier=quality_tier,
+                tier_obj=tier_obj,
+                tier_spec=tier_spec,
+                cov_mode=cov_mode,
+                sc=sc,
+                ep_shots_cur=ep_shots_cur,
+                is_real_sc=is_real_sc,
+                has_paid_media=has_paid_media,
+                tracker=tracker,
+                _beat=_beat,
+                _abort_if_cancelled=_abort_if_cancelled,
+                _fail=_fail,
+            )
+        except jobs_worker.JobCancelled:
+            raise
+        except jobs_worker.JobError:
+            raise
+        except Exception as _unhandled:  # noqa: BLE001
+            tracker.finish_run("failed", message="自动制片异常中断", error=str(_unhandled)[:280])
+            raise
+
+
+def _run_auto_produce_stages(
+    *,
+    project_id: int,
+    episode_no: int,
+    job_id: int,
+    lease_epoch: int,
+    worker_deadline: float,
+    pause_after_assets: bool,
+    pause_after_animatic: bool,
+    audio_mode: str,
+    quality_tier: str,
+    tier_obj: dict,
+    tier_spec: dict,
+    cov_mode: str,
+    sc,
+    ep_shots_cur: list,
+    is_real_sc: bool,
+    has_paid_media: bool,
+    tracker,
+    _beat,
+    _abort_if_cancelled,
+    _fail,
+) -> dict:
+    import time as _t
+    from film import pipeline_tiers as pt_mod
+
+    # 1) 单集剧本与连续分镜（严禁调全季 run_project(reset_shots=True) 误删第 2..N 集付费媒体！）
+    _abort_if_cancelled()
+    _beat(step="script", message="正在检查/生成 AI 剧本与连续分镜…", error="")
     if ((sc is None) or (not is_real_sc) or not ep_shots_cur) and not has_paid_media:
-        rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True, "use_director_llm": True})
+        tracker.start_stage("script", total_items=1, detail="正在精写第 %d 集 AI 剧本与拆解连续分镜…" % episode_no)
+        with sup_call_logger.call_context(stage_key="script"):
+            rw = rewrite_episode_script(project_id, {"episode": episode_no, "sync_shots": True, "use_director_llm": True})
         if not rw.get("real"):
             _fail("script", "剧本生成未命中真实大模型", "当前未配置有效文本大模型或模型返回异常，已阻断后续付费生图/视频")
+        tracker.complete_stage("script", status="completed", done_items=1, total_items=1, detail="AI 剧本精写完成")
+        tracker.complete_stage("storyboard", status="completed", done_items=1, total_items=1, detail="连续分镜已同步拆解")
+    else:
+        tracker.complete_stage("script", status="skipped", done_items=0, skipped_items=1, total_items=1, detail="复用既有精写剧本")
+        tracker.complete_stage("storyboard", status="skipped", done_items=0, skipped_items=1, total_items=1, detail="复用既有连续分镜（%d 镜）" % len(ep_shots_cur))
 
     _abort_if_cancelled()
 
-    # 2) 差异化音色选角（断点续跑保既有声线）+ 角色净版定妆 + 场景定景基准图
-    _beat(step="casting", message="正在分配差异化音色并生成角色定妆/场景锚点…")
-    auto_cast_project_voices(project_id, {"preserve_existing": True})
-    with Session() as s:
-        shots_ep = s.scalars(select(jobs_db.Shot).where(
-            jobs_db.Shot.project_id == project_id,
-            jobs_db.Shot.episode_id == episode_no,
-        ).order_by(jobs_db.Shot.shot_no)).all()
-        used_names = set()
-        for sh in shots_ep:
-            for cn in (sh.characters or []):
-                used_names.add(cn)
-        chars = s.scalars(select(jobs_db.Character).where(
-            jobs_db.Character.project_id == project_id)).all()
-        missing_char_ids = [
-            (c.id, c.name) for c in chars
-            if (not used_names or c.name in used_names)
-            and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
-        ]
-    for cid, cname in missing_char_ids:
-        _abort_if_cancelled()
-        _beat(step="casting", message="正在生成角色「%s」正面中性定妆照…" % cname)
-        gen_character_portrait(project_id, cid, {"view": "front_neutral", "quality_tier": quality_tier})
-    # V4.5 前置重投母图：commercial_hybrid 与 hd_flagship 均对前 ≤2 位核心主角补齐全身装束立绘（整季 500 集复用）
-    if quality_tier in ("commercial_hybrid", "hd_flagship"):
+    # 2) 显式一等阶段「3. 资产锚定」：音色选角 + 角色定妆 + 场景母图 + 核心道具/生物 + 3 秒试音
+    with sup_call_logger.call_context(stage_key="assets"):
+        _beat(step="casting", message="正在分配差异化音色并梳理待锁定资产清单…")
+        auto_cast_project_voices(project_id, {"preserve_existing": True})
         with Session() as s:
-            _lead_chars = s.scalars(select(jobs_db.Character).where(
-                jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
-            _lead_todo = [
-                (c.id, c.name) for c in _lead_chars
+            shots_ep = s.scalars(select(jobs_db.Shot).where(
+                jobs_db.Shot.project_id == project_id,
+                jobs_db.Shot.episode_id == episode_no,
+            ).order_by(jobs_db.Shot.shot_no)).all()
+            used_names = set()
+            for sh in shots_ep:
+                for cn in (sh.characters or []):
+                    used_names.add(cn)
+            chars = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == project_id)).all()
+            missing_char_ids = [
+                (c.id, c.name) for c in chars
                 if (not used_names or c.name in used_names)
-                and media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
-                and not media_cache.is_media_url((((c.source_meta or {}).get("anchor_pack") or {}).get("full_body") or ""))
-            ][:2]
-        for lcid, lcname in _lead_todo:
-            _abort_if_cancelled()
-            _beat(step="casting", message="正在生成主角「%s」全身装束定妆立绘…" % lcname)
+                and not media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
+            ]
+            p_meta_snap = dict((s.get(jobs_db.Project, project_id).source_meta or {}) if s.get(jobs_db.Project, project_id) else {})
+            locs_snap = [x for x in (p_meta_snap.get("locations") or []) if isinstance(x, dict)]
+            props_snap = [x for x in (p_meta_snap.get("props") or []) if isinstance(x, dict)]
+            missing_locs_est = sum(1 for l in locs_snap if not media_cache.is_media_url(l.get("image_key")))
+            missing_props_est = sum(1 for pr in props_snap if not media_cache.is_media_url(pr.get("image_key"))) if props_snap else 1
+            missing_kf_est = sum(1 for sh in shots_ep if not media_cache.is_media_url(sh.image_key))
+            missing_dlg_est = sum(
+                1 for sh in shots_ep
+                if (sh.dialogue or "").strip() and not media_cache.is_media_url(((sh.continuity or {}).get("voice_url") or ""))
+            )
+            est_vid_cnt = 0 if cov_mode == "none_animatic" else (
+                max(1, int(round(len(shots_ep) * float(tier_spec.get("hybrid_video_ratio") or 0.3))))
+                if cov_mode == "hybrid_hero" else len(shots_ep)
+            )
+
+        assets_total = max(1, len(missing_char_ids) + missing_locs_est + missing_props_est)
+        assets_done = 0
+        assets_lock = threading.Lock()
+        tracker.update_plan_counts({
+            "script": 0,
+            "storyboard": 0,
+            "assets": assets_total,
+            "keyframes": missing_kf_est,
+            "voice": missing_dlg_est,
+            "video": est_vid_cnt,
+            "compose": 1,
+        })
+        tracker.start_stage(
+            "assets",
+            total_items=assets_total,
+            detail="三路并发锁定：角色 %d / 场景 %d / 道具 %d" % (len(missing_char_ids), missing_locs_est, missing_props_est),
+        )
+
+        def _bump_assets_done():
+            nonlocal assets_done
+            with assets_lock:
+                assets_done += 1
+                return assets_done
+
+        def _task_characters():
+            for cid, cname in missing_char_ids:
+                _abort_if_cancelled()
+                msg_c = "正在生成角色「%s」正面中性定妆照…" % cname
+                _beat(step="casting", message=msg_c)
+                tracker.upsert_item("assets", "char_%d" % cid, item_type="character_portrait", label="角色「%s」定妆" % cname, status="running")
+                with sup_call_logger.call_context(label="角色「%s」定妆照" % cname):
+                    res_cp = gen_character_portrait(project_id, cid, {"view": "front_neutral", "quality_tier": quality_tier})
+                dn = _bump_assets_done()
+                tracker.upsert_item("assets", "char_%d" % cid, status="completed", artifact_url=(res_cp or {}).get("portrait_url") or "")
+                tracker.advance_stage_progress(
+                    "assets", done_items=dn, total_items=max(assets_total, dn),
+                    detail="角色「%s」定妆已完成（资产 %d/%d）" % (cname, dn, max(assets_total, dn)),
+                    event_message="完成角色「%s」正面中性定妆照" % cname,
+                    severity="ok",
+                )
+            # V4.5 前置重投母图：commercial_hybrid 与 hd_flagship 对前 ≤2 位主角补齐全身装束立绘
+            if quality_tier in ("commercial_hybrid", "hd_flagship"):
+                with Session() as s_lc:
+                    _lead_chars = s_lc.scalars(select(jobs_db.Character).where(
+                        jobs_db.Character.project_id == project_id).order_by(jobs_db.Character.id)).all()
+                    _lead_todo = [
+                        (c.id, c.name) for c in _lead_chars
+                        if (not used_names or c.name in used_names)
+                        and media_cache.is_media_url(((c.source_meta or {}).get("portrait_url") or ""))
+                        and not media_cache.is_media_url((((c.source_meta or {}).get("anchor_pack") or {}).get("full_body") or ""))
+                    ][:2]
+                for lcid, lcname in _lead_todo:
+                    _abort_if_cancelled()
+                    _beat(step="casting", message="正在生成主角「%s」全身装束定妆立绘…" % lcname)
+                    tracker.upsert_item("assets", "char_fb_%d" % lcid, item_type="character_full_body", label="主角「%s」全身立绘" % lcname, status="running")
+                    try:
+                        with sup_call_logger.call_context(label="主角「%s」全身立绘" % lcname):
+                            gen_character_portrait(project_id, lcid, {"view": "full_body", "quality_tier": quality_tier})
+                        dn = _bump_assets_done()
+                        tracker.upsert_item("assets", "char_fb_%d" % lcid, status="completed")
+                        tracker.advance_stage_progress(
+                            "assets", done_items=dn, total_items=max(assets_total, dn),
+                            detail="主角「%s」全身立绘完成（资产 %d/%d）" % (lcname, dn, max(assets_total, dn)),
+                            event_message="完成主角「%s」全身装束立绘" % lcname,
+                            severity="ok",
+                        )
+                    except Exception as _fb_e:  # noqa: BLE001
+                        tracker.upsert_item("assets", "char_fb_%d" % lcid, status="failed", error_message=str(_fb_e)[:200])
+
+        def _on_loc_progress(ev: dict):
+            ph = ev.get("phase")
+            lname = ev.get("name") or ev.get("location_id") or "场景"
+            lkey = "loc_%s" % (ev.get("location_id") or ev.get("idx") or "1")
+            if ph == "location_start":
+                msg = "正在绘制场景定景图 %d/%d「%s」…" % (ev.get("idx", 1), ev.get("total", 1), lname)
+                _beat(step="locations", message=msg)
+                tracker.upsert_item("assets", lkey, item_type="location_anchor", label="场景「%s」" % lname, status="running", active_model=ev.get("model") or "")
+                tracker.advance_stage_progress("assets", detail=msg)
+            elif ph == "location_vlm_retry":
+                msg = ev.get("message") or ("场景「%s」触发定景质检重绘…" % lname)
+                _beat(step="locations", message=msg)
+                tracker.emit_event("vlm_retry", msg, stage_key="assets", severity="warn")
+            elif ph == "location_done":
+                dn = _bump_assets_done()
+                msg = "场景「%s」定景图已锁定（%d/%d）" % (lname, ev.get("idx", 1), ev.get("total", 1))
+                _beat(step="locations", message=msg)
+                tracker.upsert_item("assets", lkey, status="completed", artifact_url=ev.get("artifact_url") or "")
+                tracker.advance_stage_progress(
+                    "assets", done_items=dn, total_items=max(assets_total, dn),
+                    detail=msg, event_message=msg, severity="ok",
+                )
+
+        def _task_locations():
             try:
-                gen_character_portrait(project_id, lcid, {"view": "full_body", "quality_tier": quality_tier})
+                generate_location_anchors(project_id, {
+                    "quality_tier": quality_tier,
+                    "generate_reverse": (quality_tier in ("commercial_hybrid", "hd_flagship")),
+                    "_on_progress": _on_loc_progress,
+                    "_cancel_check": _abort_if_cancelled,
+                })
+            except HTTPException as _loc_he:
+                if _loc_he.status_code != 422:
+                    raise
+
+        def _on_prop_progress(ev: dict):
+            ph = ev.get("phase")
+            pname = ev.get("name") or ev.get("prop_id") or "道具"
+            pkey = "prop_%s" % (ev.get("prop_id") or ev.get("idx") or "1")
+            if ph == "extract_skipped":
+                msg = ev.get("message") or "复用剧本阶段已提取的核心道具/生物清单"
+                _beat(step="props", message=msg)
+                tracker.emit_event("asset_reused", msg, stage_key="assets", severity="ok")
+            elif ph == "extract_start":
+                msg = ev.get("message") or "正在提取核心道具/生物资产清单…"
+                _beat(step="props", message=msg)
+                tracker.advance_stage_progress("assets", detail=msg)
+            elif ph == "prop_start":
+                msg = "正在绘制核心道具/生物 %d/%d「%s」…" % (ev.get("idx", 1), ev.get("total", 1), pname)
+                _beat(step="props", message=msg)
+                tracker.upsert_item("assets", pkey, item_type="prop_anchor", label="道具「%s」" % pname, status="running", active_model=ev.get("model") or "")
+                tracker.advance_stage_progress("assets", detail=msg)
+            elif ph == "prop_vlm_retry":
+                msg = ev.get("message") or ("道具「%s」触发 VLM 质检重绘…" % pname)
+                _beat(step="props", message=msg)
+                tracker.emit_event("vlm_retry", msg, stage_key="assets", severity="warn")
+            elif ph == "prop_skipped":
+                tracker.upsert_item("assets", pkey, item_type="prop_anchor", label="道具「%s」" % pname, status="skipped", artifact_url=ev.get("artifact_url") or "")
+            elif ph == "prop_done":
+                dn = _bump_assets_done()
+                msg = "道具/生物「%s」锚点已锁定（%d/%d）" % (pname, ev.get("idx", 1), ev.get("total", 1))
+                _beat(step="props", message=msg)
+                tracker.upsert_item("assets", pkey, status="completed", artifact_url=ev.get("artifact_url") or "")
+                tracker.advance_stage_progress(
+                    "assets", done_items=dn, total_items=max(assets_total, dn),
+                    detail=msg, event_message=msg, severity="ok",
+                )
+
+        def _task_props():
+            for _pr_att in range(2):
+                try:
+                    generate_prop_anchors(project_id, {
+                        "quality_tier": quality_tier,
+                        "_on_progress": _on_prop_progress,
+                        "_cancel_check": _abort_if_cancelled,
+                    })
+                    return
+                except jobs_worker.JobCancelled:
+                    raise
+                except Exception as _pr_e:  # noqa: BLE001
+                    if _pr_att == 0:
+                        tracker.emit_event("prop_anchor_retry", "核心道具锚点遇瞬态异常，冷却 4s 后重试（防缺失核心道具参考图）：%s" % str(_pr_e)[:120], stage_key="assets", severity="warn")
+                        _t.sleep(4.0)
+                        _abort_if_cancelled()
+                        continue
+                    tracker.emit_event("prop_anchor_warn", "核心道具锚点重试后仍异常（已容错继续）：%s" % str(_pr_e)[:140], stage_key="assets", severity="warn")
+
+        # Phase 2 受控并发：角色定妆 + 场景母图 + 道具锚点三路并行（contextvars 透传 run_id/inflight_hook，Project.source_meta 写锁防丢键）
+        import contextvars as _cv_a
+        from concurrent.futures import ThreadPoolExecutor as _TPE_a
+        _beat(step="casting", message="正在并行锁定角色定妆、场景母图与核心道具锚点…")
+        with _TPE_a(max_workers=3) as _pool_a:
+            _futs_a = [
+                _pool_a.submit(_cv_a.copy_context().run, _task_characters),
+                _pool_a.submit(_cv_a.copy_context().run, _task_locations),
+                _pool_a.submit(_cv_a.copy_context().run, _task_props),
+            ]
+            for _fa in _futs_a:
+                _fa.result()
+
+        # 2.6) V3.0 Gate 1 角色 3 秒试音卡：为出场核心角色自动生成 3 秒音色试听样本（仅 1 次短 TTS）
+        with Session() as s:
+            _chars_vs = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == project_id)).all()
+            _missing_vs = [
+                (c.id, c.name) for c in _chars_vs
+                if (not used_names or c.name in used_names)
+                and not ((c.source_meta or {}).get("voice_sample_url") or "")
+            ]
+        for cid_vs, cname_vs in _missing_vs[:6]:
+            _abort_if_cancelled()
+            _beat(step="casting", message="正在生成角色「%s」3 秒声线试听样本…" % cname_vs)
+            try:
+                with sup_call_logger.call_context(label="角色「%s」3秒试音" % cname_vs):
+                    gen_character_voice_sample(project_id, cid_vs, {})
             except Exception:  # noqa: BLE001
                 pass
-    _beat(step="locations", message="正在生成核心场景定景基准图…")
-    try:
-        generate_location_anchors(project_id, {"quality_tier": quality_tier, "generate_reverse": (quality_tier in ("commercial_hybrid", "hd_flagship"))})
-    except HTTPException as _loc_he:
-        if _loc_he.status_code != 422:
-            raise
 
-    # 2.5) V2.0 核心生物/道具资产库（PROP_01..）：锁定全剧第一道具/活体生物的外观与体型比例
-    _beat(step="props", message="正在提取并锁定核心道具/生物资产锚点…")
-    try:
-        generate_prop_anchors(project_id, {"quality_tier": quality_tier})
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 2.6) V3.0 Gate 1 角色 3 秒试音卡：为出场核心角色自动生成 3 秒音色试听样本（仅 1 次短 TTS，审完再进后续阶段）
-    with Session() as s:
-        _chars_vs = s.scalars(select(jobs_db.Character).where(
-            jobs_db.Character.project_id == project_id)).all()
-        _missing_vs = [
-            (c.id, c.name) for c in _chars_vs
-            if (not used_names or c.name in used_names)
-            and not ((c.source_meta or {}).get("voice_sample_url") or "")
-        ]
-    for cid_vs, cname_vs in _missing_vs[:6]:
-        _abort_if_cancelled()
-        _beat(step="casting", message="正在生成角色「%s」3 秒声线试听样本…" % cname_vs)
-        try:
-            gen_character_voice_sample(project_id, cid_vs, {})
-        except Exception:  # noqa: BLE001
-            pass
+        tracker.complete_stage(
+            "assets",
+            status="completed",
+            done_items=max(assets_done, 1) if assets_done else 0,
+            skipped_items=(0 if assets_done else 1),
+            total_items=max(assets_total, assets_done, 1),
+            detail="角色定妆、场景母图、核心道具与试音锚点已就绪",
+        )
 
     # 2.8) V3.0 Gate 1 四资产审核卡点（HITL）：仅花 5% 成本先出角色定妆 + 3 秒试音 + 场景母图 + 核心生物道具，确认无误再放行
     if pause_after_assets:
@@ -317,6 +588,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             }
         review_cp = {
             "step": "assets_review",
+            "run_id": tracker.run_id,
             "quality_tier": quality_tier,
             "message": "Gate 1 四资产包已就绪（角色 %d 含 3s 试音 / 场景 %d / 核心生物道具 %d），确认形象与声线后放行"
                        % (len(assets_snap["characters"]), len(assets_snap["locations"]), len(assets_snap["props"])),
@@ -325,6 +597,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             "error": "",
             "updated_at": round(_t.time(), 1),
         }
+        tracker.finish_run("waiting_human", message=review_cp["message"])
         _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **review_cp)
         return review_cp
 
@@ -360,90 +633,197 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 flag_modified(sh, "continuity")
             s.commit()
 
-    # 4) 批量关键帧（仅认真实媒体 URL；失败自动重试 1 次，仍失败则阻断）
+    # 4 & 5) Phase 2 关键帧（整集跨场 3 路并发）与情感配音（独立 3 路 TTS 池）流水线并行！
     with Session() as s:
-        todo_kf = [
-            sh.id for sh in s.scalars(select(jobs_db.Shot).where(
-                jobs_db.Shot.project_id == project_id,
-                jobs_db.Shot.episode_id == episode_no,
-            ).order_by(jobs_db.Shot.shot_no)).all()
-            if not media_cache.is_media_url(sh.image_key)
+        _all_ep_rows = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == project_id,
+            jobs_db.Shot.episode_id == episode_no,
+        ).order_by(jobs_db.Shot.shot_no)).all()
+        total_kf_all = len(_all_ep_rows)
+        todo_kf = [sh.id for sh in _all_ep_rows if not media_cache.is_media_url(sh.image_key)]
+        already_kf = total_kf_all - len(todo_kf)
+        total_dlg_all = sum(1 for sh in _all_ep_rows if (sh.dialogue or "").strip())
+        todo_tts = [
+            (sh.id, sh.shot_no) for sh in _all_ep_rows
+            if (sh.dialogue or "").strip()
+            and not media_cache.is_media_url(((sh.continuity or {}).get("voice_url") or ""))
         ]
-    kf_failed = []
-    for i in range(0, len(todo_kf), 3):
-        _abort_if_cancelled()
-        chunk = todo_kf[i:i + 3]
-        _beat(step="keyframes", message="正在生成关键帧 %d/%d（%s · %d 抽 1）…" % (
-            min(len(todo_kf), i + len(chunk)), len(todo_kf), tier_obj["label"], int(tier_spec.get("keyframe_best_of_n") or 1)
-        ))
-        kf_body = {
-            "shot_ids": chunk,
-            "episode": episode_no,
-            "quality_tier": quality_tier,
-            "best_of_n": int(tier_spec.get("keyframe_best_of_n") or 1),
-            "enable_vlm_gate": bool(tier_spec.get("run_vlm_qc", True)),
-        }
-        res_kf = batch_shots(project_id, kf_body)
-        if res_kf.get("failed"):
-            retry_ids = [f["shot_id"] for f in res_kf["failed"] if f.get("shot_id")]
-            if retry_ids:
-                _t.sleep(2.0)
-                kf_body_r = dict(kf_body, shot_ids=retry_ids, best_of_n=1)
-                res_kf2 = batch_shots(project_id, kf_body_r)
-                if res_kf2.get("failed"):
-                    kf_failed.extend(res_kf2["failed"])
-    if kf_failed:
-        f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
-        _fail("keyframes", "关键帧生成存在失败镜", "以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
-
-    # 5) 情感+声道变调配音（first_frame_tts / tts_r2v / 商业混动档 / 零视频费动态漫 / Gate 2 预演必走）
+    already_tts = max(0, total_dlg_all - len(todo_tts))
     need_ep_tts = (
         audio_mode in ("first_frame_tts", "tts_r2v")
         or str(tier_spec.get("video_coverage_mode") or "") in ("hybrid_hero", "none_animatic")
         or bool(tier_spec.get("skip_video_generation"))
         or pause_after_animatic
     )
-    if need_ep_tts:
-        with Session() as s:
-            todo_tts = [
-                (sh.id, sh.shot_no) for sh in s.scalars(select(jobs_db.Shot).where(
-                    jobs_db.Shot.project_id == project_id,
-                    jobs_db.Shot.episode_id == episode_no,
-                ).order_by(jobs_db.Shot.shot_no)).all()
-                if (sh.dialogue or "").strip()
-                and not media_cache.is_media_url(((sh.continuity or {}).get("voice_url") or ""))
-            ]
-        tts_failed = []
-        for idx_t, (sid, sno) in enumerate(todo_tts, 1):
+
+    kf_failed = []
+    tts_failed = []
+
+    def _run_keyframes_stage():
+        if not todo_kf:
+            tracker.complete_stage(
+                "keyframes", status="skipped",
+                done_items=0, skipped_items=total_kf_all, total_items=total_kf_all,
+                detail="复用既有 %d 镜关键帧" % total_kf_all,
+            )
+            return
+        tracker.start_stage(
+            "keyframes",
+            total_items=total_kf_all,
+            skipped_items=already_kf,
+            detail="跨场并发绘制 %d 镜关键帧（已复用 %d 镜）" % (len(todo_kf), already_kf),
+        )
+        kf_done_now = [0]
+        kf_lock = threading.Lock()
+        with sup_call_logger.call_context(stage_key="keyframes"):
+            def _on_kf_progress(ev: dict):
+                ph = ev.get("phase")
+                sno = ev.get("shot_no") or 0
+                ikey = "shot_%d" % sno
+                if ph == "shot_start":
+                    with kf_lock:
+                        cur_n = already_kf + kf_done_now[0] + 1
+                    msg = "跨场并发绘制镜 %d 关键帧（进度 %d/%d · %s）…" % (
+                        sno, min(total_kf_all, cur_n), total_kf_all, tier_obj["label"]
+                    )
+                    _beat(step="keyframes", message=msg)
+                    tracker.upsert_item("keyframes", ikey, item_type="keyframe", label="镜 %d 关键帧" % sno, status="running", active_model=ev.get("model") or "")
+                    tracker.advance_stage_progress("keyframes", done_items=kf_done_now[0], total_items=total_kf_all, skipped_items=already_kf, detail=msg)
+                elif ph == "shot_vlm_retry":
+                    msg = ev.get("message") or ("镜 %d 触发视觉审片返工重绘…" % sno)
+                    _beat(step="keyframes", message=msg)
+                    tracker.emit_event("vlm_retry", msg, stage_key="keyframes", severity="warn")
+                elif ph == "shot_done":
+                    with kf_lock:
+                        kf_done_now[0] += 1
+                        dn_now = kf_done_now[0]
+                    msg = "镜 %d 关键帧已完成（%d/%d）" % (sno, already_kf + dn_now, total_kf_all)
+                    _beat(step="keyframes", message=msg)
+                    tracker.upsert_item("keyframes", ikey, status="completed", artifact_url=ev.get("artifact_url") or "")
+                    tracker.advance_stage_progress(
+                        "keyframes", done_items=dn_now, total_items=total_kf_all, skipped_items=already_kf,
+                        detail=msg, event_message=msg, severity="ok",
+                    )
+                elif ph == "shot_failed":
+                    err_s = str(ev.get("error") or "关键帧失败")[:160]
+                    tracker.upsert_item("keyframes", ikey, status="failed", error_message=err_s)
+                    tracker.emit_event("shot_failed", "镜 %d 关键帧生成失败：%s" % (sno, err_s), stage_key="keyframes", severity="warn")
+
             _abort_if_cancelled()
-            _beat(step="voice", message="正在生成情感配音 %d/%d（镜 %d）…" % (idx_t, len(todo_tts), sno))
-            ok_t = False
-            for _att in range(2):
-                try:
-                    gen_shot_voice(sid, {})
-                    ok_t = True
-                    break
-                except Exception:  # noqa: BLE001
-                    _t.sleep(1.5)
-            if not ok_t:
-                tts_failed.append(sno)
-            _t.sleep(0.35)
-        if tts_failed:
-            _fail("voice", "情感配音存在失败镜", "以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
+            _beat(step="keyframes", message="正在跨场并发生成 %d 镜关键帧（%s · 3 路并发）…" % (len(todo_kf), tier_obj["label"]))
+            kf_body = {
+                "shot_ids": list(todo_kf),
+                "episode": episode_no,
+                "quality_tier": quality_tier,
+                "best_of_n": int(tier_spec.get("keyframe_best_of_n") or 1),
+                "enable_vlm_gate": bool(tier_spec.get("run_vlm_qc", True)),
+                "max_workers": 3,
+                "_on_progress": _on_kf_progress,
+                "_cancel_check": _abort_if_cancelled,
+            }
+            res_kf = batch_shots(project_id, kf_body)
+            if res_kf.get("failed"):
+                retry_ids = [f["shot_id"] for f in res_kf["failed"] if f.get("shot_id")]
+                if retry_ids:
+                    _t.sleep(2.0)
+                    kf_body_r = dict(kf_body, shot_ids=retry_ids, best_of_n=1, max_workers=2)
+                    res_kf2 = batch_shots(project_id, kf_body_r)
+                    if res_kf2.get("failed"):
+                        kf_failed.extend(res_kf2["failed"])
+        if not kf_failed:
+            tracker.complete_stage(
+                "keyframes", status="completed",
+                done_items=kf_done_now[0], skipped_items=already_kf, total_items=total_kf_all,
+                detail="全部 %d 镜关键帧已就绪" % total_kf_all,
+            )
+
+    def _run_voice_stage():
+        if not need_ep_tts:
+            tracker.complete_stage("voice", status="skipped", detail="原生音画模式，跳过独立配音阶段")
+            return
+        if not todo_tts:
+            tracker.complete_stage("voice", status="skipped", done_items=0, skipped_items=total_dlg_all, total_items=total_dlg_all, detail="复用既有配音（%d 句）" % total_dlg_all)
+            return
+        tracker.start_stage(
+            "voice", total_items=total_dlg_all, skipped_items=already_tts,
+            detail="并发合成 %d 句台词配音（已复用 %d 句）" % (len(todo_tts), already_tts),
+        )
+        tts_done = [0]
+        tts_lock = threading.Lock()
+        with sup_call_logger.call_context(stage_key="voice"):
+            def _do_one_tts(pair):
+                sid, sno = pair
+                _abort_if_cancelled()
+                tracker.upsert_item("voice", "voice_%d" % sno, item_type="tts", label="镜 %d 台词配音" % sno, status="running")
+                ok_t = False
+                for _att in range(2):
+                    try:
+                        with sup_call_logger.call_context(shot_id=sid, label="镜 %d 配音" % sno):
+                            gen_shot_voice(sid, {})
+                        ok_t = True
+                        break
+                    except Exception:  # noqa: BLE001
+                        _t.sleep(1.2)
+                if not ok_t:
+                    with tts_lock:
+                        tts_failed.append(sno)
+                    tracker.upsert_item("voice", "voice_%d" % sno, status="failed", error_message="配音重试失败")
+                else:
+                    with tts_lock:
+                        tts_done[0] += 1
+                        cur_v = tts_done[0]
+                    tracker.upsert_item("voice", "voice_%d" % sno, status="completed")
+                    tracker.advance_stage_progress(
+                        "voice", done_items=cur_v, total_items=total_dlg_all, skipped_items=already_tts,
+                        detail="已完成 %d/%d 句配音（镜 %d）" % (already_tts + cur_v, total_dlg_all, sno),
+                    )
+
+            import contextvars as _cv_v
+            from concurrent.futures import ThreadPoolExecutor as _TPE_v
+            with _TPE_v(max_workers=min(3, max(1, len(todo_tts)))) as _pool_v:
+                _vfuts = [_pool_v.submit(_cv_v.copy_context().run, _do_one_tts, pair) for pair in todo_tts]
+                for _vf in _vfuts:
+                    _vf.result()
+        if not tts_failed:
+            tracker.complete_stage("voice", status="completed", done_items=len(todo_tts), skipped_items=already_tts, total_items=total_dlg_all, detail="全部 %d 句台词配音已就绪" % total_dlg_all)
+
+    # 关键帧与台词配音无前后依赖，满足条件时直接双阶段并行重叠执行
+    if todo_kf and need_ep_tts and todo_tts:
+        import contextvars as _cv_kv
+        from concurrent.futures import ThreadPoolExecutor as _TPE_kv
+        tracker.emit_event("pipeline_overlap", "启动关键帧（%d镜）与台词配音（%d句）双阶段并行流水线" % (len(todo_kf), len(todo_tts)), stage_key="keyframes", severity="info")
+        with _TPE_kv(max_workers=2) as _pool_kv:
+            _f_kf = _pool_kv.submit(_cv_kv.copy_context().run, _run_keyframes_stage)
+            _f_vo = _pool_kv.submit(_cv_kv.copy_context().run, _run_voice_stage)
+            _f_kf.result()
+            _f_vo.result()
+    else:
+        _run_keyframes_stage()
+        _run_voice_stage()
+
+    if kf_failed:
+        f_nos = "、".join("镜%s" % x.get("shot_no") for x in kf_failed[:5])
+        _fail("keyframes", "关键帧生成存在失败镜", "以下镜头关键帧重试仍失败（已阻断进入视频阶段）：%s" % f_nos)
+    if tts_failed:
+        _fail("voice", "情感配音存在失败镜", "以下镜头配音重试仍失败：镜 %s" % "、".join(str(x) for x in tts_failed[:6]))
 
     # 5.5) V3.0 Gate 2 零视频费动态漫预演 / animatic_preview 终态（0 视频大模型费用，审完故事、声画与字幕后再放行烧视频！）
     if bool(tier_spec.get("skip_video_generation")) or pause_after_animatic:
         _abort_if_cancelled()
+        tracker.complete_stage("video", status="skipped", detail="零视频费动态漫档，跳过云端视频渲染（¥0）")
+        tracker.start_stage("compose", total_items=1, detail="正在合成 1080P 动态漫成片与字幕轨…")
         _beat(step="animatic", message="正在合成零视频费动态漫预演（1080P 关键帧推拉 + 真实配音 + 字级字幕）…")
-        anim_res = compose_episode_animatic(project_id, episode_no, {
-            "quality_tier": quality_tier,
-            "ensure_voices": False,
-        })
+        with sup_call_logger.call_context(stage_key="compose"):
+            anim_res = compose_episode_animatic(project_id, episode_no, {
+                "quality_tier": quality_tier,
+                "ensure_voices": False,
+            })
         anim_url = anim_res.get("url") or ""
         anim_dur = anim_res.get("duration_sec") or anim_res.get("estimated_duration_sec") or 0
         if bool(tier_spec.get("skip_video_generation")):
             done_anim = {
                 "step": "done",
+                "run_id": tracker.run_id,
                 "quality_tier": quality_tier,
                 "message": "第 %d 集零视频费动态漫已完工（%s 秒 · 消耗 0 视频模型 Token）" % (episode_no, anim_dur),
                 "composed_url": anim_url,
@@ -453,10 +833,13 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 "error": "",
                 "updated_at": round(_t.time(), 1),
             }
+            tracker.complete_stage("compose", status="completed", done_items=1, total_items=1, detail="动态漫成片已合成（%s 秒）" % anim_dur)
+            tracker.finish_run("completed", message=done_anim["message"])
             _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **done_anim)
             return done_anim
         review_anim = {
             "step": "animatic_review",
+            "run_id": tracker.run_id,
             "quality_tier": quality_tier,
             "message": "Gate 2 零视频费动态漫预演已就绪（%s 秒 · 0 视频费用），请预览节奏、配音与字幕，满意后放行视频渲染" % anim_dur,
             "composed_url": anim_url,
@@ -465,6 +848,8 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             "error": "",
             "updated_at": round(_t.time(), 1),
         }
+        tracker.complete_stage("compose", status="completed", done_items=1, total_items=1, detail="动态漫预演已就绪（%s 秒）" % anim_dur)
+        tracker.finish_run("waiting_human", message=review_anim["message"])
         _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **review_anim)
         return review_anim
 
@@ -514,6 +899,16 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         s.commit()
 
     total_v = max(1, len(target_vid_nos)) if target_vid_nos else 0
+    already_vid_done = max(0, total_v - len(pending_vid) - len(running_vid))
+    if pending_vid or running_vid:
+        tracker.start_stage(
+            "video",
+            total_items=total_v,
+            skipped_items=already_vid_done,
+            detail="待渲染 %d 镜云端视频（已复用 %d 镜）" % (len(pending_vid) + len(running_vid), already_vid_done),
+        )
+    else:
+        tracker.complete_stage("video", status="skipped", skipped_items=total_v, total_items=total_v, detail="云端视频镜已全部就绪（%d 镜）" % total_v)
     retries = {}
     fallback_primary = {}
     face_healed = set()
@@ -521,7 +916,10 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
     perm_failed = []
     cooldown_until = 0.0
     rate_limit_streak = 0
-    _primary_vid_pid = (resolve_hook("_project_model_config", _project_model_config)(project_id).get("video") or {}).get("profile_id")
+    from film.jobs import rate_limit as _rl_mod
+    _vid_cfg_eff = resolve_hook("_project_model_config", _project_model_config)(project_id).get("video") or {}
+    _primary_vid_pid = _vid_cfg_eff.get("profile_id")
+    _vid_vendor = sup_call_logger.detect_vendor(_vid_cfg_eff.get("api_url"), _vid_cfg_eff.get("model"), "video")
 
     def _is_rl_err(exc_obj):
         msg_l = str(exc_obj).lower()
@@ -539,6 +937,11 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                 perm_failed.append((sno, "整集渲染超过 45 分钟上限"))
             break
 
+        # 融合跨任务共享供应商冷却窗（provider_quotas），避免多集同时撞 429
+        shared_rem = _rl_mod.get_cooldown_remaining(Session, _vid_vendor, "video", now_ts=now_loop)
+        if shared_rem > 0:
+            cooldown_until = max(cooldown_until, now_loop + shared_rem)
+
         # 429 限流冷却窗内暂停新派发，避免热循环刷爆接口且不消耗业务重试次数
         while pending_vid and len(running_vid) < 4 and _t.time() >= cooldown_until:
             sid, sno = pending_vid.pop(0)
@@ -555,16 +958,21 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                     _gen_body["fallback_reason"] = fallback_primary[sid]
                 res_v = gen_shot_video(sid, _gen_body)
                 rate_limit_streak = 0
+                _rl_mod.clear_rate_limit(Session, _vid_vendor, "video")
                 if res_v.get("status") == "生成中":
                     running_vid.append((sid, sno))
                     submitted_at[sid] = _t.time()
+                    tracker.upsert_item("video", "video_%d" % sno, item_type="video", label="镜 %d 云端视频" % sno, status="running", active_model=res_v.get("model") or "")
             except Exception as _ve:  # noqa: BLE001
                 if _is_rl_err(_ve):
                     rate_limit_streak = min(rate_limit_streak + 1, 4)
-                    cool_sec = min(60.0, 10.0 * (2 ** (rate_limit_streak - 1)))
-                    cooldown_until = _t.time() + cool_sec
+                    rl_info = _rl_mod.record_rate_limit(Session, _vid_vendor, "video", base_sec=10.0, max_sec=60.0, error=str(_ve)[:160])
+                    cool_sec = float(rl_info.get("cool_sec") or min(60.0, 10.0 * (2 ** (rate_limit_streak - 1))))
+                    cooldown_until = max(_t.time() + cool_sec, float(rl_info.get("cooldown_until") or 0.0))
                     pending_vid.insert(0, (sid, sno))
-                    _beat(step="video", message="触发供应商限流，冷却 %.0fs 后继续派发（%d 镜云端生成中）…" % (cool_sec, len(running_vid)))
+                    rl_msg = "触发 %s 视频限流，跨任务共享冷却 %.0fs 后继续派发（%d 镜云端生成中）…" % (_vid_vendor, cool_sec, len(running_vid))
+                    _beat(step="video", message=rl_msg)
+                    tracker.set_rate_limit(cooldown_until, message=rl_msg)
                     break
                 if retries.get(sid, 0) < 1:
                     retries[sid] = retries.get(sid, 0) + 1
@@ -633,11 +1041,22 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
                     still.append((sid, sno))
         running_vid = still
         done_cnt = max(0, total_v - len(pending_vid) - len(running_vid) - len(perm_failed))
-        _beat(step="video", message="视频并发渲染 %d/%d（模式 %s · %d 镜云端生成中）…" % (done_cnt, total_v, audio_mode, len(running_vid)))
+        v_msg = "视频并发渲染 %d/%d（模式 %s · %d 镜云端生成中）…" % (done_cnt, total_v, audio_mode, len(running_vid))
+        _beat(step="video", message=v_msg)
+        tracker.advance_stage_progress(
+            "video",
+            done_items=max(0, done_cnt - already_vid_done),
+            total_items=total_v,
+            skipped_items=already_vid_done,
+            failed_items=len(perm_failed),
+            detail=v_msg,
+        )
 
     if perm_failed:
         f_desc = "；".join("镜%d(%s)" % (sno, reason) for sno, reason in perm_failed[:4])
         _fail("video", "部分镜头视频渲染失败（共 %d 镜），未合成残缺成片" % len(perm_failed), f_desc[:260])
+    if total_v > 0:
+        tracker.complete_stage("video", status="completed", done_items=max(0, total_v - already_vid_done), skipped_items=already_vid_done, total_items=total_v, detail="云端视频渲染与质检完成（%d 镜）" % total_v)
 
     # 6.5) 闭环自愈红线 R3 与 R5 共享同一个全集视频自愈额度计数器 ep_heal_used <= _max_heal_ep，绝不双倍超支！
     _abort_if_cancelled()
@@ -825,12 +1244,15 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
 
     # 7) 合成完整 4 轨 MP4 成片 + 自动回写 SubtitleTrack
     _abort_if_cancelled()
+    tracker.start_stage("compose", total_items=2, detail="正在合成第 %d 集 4 轨 MP4 成片与字幕轨…" % episode_no)
     _beat(step="compose", message="正在合成第 %d 集完整 4 轨 MP4 成片并同步字幕轨（%s）…" % (episode_no, tier_obj["label"]))
-    comp = compose_episode_video(project_id, episode_no, {
-        "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
-        "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
-        "quality_tier": quality_tier,
-    })
+    with sup_call_logger.call_context(stage_key="compose"):
+        comp = compose_episode_video(project_id, episode_no, {
+            "burn_subtitles": True, "mix_voice": True, "enable_bgm": True,
+            "enable_ambience": True, "enable_sfx": True, "enable_color_grade": True,
+            "quality_tier": quality_tier,
+        })
+    tracker.advance_stage_progress("compose", done_items=1, total_items=2, detail="4 轨 MP4 合成完成，进入全量发版验收门禁…", event_message="4 轨 MP4 成片合成完成（%s 秒）" % comp.get("duration_sec", 0), severity="ok")
 
     # 8) 自动运行全量发版门禁（V4.0 Fail-Closed：BLOCK 必阻断并置 step="blocked"，严禁静默标 done 放行废片！）
     rg_summary_txt = ""
@@ -839,11 +1261,12 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
     rg_blockers = []
     try:
         _beat(step="release_gate", message="正在运行第 %d 集全量发版验收门禁（复用 Step 6 已验 R3/R5 零重复扣费）…" % episode_no)
-        full_rg = run_episode_release_gate_api(project_id, episode_no, {
-            "run_vlm": bool(tier_spec.get("run_vlm_qc", True)),
-            "cached_r3": cached_r3_for_gate,
-            "cached_r5": cached_r5_for_gate,
-        })
+        with sup_call_logger.call_context(stage_key="compose"):
+            full_rg = run_episode_release_gate_api(project_id, episode_no, {
+                "run_vlm": bool(tier_spec.get("run_vlm_qc", True)),
+                "cached_r3": cached_r3_for_gate,
+                "cached_r5": cached_r5_for_gate,
+            })
         rg_v = str(full_rg.get("verdict") or "PARTIAL").upper()
         rg_s = full_rg.get("summary") or {}
         rg_summary_txt = " · 门禁 %s(%d/%d)" % (rg_v, rg_s.get("passed", 0), rg_s.get("total", 0))
@@ -860,6 +1283,7 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         block_msg = "；".join(str(b) for b in rg_blockers[:3]) or "发版门禁判定 BLOCK，已阻断交付"
         blocked_cp = {
             "step": "blocked",
+            "run_id": tracker.run_id,
             "deliverable": False,
             "quality_tier": quality_tier,
             "message": "第 %d 集被发版门禁拦截（BLOCK · %s 秒%s），请先修复阻断项再交付" % (episode_no, comp.get("duration_sec", 0), rg_summary_txt),
@@ -869,11 +1293,14 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
             "error": block_msg[:260],
             "updated_at": round(_t.time(), 1),
         }
+        tracker.complete_stage("compose", status="failed", done_items=1, total_items=2, failed_items=1, detail=block_msg[:240])
+        tracker.finish_run("blocked", message=blocked_cp["message"], error=block_msg[:260])
         _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **blocked_cp)
         return blocked_cp
 
     done_cp = {
         "step": "done",
+        "run_id": tracker.run_id,
         "deliverable": True,
         "quality_tier": quality_tier,
         "message": "第 %d 集已 100%% 完工（%s · %s 秒%s）" % (episode_no, tier_obj["label"], comp.get("duration_sec", 0), rg_summary_txt),
@@ -882,6 +1309,8 @@ def _execute_persisted_auto_produce_impl(project_id: int, episode_no: int, job_i
         "error": "",
         "updated_at": round(_t.time(), 1),
     }
+    tracker.complete_stage("compose", status="completed", done_items=2, total_items=2, detail="成片合成与发版门禁通过（%s 秒%s）" % (comp.get("duration_sec", 0), rg_summary_txt))
+    tracker.finish_run("completed", message=done_cp["message"])
     _update_auto_produce_job(job_id, lease_epoch=lease_epoch if lease_epoch else None, **done_cp)
     return done_cp
 
@@ -1040,4 +1469,208 @@ def cancel_episode_auto_produce(project_id: int, episode_no: int):
 @router.get("/api/dramas/{project_id}/episodes/{episode_no}/auto-produce/status")
 def get_episode_auto_produce_status(project_id: int, episode_no: int):
     return _get_auto_produce_state(project_id, max(1, int(episode_no)))
+
+
+@router.get("/api/runs/{run_id}")
+def get_workflow_run_detail(run_id: int, include_items: bool = True, event_limit: int = 30):
+    """查询指定工作流运行实例的四层监控快照（Run + Stages + Items + Events）。"""
+    from film.jobs import workflow as wf_mod
+    with Session() as s:
+        row = s.get(jobs_db.WorkflowRun, int(run_id))
+        if row is None:
+            raise HTTPException(status_code=404, detail="工作流运行记录不存在")
+        return wf_mod.serialize_run_snapshot(s, row, event_limit=event_limit, include_items=include_items)
+
+
+@router.get("/api/runs/{run_id}/events")
+def get_workflow_run_events(run_id: int, after_id: int = 0, limit: int = 50):
+    """按游标增量拉取工作流执行事件流（支撑高频轻量监控与后续 SSE）。"""
+    from film.jobs import workflow as wf_mod
+    lim = max(1, min(200, int(limit or 50)))
+    with Session() as s:
+        row = s.get(jobs_db.WorkflowRun, int(run_id))
+        if row is None:
+            raise HTTPException(status_code=404, detail="工作流运行记录不存在")
+        q = (
+            select(jobs_db.WorkflowEvent)
+            .where(jobs_db.WorkflowEvent.run_id == int(run_id), jobs_db.WorkflowEvent.id > int(after_id or 0))
+            .order_by(jobs_db.WorkflowEvent.id.asc())
+            .limit(lim)
+        )
+        evs = s.scalars(q).all()
+        items = [
+            {
+                "id": ev.id,
+                "stage_key": ev.stage_key or "",
+                "item_id": ev.item_id,
+                "event_type": ev.event_type,
+                "severity": ev.severity,
+                "message": ev.message,
+                "meta": ev.meta or {},
+                "created_at": wf_mod._iso_utc(ev.created_at),
+            }
+            for ev in evs
+        ]
+        last_id = items[-1]["id"] if items else int(after_id or 0)
+        return {"run_id": int(run_id), "status": row.status, "after_id": int(after_id or 0), "last_id": last_id, "items": items}
+
+
+@router.get("/api/dramas/{project_id}/episodes/{episode_no}/runs")
+def list_episode_workflow_runs(project_id: int, episode_no: int, limit: int = 10):
+    """列出指定分集最近的工作流运行历史（耗时/状态/费用/阶段汇总）。"""
+    from film.jobs import workflow as wf_mod
+    lim = max(1, min(30, int(limit or 10)))
+    with Session() as s:
+        rows = s.scalars(
+            select(jobs_db.WorkflowRun)
+            .where(
+                jobs_db.WorkflowRun.project_id == int(project_id),
+                jobs_db.WorkflowRun.episode_id == max(1, int(episode_no)),
+            )
+            .order_by(jobs_db.WorkflowRun.id.desc())
+            .limit(lim)
+        ).all()
+        return {
+            "project_id": int(project_id),
+            "episode": max(1, int(episode_no)),
+            "items": [wf_mod.serialize_run_snapshot(s, r, event_limit=5, include_items=False) for r in rows],
+        }
+
+
+@router.post("/api/runs/{run_id}/retry-failed")
+def retry_workflow_failed_items(run_id: int, body: dict = None):
+    """Phase 2 单 Item 失败精准重试：仅重跑失败的镜头/配音/资产项（已完成项 0 重复付费），可选仅重跑指定 item_ids。"""
+    body = body or {}
+    target_item_ids = set(int(x) for x in (body.get("item_ids") or []) if str(x).isdigit())
+    resume_pipeline = bool(body.get("resume_pipeline", False))
+
+    with Session() as s:
+        run = s.get(jobs_db.WorkflowRun, int(run_id))
+        if run is None:
+            raise HTTPException(status_code=404, detail="工作流运行记录不存在")
+        pid = int(run.project_id)
+        ep = int(run.episode_id or 1)
+        q_tier = str(run.quality_tier or "commercial_hybrid")
+        failed_items = s.scalars(
+            select(jobs_db.WorkflowItem)
+            .where(jobs_db.WorkflowItem.run_id == int(run_id), jobs_db.WorkflowItem.status == "failed")
+            .order_by(jobs_db.WorkflowItem.id.asc())
+        ).all()
+        if target_item_ids:
+            failed_items = [it for it in failed_items if it.id in target_item_ids]
+        failed_meta = [
+            {"id": it.id, "stage_key": it.stage_key, "item_key": it.item_key, "item_type": it.item_type, "label": it.label}
+            for it in failed_items
+        ]
+        # 建立 shot_no -> shot_id 映射，便于精准单镜重跑
+        ep_shots = s.scalars(select(jobs_db.Shot).where(
+            jobs_db.Shot.project_id == pid,
+            jobs_db.Shot.episode_id == ep,
+        )).all()
+        sno_to_sid = {int(sh.shot_no): int(sh.id) for sh in ep_shots}
+
+    if not failed_meta:
+        if resume_pipeline:
+            res_ap = start_episode_auto_produce(pid, ep, {"quality_tier": q_tier})
+            return {"run_id": int(run_id), "retried": 0, "succeeded": 0, "failed": 0, "resumed": True, "auto_produce": res_ap}
+        return {"run_id": int(run_id), "retried": 0, "succeeded": 0, "failed": 0, "message": "本次运行无失败项"}
+
+    retried = 0
+    succeeded = 0
+    still_failed = []
+    kf_shot_ids = []
+    kf_item_by_sid = {}
+    voice_targets = []
+    for it in failed_meta:
+        sk = it["stage_key"]
+        ik = str(it["item_key"] or "")
+        if sk == "keyframes" and ik.startswith("shot_"):
+            try:
+                sno = int(ik.split("_", 1)[1])
+                sid = sno_to_sid.get(sno)
+                if sid:
+                    kf_shot_ids.append(sid)
+                    kf_item_by_sid[sid] = it["id"]
+            except ValueError:
+                pass
+        elif sk == "voice" and ik.startswith("voice_"):
+            try:
+                sno = int(ik.split("_", 1)[1])
+                sid = sno_to_sid.get(sno)
+                if sid:
+                    voice_targets.append((sid, sno, it["id"]))
+            except ValueError:
+                pass
+
+    # 1) 精准重试失败关键帧（继承本档位 keyframe_best_of_n，画质标准与主流程 100% 对齐，已完成镜头 0 重复付费）
+    if kf_shot_ids:
+        from film import pipeline_tiers as _pt_retry
+        _retry_tier_spec = _pt_retry.get_quality_tier(q_tier)["spec"]
+        _retry_best_of_n = max(1, int(_retry_tier_spec.get("keyframe_best_of_n") or 1))
+        retried += len(kf_shot_ids)
+        res_kf = batch_shots(pid, {
+            "shot_ids": kf_shot_ids,
+            "episode": ep,
+            "quality_tier": q_tier,
+            "best_of_n": _retry_best_of_n,
+        })
+        failed_sids = {int(f["shot_id"]) for f in (res_kf.get("failed") or []) if f.get("shot_id")}
+        with Session() as s:
+            for sid in kf_shot_ids:
+                iid = kf_item_by_sid.get(sid)
+                row_it = s.get(jobs_db.WorkflowItem, iid) if iid else None
+                if sid in failed_sids:
+                    still_failed.append(iid)
+                    if row_it is not None:
+                        row_it.attempt = int(row_it.attempt or 0) + 1
+                else:
+                    succeeded += 1
+                    if row_it is not None:
+                        row_it.status = "completed"
+                        row_it.error_message = ""
+                        row_it.attempt = int(row_it.attempt or 0) + 1
+            s.add(jobs_db.WorkflowEvent(
+                run_id=int(run_id),
+                stage_key="keyframes",
+                event_type="items_retried",
+                severity=("ok" if not failed_sids else "warn"),
+                message="精准重试 %d 个失败关键帧（成功 %d / 仍失败 %d，已完成镜头 0 重复付费）" % (
+                    len(kf_shot_ids), len(kf_shot_ids) - len(failed_sids), len(failed_sids),
+                ),
+            ))
+            s.commit()
+
+    # 2) 精准重试失败配音
+    for sid, sno, iid in voice_targets:
+        retried += 1
+        try:
+            gen_shot_voice(sid, {})
+            succeeded += 1
+            with Session() as s:
+                row_it = s.get(jobs_db.WorkflowItem, iid)
+                if row_it is not None:
+                    row_it.status = "completed"
+                    row_it.error_message = ""
+                    row_it.attempt = int(row_it.attempt or 0) + 1
+                s.commit()
+        except Exception as _ve:  # noqa: BLE001
+            still_failed.append(iid)
+            with Session() as s:
+                row_it = s.get(jobs_db.WorkflowItem, iid)
+                if row_it is not None:
+                    row_it.error_message = str(_ve)[:240]
+                    row_it.attempt = int(row_it.attempt or 0) + 1
+                s.commit()
+
+    res_out = {
+        "run_id": int(run_id),
+        "retried": retried,
+        "succeeded": succeeded,
+        "failed": len(still_failed),
+        "failed_item_ids": still_failed,
+    }
+    if resume_pipeline and not still_failed:
+        res_out["resumed"] = True
+        res_out["auto_produce"] = start_episode_auto_produce(pid, ep, {"quality_tier": q_tier})
+    return res_out
 

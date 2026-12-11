@@ -598,6 +598,30 @@ async function refreshEpisodeWorkspace(pid, epNo) {
   window.scrollTo(0, savedY);
 }
 window.refreshEpisodeWorkspace = refreshEpisodeWorkspace;
+function _fmtDurSec(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}分${String(r).padStart(2, "0")}秒`;
+}
+let _wfTickTimer = null;
+function _stopWfTicker() {
+  if (_wfTickTimer) { clearInterval(_wfTickTimer); _wfTickTimer = null; }
+}
+function _startWfTicker() {
+  _stopWfTicker();
+  _wfTickTimer = setInterval(() => {
+    const els = document.querySelectorAll("[data-wf-start]");
+    if (!els.length) { _stopWfTicker(); return; }
+    const nowSec = Date.now() / 1000;
+    els.forEach(el => {
+      const st = Number(el.getAttribute("data-wf-start") || 0);
+      if (!st) return;
+      el.textContent = _fmtDurSec(Math.max(0, Math.floor(nowSec - st)));
+    });
+  }, 1000);
+}
 async function loadEpisodeProgress(pid, epNo) {
   const box = $("#ep_progress_panel");
   if (!box) return;
@@ -608,6 +632,7 @@ async function loadEpisodeProgress(pid, epNo) {
     const prevFlow = window._EP_PREV_FLOW[cacheKey];
     window._EP_PROG_CACHE[cacheKey] = d;
     const ap = d.auto_produce || {};
+    const wf = d.workflow || null;
     const flowState = d.flow_state || (ap.status === "running" ? "running" : (d.is_complete ? "complete" : "idle"));
     window._EP_PREV_FLOW[cacheKey] = flowState;
     const apRunning = flowState === "running";
@@ -616,7 +641,9 @@ async function loadEpisodeProgress(pid, epNo) {
 
     if (_autoProduceTimer) { clearTimeout(_autoProduceTimer); _autoProduceTimer = null; }
     if (apRunning && CUR && String(CUR.id) === String(pid) && Number(CUR_EP) === Number(epNo)) {
-      _autoProduceTimer = setTimeout(() => { _apiCache.clear(); loadEpisodeProgress(pid, epNo); }, 4000);
+      _autoProduceTimer = setTimeout(() => { _apiCache.clear(); loadEpisodeProgress(pid, epNo); }, 2500);
+    } else {
+      _stopWfTicker();
     }
 
     const stCls = s => {
@@ -635,13 +662,34 @@ async function loadEpisodeProgress(pid, epNo) {
     const todos = d.pending_todos || [];
 
     // 严格按 6 态优先级渲染顶部状态横幅：running > blocked > failed > paused_gate1 > paused_gate2 > stale > complete
+    const _wfHealth = (wf && wf.health_state) || (apRunning ? "active" : "idle");
+    const _wfDotCls = (_wfHealth === "stall_warning" || _wfHealth === "rate_limited") ? "warn" : (_wfHealth === "waiting_upstream" ? "wait" : "");
+    const _wfBarCls = (_wfHealth === "stall_warning" || _wfHealth === "rate_limited") ? "warn" : "ok";
+    const _wfMetaBits = [];
+    if (wf && wf.elapsed_sec != null) _wfMetaBits.push(`已耗时 <b class="mono">${_fmtDurSec(wf.elapsed_sec)}</b>`);
+    if (apRunning && wf && wf.eta_sec != null && wf.eta_sec > 0) _wfMetaBits.push(`预计剩余 <b class="mono">~${_fmtDurSec(wf.eta_sec)}</b>`);
+    if (wf && wf.actual_cny > 0) _wfMetaBits.push(`本次实耗 <b class="mono">¥${Number(wf.actual_cny).toFixed(2)}</b>`);
+    if (apRunning && wf && wf.last_progress_sec_ago != null) _wfMetaBits.push(`${wf.last_progress_sec_ago <= 3 ? "刚刚推进" : `${wf.last_progress_sec_ago}s 前推进`}`);
+    const _wfDrillBtn = (wf && wf.run_id)
+      ? `<button class="btn ghost sm" style="height:24px;font-size:11px" onclick="openStandaloneModelLogs(${pid},${JSON.stringify((CUR && CUR.title) || "")},${Number(wf.run_id)})">调用日志 #${Number(wf.run_id)}</button>`
+      : "";
     let apBanner = "";
     if (flowState === "running") {
-      apBanner = `<div class="ep-todo-bar ok" style="margin-bottom:8px">
-           <div class="ep-todo-item">
-             <span><b>⚡ 后台全自动制片执行中：</b>${esc(ap.message || "处理中…")}</span>
-             <span class="muted" style="font-size:11px;white-space:nowrap">每 4 秒自动刷新 · 右上角可手动刷新或安全停止</span>
+      const liveText = (wf && wf.stall_warning && wf.stall_warning.message)
+        ? wf.stall_warning.message
+        : (wf && wf.rate_limit_sec_left > 0
+          ? `供应商限流冷却中（剩余 ${wf.rate_limit_sec_left}s 后继续）`
+          : (ap.message || (wf && wf.active_message) || "处理中…"));
+      apBanner = `<div class="wf-pulse-bar ${_wfBarCls}">
+           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+             <span class="wf-dot ${_wfDotCls}"></span>
+             <span><b>⚡ 后台全自动制片执行中：</b>${esc(liveText)}</span>
+             ${_wfMetaBits.length ? `<span class="muted" style="font-size:var(--fs-meta)">${_wfMetaBits.join(" · ")}</span>` : ""}
            </div>
+           <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+             ${_wfDrillBtn}
+             <span class="muted" style="font-size:11px;white-space:nowrap">2.5s 自动同步</span>
+           </span>
          </div>`;
     } else if (flowState === "blocked") {
       apBanner = `<div class="ep-todo-bar warn" style="margin-bottom:8px">
@@ -651,10 +699,17 @@ async function loadEpisodeProgress(pid, epNo) {
            </div>
          </div>`;
     } else if (flowState === "failed") {
+      const failCnt = Number((wf && wf.failed_items_count) || 0);
+      const retryItemsBtn = (wf && wf.run_id && failCnt > 0)
+        ? `<button class="btn ghost sm" style="height:24px;font-size:11px" onclick="retryWorkflowFailedItems(${Number(wf.run_id)},${pid},${epNo})">↻ 仅重试 ${failCnt} 个失败项</button>`
+        : "";
       apBanner = `<div class="ep-todo-bar warn" style="margin-bottom:8px">
            <div class="ep-todo-item">
              <span style="color:var(--bad)"><b>⚠ 上次自动制片中断：</b>${esc(ap.error || ap.message || "部分步骤执行失败")}</span>
-             <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">↻ 断点续跑补齐</button>
+             <span style="display:flex;gap:6px;flex-wrap:wrap">
+               ${retryItemsBtn}
+               <button class="btn sm" style="height:24px;font-size:11px" onclick="startEpisodeAutoProduce(${pid},${epNo},false,false)">↻ 断点续跑补齐</button>
+             </span>
            </div>
          </div>`;
     } else if (flowState === "paused_gate1") {
@@ -718,30 +773,73 @@ async function loadEpisodeProgress(pid, epNo) {
          </details>`
       : "";
 
+    // L2 可折叠实时执行流抽屉（展示正在进行的外部模型调用实时读秒 + 最近关键事件时间线）
+    let wfDrawerHtml = "";
+    if (wf && ((wf.in_flight && wf.in_flight.length) || (wf.recent_events && wf.recent_events.length))) {
+      const inF = Array.isArray(wf.in_flight) ? wf.in_flight : [];
+      const evs = Array.isArray(wf.recent_events) ? wf.recent_events : [];
+      const drawerKey = `wf_drawer_${pid}_${epNo}`;
+      const isOpen = window._WF_DRAWER_OPEN && window._WF_DRAWER_OPEN[drawerKey] != null
+        ? !!window._WF_DRAWER_OPEN[drawerKey]
+        : (apRunning && (inF.length > 0 || _wfHealth === "stall_warning" || _wfHealth === "rate_limited"));
+      const inflightHtml = inF.length
+        ? `<div class="wf-inflight">${inF.map(c => {
+            const overSla = Number(c.elapsed_sec || 0) >= Number(c.soft_sla_sec || 48);
+            const lbl = c.label || c.action || c.kind || "模型调用";
+            return `<span class="wf-inflight-chip ${overSla ? "warn" : ""}">
+              <span class="wf-dot ${overSla ? "warn" : "wait"}"></span>
+              <span>${esc(lbl)}</span>
+              ${c.model ? `<span class="muted mono">${esc(c.model)}</span>` : ""}
+              <b class="mono" data-wf-start="${Number(c.started_at || 0)}">${_fmtDurSec(c.elapsed_sec || 0)}</b>
+            </span>`;
+          }).join("")}</div>`
+        : "";
+      const evListHtml = evs.length
+        ? `<div class="wf-ev-list">${evs.slice(0, 16).map(ev => {
+            const tm = ev.created_at ? _mlogFmtHms(ev.created_at) : "";
+            return `<div class="wf-ev-row ${esc(ev.severity || "info")}">
+              <span>${ev.stage_key ? `<span class="muted mono">[${esc(ev.stage_key)}]</span> ` : ""}${esc(ev.message || ev.event_type)}</span>
+              <span class="muted mono" style="flex:none">${esc(tm)}</span>
+            </div>`;
+          }).join("")}</div>`
+        : `<div class="muted" style="padding-top:6px;font-size:var(--fs-meta)">暂无执行事件</div>`;
+      wfDrawerHtml = `<details class="wf-drawer" ${isOpen ? "open" : ""} ontoggle="window._WF_DRAWER_OPEN=window._WF_DRAWER_OPEN||{};window._WF_DRAWER_OPEN['${drawerKey}']=this.open">
+          <summary>
+            <span>实时执行流 · 运行 #${Number(wf.run_id)}（${inF.length ? `${inF.length} 个模型调用进行中` : `最近 ${evs.length} 条轨迹`}）</span>
+            <span style="display:inline-flex;align-items:center;gap:8px">
+              ${_wfMetaBits.length && !apRunning ? `<span class="muted" style="font-size:var(--fs-meta)">${_wfMetaBits.join(" · ")}</span>` : ""}
+              ${!apRunning ? _wfDrillBtn : ""}
+            </span>
+          </summary>
+          ${inflightHtml}
+          ${evListHtml}
+        </details>`;
+    }
+
     let todoHtml = "";
     if (flowState === "complete") {
       todoHtml = `<div class="ep-todo-bar ok">
           <div class="ep-todo-item">
-            <span><b>✓ 第 ${epNo} 集全部 6 个制作步骤已 100% 完成</b>（剧本 · 连续分镜 · 关键帧 · 台词配音 · ${isAnimOnly ? "动态漫运镜" : "画面渲染"} · 完整 MP4 成片均已就绪）</span>
+            <span><b>✓ 第 ${epNo} 集全部制作步骤已 100% 完成</b>（剧本 · 连续分镜 · 资产锚定 · 关键帧 · 台词配音 · ${isAnimOnly ? "动态漫运镜" : "画面渲染"} · 完整 MP4 成片均已就绪）</span>
             <button class="btn sm" onclick="jumpToComposedEpisode(${epNo})">▶ 审片与下载</button>
           </div>
-        </div>`;
+        </div>${wfDrawerHtml}`;
     } else if (flowState === "running") {
-      todoHtml = `${apBanner}${todos.length ? `<div class="ep-todo-bar muted-queue">
+      todoHtml = `${apBanner}${wfDrawerHtml}${todos.length ? `<div class="ep-todo-bar muted-queue">
           <div style="font-weight:600;font-size:12px">后台队列按序执行中（待完成 ${todos.length} 项 · 无需重复点击）</div>
           ${todos.map(t => `<div class="ep-todo-item"><span>• ${esc(t.text)}</span><span class="muted" style="font-size:11px">自动排队中</span></div>`).join("")}
         </div>` : ""}${histAnimBar}`;
     } else if (flowState === "paused_gate1" || flowState === "paused_gate2") {
       // 门禁待审态不暴露可绕过门禁的烧钱待办按钮
-      todoHtml = `${apBanner}${histAnimBar}`;
+      todoHtml = `${apBanner}${wfDrawerHtml}${histAnimBar}`;
     } else if (flowState === "idle" && !d.export_ready) {
       // 全新 0 镜空项目：简洁只读引导，不再重复堆 2 个打架的「运行流水线」按钮
       todoHtml = `<div class="ep-todo-bar muted-queue">
           <div style="font-weight:600;color:var(--ink);font-size:12px">尚未启动第 ${epNo} 集制作</div>
           <div style="font-size:12px">推荐先在上方选好画质档位，然后点击 <b>🎨 Gate 1 锁资产+试音</b>（仅花约 5% 成本先审角色颜值与声线），或点击右上角 <b>▾</b> 直接一键全自动出片 / 仅生成剧本精修。</div>
-        </div>`;
+        </div>${wfDrawerHtml}`;
     } else {
-      todoHtml = `${apBanner}${todos.length ? `<div class="ep-todo-bar warn">
+      todoHtml = `${apBanner}${wfDrawerHtml}${todos.length ? `<div class="ep-todo-bar warn">
           <div style="font-weight:600;color:var(--ink);font-size:12px">待完成事项（${todos.length} 项）</div>
           ${todos.map(t => `<div class="ep-todo-item">
             <span>• ${esc(t.text)}</span>
@@ -873,12 +971,22 @@ async function loadEpisodeProgress(pid, epNo) {
       ${policyConfigBar}
       <div class="ep-prog-bar"><i class="${d.is_complete ? "done" : ""}" style="width:${Math.min(100, d.overall_pct || 0)}%"></i></div>
       <div class="ep-prog-steps">
-        ${(d.steps || []).map(s => `<button type="button" class="ep-step ${stCls(s)}" onclick="pickStage('${esc(s.stage || "M5 摄影")}')" title="${esc(s.detail || "")}">
+        ${(d.steps || []).map(s => {
+          const durTxt = s.duration_ms && s.duration_ms >= 1000 ? ` · ${_fmtDurSec(s.duration_ms / 1000)}` : "";
+          const pctVal = Math.max(0, Math.min(100, Number(s.pct || 0)));
+          return `<button type="button" class="ep-step ${stCls(s)}" onclick="pickStage('${esc(s.stage || "M5 摄影")}')" title="${esc(s.detail || "")}">
           <div class="ep-step-top"><span>${esc(s.label)}</span>${stBadge(s)}</div>
-          <div class="ep-step-det">${esc(s.detail || "")}</div>
-        </button>`).join("")}
+          <div class="ep-step-det">${esc(s.detail || "")}${durTxt ? `<span class="mono">${esc(durTxt)}</span>` : ""}</div>
+          <div class="ep-step-mini"><i style="width:${pctVal}%"></i></div>
+        </button>`;
+        }).join("")}
       </div>
       ${todoHtml}`;
+    if (apRunning && wf && wf.in_flight && wf.in_flight.length) {
+      _startWfTicker();
+    } else {
+      _stopWfTicker();
+    }
 
     // 同步全页顶栏、摘要条、跨集运行角标与当前集写锁
     syncWorkspaceFlowState(pid, epNo, d);
@@ -900,6 +1008,19 @@ async function loadEpisodeProgress(pid, epNo) {
       _autoProduceTimer = setTimeout(() => { _apiCache.clear(); loadEpisodeProgress(pid, epNo); }, 8000);
     }
   }
+}
+async function retryWorkflowFailedItems(runId, pid, epNo) {
+  try {
+    toast(`正在精准重试运行 #${runId} 的失败项（已完成资产 0 重复付费）…`);
+    const r = await api(`/api/runs/${runId}/retry-failed`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resume_pipeline: true }),
+    });
+    toast(`精准重试完成：成功 ${r.succeeded || 0}/${r.retried || 0}${r.resumed ? "，已自动续跑后续步骤" : ""}`);
+    _apiCache.clear();
+    loadEpisodeProgress(pid, epNo);
+  } catch (e) { toast("精准重试失败：" + e.message); }
 }
 async function cancelEpisodeAutoProduce(pid, epNo) {
   confirmDialog(

@@ -534,6 +534,8 @@ def list_model_call_logs(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -545,11 +547,12 @@ def list_model_call_logs(
     limit: int = 50,
     offset: int = 0,
 ):
-    """查询大模型接口调用日志明细（支持按项目/日期/类型/模型/状态过滤与分页）。"""
+    """查询大模型接口调用日志明细（支持按项目/运行ID/阶段/日期/类型/模型/状态过滤与分页）。"""
     with Session() as s:
         return jobs_call_logs.query_model_call_logs(
             s,
             project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            run_id=run_id, stage_key=stage_key,
             kind=kind, vendor=vendor, model=model, action=action,
             status=status, operation=operation, date_from=date_from, date_to=date_to,
             limit=limit, offset=offset,
@@ -561,6 +564,8 @@ def get_model_call_logs_analytics(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -575,6 +580,7 @@ def get_model_call_logs_analytics(
         return jobs_call_logs.analyze_model_call_logs(
             s,
             project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            run_id=run_id, stage_key=stage_key,
             kind=kind, vendor=vendor, model=model, action=action,
             status=status, operation=operation, date_from=date_from, date_to=date_to,
         )
@@ -585,6 +591,8 @@ def export_model_call_logs_csv_api(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -600,6 +608,7 @@ def export_model_call_logs_csv_api(
         csv_text = jobs_call_logs.export_model_call_logs_csv(
             s,
             project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            run_id=run_id, stage_key=stage_key,
             kind=kind, vendor=vendor, model=model, action=action,
             status=status, operation=operation, date_from=date_from, date_to=date_to,
             max_rows=max_rows,
@@ -617,6 +626,8 @@ def list_project_model_call_logs(
     project_id: int,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -633,6 +644,7 @@ def list_project_model_call_logs(
         return jobs_call_logs.query_model_call_logs(
             s,
             project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            run_id=run_id, stage_key=stage_key,
             kind=kind, vendor=vendor, model=model, action=action,
             status=status, operation=operation, date_from=date_from, date_to=date_to,
             limit=limit, offset=offset,
@@ -644,6 +656,8 @@ def get_project_model_call_logs_analytics(
     project_id: int,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -658,6 +672,7 @@ def get_project_model_call_logs_analytics(
         return jobs_call_logs.analyze_model_call_logs(
             s,
             project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+            run_id=run_id, stage_key=stage_key,
             kind=kind, vendor=vendor, model=model, action=action,
             status=status, operation=operation, date_from=date_from, date_to=date_to,
         )

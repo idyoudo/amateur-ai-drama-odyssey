@@ -11,6 +11,7 @@ from apps.api.core import (
 from apps.api.core import _enforce_project_budget_guard, _project_character_maps
 
 router = APIRouter()
+_PROJECT_META_LOCK = threading.Lock()
 
 @router.post("/api/dramas/{project_id}/characters/auto-cast-voices")
 def auto_cast_project_voices(project_id: int, body: dict = None):
@@ -712,20 +713,21 @@ def generate_prop_anchors(project_id: int, body: dict = None):
             prop["anchor_prompt"] = base_pr
             gen_cnt += 1
 
-        # 短写事务：每完成 1 项道具立刻原子落盘产物与用量，进度与账单毫秒级对外可见
-        with Session() as s_w:
-            p_w = s_w.get(jobs_db.Project, project_id)
-            if p_w is not None:
-                sm_w = dict(p_w.source_meta or {})
-                sm_w["props"] = [dict(x) for x in merged_props]
-                sm_w["aesthetic_preset"] = aesthetic_preset["key"]
-                p_w.source_meta = sm_w
-                flag_modified(p_w, "source_meta")
-            for u_kind, u_act, u_mod, u_usage, u_imgs, u_ms in usage_records:
-                _record_usage(s_w, u_kind, u_act, u_mod,
-                              project_id=project_id, usage=u_usage,
-                              image_count=u_imgs, elapsed_ms=u_ms)
-            s_w.commit()
+        # 短写事务（持进程级项目锁防场景/道具并行写 source_meta 丢键）：每完成 1 项道具立刻原子落盘产物与用量
+        with _PROJECT_META_LOCK:
+            with Session() as s_w:
+                p_w = s_w.get(jobs_db.Project, project_id)
+                if p_w is not None:
+                    sm_w = dict(p_w.source_meta or {})
+                    sm_w["props"] = [dict(x) for x in merged_props]
+                    sm_w["aesthetic_preset"] = aesthetic_preset["key"]
+                    p_w.source_meta = sm_w
+                    flag_modified(p_w, "source_meta")
+                for u_kind, u_act, u_mod, u_usage, u_imgs, u_ms in usage_records:
+                    _record_usage(s_w, u_kind, u_act, u_mod,
+                                  project_id=project_id, usage=u_usage,
+                                  image_count=u_imgs, elapsed_ms=u_ms)
+                s_w.commit()
 
         _emit_prog({
             "phase": "prop_done",
@@ -955,19 +957,20 @@ def generate_location_anchors(project_id: int, body: dict = None):
                 loc["reverse_image_key"] = "mock/location_%s_reverse.png" % (lid or "01")
                 reverse_generated += 1
 
-        # 短写事务：每张定景图完成后立即原子落库产物与用量
-        with Session() as s_w:
-            p_w = s_w.get(jobs_db.Project, project_id)
-            if p_w is not None:
-                sm_w = dict(p_w.source_meta or {})
-                sm_w["locations"] = [dict(x) if isinstance(x, dict) else x for x in locs]
-                p_w.source_meta = sm_w
-                flag_modified(p_w, "source_meta")
-            for u_kind, u_act, u_mod, u_usage, u_imgs, u_ms in loc_usage_recs:
-                _record_usage(s_w, u_kind, u_act, u_mod,
-                              project_id=project_id, usage=u_usage,
-                              image_count=u_imgs, elapsed_ms=u_ms)
-            s_w.commit()
+        # 短写事务（持进程级项目锁防场景/道具并行写 source_meta 丢键）：每张定景图完成后立即原子落库产物与用量
+        with _PROJECT_META_LOCK:
+            with Session() as s_w:
+                p_w = s_w.get(jobs_db.Project, project_id)
+                if p_w is not None:
+                    sm_w = dict(p_w.source_meta or {})
+                    sm_w["locations"] = [dict(x) if isinstance(x, dict) else x for x in locs]
+                    p_w.source_meta = sm_w
+                    flag_modified(p_w, "source_meta")
+                for u_kind, u_act, u_mod, u_usage, u_imgs, u_ms in loc_usage_recs:
+                    _record_usage(s_w, u_kind, u_act, u_mod,
+                                  project_id=project_id, usage=u_usage,
+                                  image_count=u_imgs, elapsed_ms=u_ms)
+                s_w.commit()
 
         _emit_prog({
             "phase": "location_done",

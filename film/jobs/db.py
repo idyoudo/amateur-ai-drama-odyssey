@@ -208,12 +208,16 @@ class ModelCallLog(Base):
         Index("ix_model_call_logs_model_status", "model", "status"),
         Index("ix_model_call_logs_started_at", "started_at"),
         Index("ix_model_call_logs_task_id", "provider_task_id"),
+        Index("ix_model_call_logs_run_stage", "run_id", "stage_key"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(Integer, nullable=True)
     episode_id: Mapped[int] = mapped_column(Integer, nullable=True)
     shot_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    stage_key: Mapped[str] = mapped_column(String(32), nullable=True)
+    item_id: Mapped[int] = mapped_column(Integer, nullable=True)
     call_date: Mapped[str] = mapped_column(String(10), nullable=False)
     started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=False, default=_now)
     ended_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=False, default=_now)
@@ -568,6 +572,136 @@ class BatchRun(Base):
     updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
 
 
+class WorkflowRun(Base):
+    """四层工作流控制面 L1：一次制片运行实例（单集/门禁/批量统一生命周期）。"""
+    __tablename__ = "workflow_runs"
+    __table_args__ = (
+        Index("ix_workflow_runs_proj_ep", "project_id", "episode_id", "id"),
+        Index("ix_workflow_runs_job", "job_id"),
+        Index("ix_workflow_runs_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    episode_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    batch_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    run_kind: Mapped[str] = mapped_column(String(32), default="episode_produce")
+    quality_tier: Mapped[str] = mapped_column(String(32), default="commercial_hybrid")
+    status: Mapped[str] = mapped_column(String(32), default="queued")
+    policy_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    progress_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    eta_sec: Mapped[int] = mapped_column(Integer, nullable=True)
+    estimated_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    actual_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    active_summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    error_message: Mapped[str] = mapped_column(Text, nullable=True)
+    started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    last_progress_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class WorkflowStage(Base):
+    """四层工作流控制面 L2：显式 DAG 阶段节点（与 UI 进度卡片 1:1 绑定）。"""
+    __tablename__ = "workflow_stages"
+    __table_args__ = (
+        UniqueConstraint("run_id", "stage_key", name="uq_workflow_stage_run_key"),
+        Index("ix_workflow_stages_run_order", "run_id", "order_no"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    stage_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    order_no: Mapped[int] = mapped_column(Integer, default=0)
+    depends_on: Mapped[dict] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    weight: Mapped[float] = mapped_column(Float, default=0.0)
+    total_items: Mapped[int] = mapped_column(Integer, default=0)
+    done_items: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_items: Mapped[int] = mapped_column(Integer, default=0)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    eta_sec: Mapped[int] = mapped_column(Integer, nullable=True)
+    detail: Mapped[str] = mapped_column(String(256), default="")
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class WorkflowItem(Base):
+    """四层工作流控制面 L3：原子工作单元（单角色/单场景/单道具/单镜/单句配音/单视频）。"""
+    __tablename__ = "workflow_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "stage_key", "item_key", name="uq_workflow_item_run_stage_key"),
+        Index("ix_workflow_items_run_stage_status", "run_id", "stage_key", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    stage_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    stage_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    item_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    item_type: Mapped[str] = mapped_column(String(32), default="generic")
+    label: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    idempotency_key: Mapped[str] = mapped_column(String(256), nullable=True)
+    input_fingerprint: Mapped[str] = mapped_column(String(128), nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    attempt_limit: Mapped[int] = mapped_column(Integer, default=2)
+    provider_task_id: Mapped[str] = mapped_column(String(128), nullable=True)
+    active_model: Mapped[str] = mapped_column(String(128), nullable=True)
+    call_started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    artifact_url: Mapped[str] = mapped_column(Text, nullable=True)
+    error_class: Mapped[str] = mapped_column(String(32), nullable=True)
+    error_message: Mapped[str] = mapped_column(String(512), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    started_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[_dt.datetime] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class WorkflowEvent(Base):
+    """四层工作流控制面 L4：追加型执行轨迹事件流（支撑实时活动流与游标增量拉取）。"""
+    __tablename__ = "workflow_events"
+    __table_args__ = (
+        Index("ix_workflow_events_run_id", "run_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    stage_key: Mapped[str] = mapped_column(String(32), nullable=True)
+    item_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default="info")
+    message: Mapped[str] = mapped_column(String(512), default="")
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now)
+
+
+class ProviderQuota(Base):
+    """跨任务共享供应商限流与冷却状态表（Phase 2：按 vendor+kind 全局平滑退避，杜绝多任务雪崩 429）。"""
+    __tablename__ = "provider_quotas"
+    __table_args__ = (
+        UniqueConstraint("vendor", "kind", name="uq_provider_quota_vendor_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(48), nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=3)
+    cooldown_until: Mapped[float] = mapped_column(Float, default=0.0)
+    consecutive_429: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str] = mapped_column(String(256), default="")
+    updated_at: Mapped[_dt.datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
 def configure_sqlite_pragmas(engine):
     """为 SQLite 启用 WAL 模式与高并发 PRAGMA，避免 500 集批量写入锁库。"""
     if engine.dialect.name != "sqlite":
@@ -604,6 +738,15 @@ def ensure_schema_upgrades(engine):
             if "payload" not in cols:
                 conn.execute(_sa_text("ALTER TABLE jobs ADD COLUMN payload %s" % json_sql))
 
+        if insp.has_table("model_call_logs"):
+            mcols = {c["name"] for c in insp.get_columns("model_call_logs")}
+            if "run_id" not in mcols:
+                conn.execute(_sa_text("ALTER TABLE model_call_logs ADD COLUMN run_id INTEGER"))
+            if "stage_key" not in mcols:
+                conn.execute(_sa_text("ALTER TABLE model_call_logs ADD COLUMN stage_key VARCHAR(32)"))
+            if "item_id" not in mcols:
+                conn.execute(_sa_text("ALTER TABLE model_call_logs ADD COLUMN item_id INTEGER"))
+
         ddl_indexes = [
             "CREATE INDEX IF NOT EXISTS ix_jobs_project_status_type ON jobs (project_id, status, type)",
             "CREATE INDEX IF NOT EXISTS ix_jobs_batch ON jobs (batch_id)",
@@ -618,6 +761,14 @@ def ensure_schema_upgrades(engine):
             "CREATE INDEX IF NOT EXISTS ix_model_call_logs_model_status ON model_call_logs (model, status)",
             "CREATE INDEX IF NOT EXISTS ix_model_call_logs_started_at ON model_call_logs (started_at)",
             "CREATE INDEX IF NOT EXISTS ix_model_call_logs_task_id ON model_call_logs (provider_task_id)",
+            "CREATE INDEX IF NOT EXISTS ix_model_call_logs_run_stage ON model_call_logs (run_id, stage_key)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_runs_proj_ep ON workflow_runs (project_id, episode_id, id)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_runs_job ON workflow_runs (job_id)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_runs_status ON workflow_runs (status)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_stages_run_order ON workflow_stages (run_id, order_no)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_items_run_stage_status ON workflow_items (run_id, stage_key, status)",
+            "CREATE INDEX IF NOT EXISTS ix_workflow_events_run_id ON workflow_events (run_id, id)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_provider_quota_vendor_kind ON provider_quotas (vendor, kind)",
         ]
         for stmt in ddl_indexes:
             try:

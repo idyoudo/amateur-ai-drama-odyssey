@@ -13,6 +13,7 @@ from apps.api.core import (
 from apps.api.core import _enforce_project_budget_guard, _profiles_raw_map
 
 router = APIRouter()
+_SHOT_WRITE_LOCK = threading.Lock()
 
 @router.post("/api/dramas/{project_id}/shots/generate")
 def gen_shots(project_id: int, episode: Optional[int] = None, force: bool = False):
@@ -687,11 +688,19 @@ def batch_shots(project_id: int, body: dict):
                                       elapsed_ms=_lf_s.get("elapsed_ms") or 0)
                     rw = sw.get(jobs_db.Shot, snap["id"])
                     if rw is not None:
-                        rw.continuity = dict(cont)
+                        prev_c = dict(rw.continuity or {})
+                        merged_c = dict(prev_c)
+                        merged_c.update(cont)
+                        # 保护并发配音线程已写入的 voice_* 键，杜绝关键帧/配音并行流水线互相覆盖 continuity
+                        for _vk in ("voice_url", "voice_key", "voice_duration_sec", "voice_pitch_ratio", "voice_emotion", "voice_words", "voice_text"):
+                            if prev_c.get(_vk) and not cont.get(_vk):
+                                merged_c[_vk] = prev_c[_vk]
+                        rw.continuity = merged_c
                         flag_modified(rw, "continuity")
                         rw.image_key = url
                         rw.status = "已生成"
-                _short_commit(_save_final)
+                with _SHOT_WRITE_LOCK:
+                    _short_commit(_save_final)
                 if media_cache.is_media_url(url):
                     last_frame_url = url
                 sc_generated += 1
@@ -724,8 +733,9 @@ def batch_shots(project_id: int, body: dict):
             generated += g
             failed.extend(fl)
     else:
+        import contextvars as _cv_b
         with _TPE_b(max_workers=max_workers) as pool:
-            futs = [pool.submit(_run_scene_group, sk, grp) for sk, grp in scene_groups.items()]
+            futs = [pool.submit(_cv_b.copy_context().run, _run_scene_group, sk, grp) for sk, grp in scene_groups.items()]
             for fut in _as_comp_b(futs):
                 g, fl = fut.result()
                 generated += g
@@ -1439,22 +1449,154 @@ def safe_regenerate_shot(shot_id: int, body: dict = None):
 
 @router.post("/api/shots/{shot_id}/voice")
 def gen_shot_voice(shot_id: int, body: dict = None):
-    """导演单镜情感演戏配音（CosyVoice v2/v3 instruction 情绪控制 + 差异化音色），返回音频 URL。"""
+    """导演单镜情感演戏配音（短读释连接 → 无锁外呼 TTS/变调 → 2ms 短锁合并落盘，真正支持多镜并发且零阻塞关键帧写库）。"""
+    from film import acting as acting_mod, preflight_qc as _pqc
+    from film.suppliers import adapter as sup_adapter
     body = body or {}
+
+    # 1) 短读事务：取出镜头、台词、说话人与角色音色，立刻释放数据库连接
     with Session() as s:
         sh = s.get(jobs_db.Shot, shot_id)
         if sh is None:
             raise HTTPException(status_code=404, detail="镜头不存在")
-        text = (body.get("text") or sh.dialogue or "").strip()
-        if not text:
+        raw_text = (body.get("text") or sh.dialogue or "").strip()
+        if not raw_text:
             raise HTTPException(status_code=422, detail="请先填写本镜台词再配音")
-        try:
-            cont, real_mode = _synthesize_shot_voice_in_session(s, sh, body)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
-        s.commit()
-    return {"shot_id": shot_id, "status": "已完成", "voice_url": (cont or {}).get("voice_url"),
-            "voice_key": (cont or {}).get("voice_key"), "acting_instruction": (cont or {}).get("acting_instruction") or "",
+        sh_project_id = int(sh.project_id)
+        sh_episode_id = sh.episode_id
+        sh_shot_no = int(sh.shot_no or 0)
+        sh_chars = list(sh.characters or [])
+        cont_snap = dict(sh.continuity or {})
+        voice = (body.get("voice") or "").strip()
+        speaker_name = str(cont_snap.get("speaker") or "").strip()
+        lookup_names = ([speaker_name] if speaker_name else []) + sh_chars
+        char_persona = ""
+        if lookup_names:
+            all_chars = s.scalars(select(jobs_db.Character).where(
+                jobs_db.Character.project_id == sh_project_id)).all()
+            by_cname = {c.name: c for c in all_chars if c.name}
+            ckeys = list(by_cname.keys())
+            for cand_name in lookup_names:
+                c_row = by_cname.get(cand_name)
+                if c_row is None and cand_name:
+                    m_nm = _pqc._match_char_name(cand_name, ckeys)
+                    if m_nm:
+                        c_row = by_cname.get(m_nm)
+                if c_row is not None:
+                    if not voice and c_row.voice_key and c_row.voice_key != "v1":
+                        voice = c_row.voice_key
+                    bib = ((c_row.source_meta or {}).get("bible") or {})
+                    per = bib.get("persona") or {}
+                    parts = [str(per.get("archetype") or bib.get("archetype") or "").strip(),
+                             str(per.get("speech_style") or bib.get("speech_style") or "").strip()]
+                    char_persona = "、".join([x for x in parts if x])[:36]
+                    if voice:
+                        break
+
+    tts_text, sub_text, extra_cues = acting_mod.normalize_tts_text(raw_text)
+    if not tts_text:
+        raise HTTPException(status_code=422, detail="请先填写有效台词再配音")
+    tts_cfg = resolve_hook("_project_model_config", _project_model_config)(sh_project_id).get("tts", {})
+    tts_ad = sup_adapter.make_adapter("tts", tts_cfg)
+    real_mode = not isinstance(tts_ad, sup_adapter.MockProvider)
+    merged_delivery = "，".join(x for x in (
+        str(body.get("vocal_delivery") or cont_snap.get("vocal_delivery") or "").strip(),
+        extra_cues,
+    ) if x)
+    acting_spec = acting_mod.resolve_vocal_acting(
+        emotion=str(body.get("emotion") or cont_snap.get("emotion") or ""),
+        dialogue=tts_text,
+        vocal_delivery=merged_delivery,
+        char_persona=char_persona,
+        voice_key=voice,
+    )
+    voice_patch = {}
+    usage_pack = None
+
+    # 2) 无事务、无写锁执行外部 TTS 与变调处理，3 路配音真正并发执行
+    try:
+        if real_mode:
+            with sup_call_logger.call_context(project_id=sh_project_id, episode_id=sh_episode_id, shot_id=shot_id, action="shot_voice"):
+                sub = tts_ad.submit({
+                    "prompt": tts_text,
+                    "voice": voice or "longanlufeng",
+                    "instruction": acting_spec["instruction"],
+                    "rate": acting_spec["rate"],
+                })
+            raw_voice_url = str(sub.get("url") or "").strip()
+            audio_bytes = sub.get("audio_bytes")
+            voice_patch["source_voice_url"] = raw_voice_url
+            if audio_bytes:
+                import tempfile as _tf_ab
+                with _tf_ab.TemporaryDirectory(prefix="aado_ttsb_") as _td_ab:
+                    raw_mp3 = os.path.join(_td_ab, "shot_%d_raw.mp3" % sh_shot_no)
+                    with open(raw_mp3, "wb") as _fp_ab:
+                        _fp_ab.write(audio_bytes)
+                    persisted_voice_url = media_cache.persist_local_media(raw_mp3, kind="audio", default_ext=".mp3")
+            else:
+                persisted_voice_url = media_cache.persist_remote_media(
+                    raw_voice_url, kind="audio", default_ext=".mp3", strict=True
+                )
+            pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
+            pitch_applied = False
+            local_v_in = media_cache.local_media_path(persisted_voice_url)
+            if local_v_in:
+                import tempfile as _tf_vp
+                with _tf_vp.TemporaryDirectory(prefix="aado_vpitch_") as _td_vp:
+                    shifted_mp3 = os.path.join(_td_vp, "shot_%d_proc.mp3" % sh_shot_no)
+                    if acting_mod.apply_vocal_timbre_shift(local_v_in, shifted_mp3, pitch_ratio=pitch_ratio, trim_silence=True):
+                        if os.path.exists(shifted_mp3) and os.path.getsize(shifted_mp3) > 256:
+                            persisted_voice_url = media_cache.persist_local_media(
+                                shifted_mp3, kind="audio", default_ext=".mp3")
+                            pitch_applied = abs(pitch_ratio - 1.0) >= 0.025
+            voice_patch.update({
+                "voice_url": persisted_voice_url,
+                "voice_status": "已完成",
+                "voice_key": voice or "longanlufeng",
+                "voice_actual_key": sub.get("actual_voice") or (voice or "longanlufeng"),
+                "voice_pitch_ratio": round(pitch_ratio, 3),
+                "voice_pitch_applied": pitch_applied,
+                "acting_applied": bool(sub.get("acting_applied", True)),
+                "tts_fallback_reason": sub.get("fallback_reason") or "",
+                "acting_instruction": acting_spec["instruction"],
+                "acting_rate": acting_spec["rate"],
+            })
+            usage_pack = (tts_cfg.get("model", ""), sub.get("usage"), sub.get("audio_chars") or len(tts_text), sub.get("elapsed_ms") or 0)
+        else:
+            pitch_ratio = acting_mod.get_voice_pitch_ratio(voice or "longanlufeng", tts_cfg.get("model", ""))
+            voice_patch.update({
+                "voice_url": "mock/shot_%d_voice.mp3" % sh_shot_no,
+                "voice_status": "已完成",
+                "voice_key": voice or "longanlufeng",
+                "voice_actual_key": voice or "longanlufeng",
+                "voice_pitch_ratio": round(pitch_ratio, 3),
+                "voice_pitch_applied": False,
+                "acting_applied": True,
+                "tts_fallback_reason": "",
+                "acting_instruction": acting_spec["instruction"],
+                "acting_rate": acting_spec["rate"],
+            })
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="单镜配音失败：%s" % e)
+
+    # 3) 2ms 短锁合并落盘：仅覆盖 voice/acting 相关键，绝不覆盖并发关键帧写入的字段
+    with _SHOT_WRITE_LOCK:
+        with Session() as s_w:
+            sh_w = s_w.get(jobs_db.Shot, shot_id)
+            if sh_w is None:
+                raise HTTPException(status_code=404, detail="镜头不存在")
+            sh_w.dialogue = sub_text or raw_text
+            merged_c = dict(sh_w.continuity or {})
+            merged_c.update(voice_patch)
+            sh_w.continuity = merged_c
+            flag_modified(sh_w, "continuity")
+            if usage_pack is not None:
+                _record_usage(s_w, "tts", "shot_voice", usage_pack[0],
+                              project_id=sh_project_id, episode_id=sh_episode_id,
+                              usage=usage_pack[1], audio_chars=usage_pack[2], elapsed_ms=usage_pack[3])
+            s_w.commit()
+    return {"shot_id": shot_id, "status": "已完成", "voice_url": voice_patch.get("voice_url"),
+            "voice_key": voice_patch.get("voice_key"), "acting_instruction": voice_patch.get("acting_instruction") or "",
             "real": real_mode}
 
 

@@ -834,13 +834,33 @@ def _resolve_project_image_cfg(project_id: int, quality_tier: str = None):
     return chain[0], (chain[1:] if len(chain) >= 2 else None)
 
 
+def _is_transient_rate_limit(exc_obj) -> bool:
+    sc = getattr(exc_obj, "status_code", None)
+    msg_l = str(exc_obj or "").lower()
+    if sc == 402 or any(k in msg_l for k in ("402", "余额不足", "balance not enough", "billing_disabled", "setlimitexceeded")):
+        return False
+    return sc == 429 or ("429" in msg_l) or ("rate limit" in msg_l) or ("resource_exhausted" in msg_l) or ("throttl" in msg_l)
+
+
 def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
-    """提交生图任务；支持 3 跳完整降级链（Gemini → Seedream → 主方案），前序遇确定性拒绝/配额不足自动无缝降级；
+    """提交生图任务；支持共享供应商并发槽 + 同集画风锁（429 优先冷却重试主模型再考虑降级）+ 3 跳降级链；
     严格遵守零双扣铁律：对 ReadTimeout 等「请求已发出、结果不明」超时绝不跨商重提，避免重复付费。
     """
+    import time as _t_img
+    from film.jobs import rate_limit as _rl_img
     from film.suppliers import adapter as sup_adapter, adapters as sup_adapters
+
+    vendor = sup_call_logger.detect_vendor((img_cfg or {}).get("api_url"), (img_cfg or {}).get("model"), type(img_ad).__name__)
+    max_conc = 2 if vendor == "google" else 3
+
+    def _call_primary():
+        with _rl_img.provider_slot(Session, vendor, "image", max_concurrency=max_conc):
+            res = img_ad.submit(payload)
+            _rl_img.clear_rate_limit(Session, vendor, "image")
+            return res
+
     try:
-        sub = img_ad.submit(payload)
+        sub = _call_primary()
         return sub, img_cfg, ""
     except sup_adapters.ProviderError as first_err:
         err_low = str(first_err).lower()
@@ -851,6 +871,21 @@ def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
         )
         if is_post_send_timeout:
             raise first_err
+
+        # 同集画风锁护栏：遇 429 瞬态限流先写共享冷却并重试原主力模型 1 次，避免并发撞限流切模型引发同集画风分裂！
+        if _is_transient_rate_limit(first_err):
+            ov_delay = os.environ.get("AADO_429_RETRY_DELAY_SEC", "").strip()
+            base_s = float(ov_delay) if ov_delay else 8.0
+            rl_info = _rl_img.record_rate_limit(Session, vendor, "image", base_sec=base_s, max_sec=max(base_s, 32.0), error=str(first_err)[:160])
+            wait_s = min(base_s, float(rl_info.get("cool_sec") or base_s)) if ov_delay else float(rl_info.get("cool_sec") or base_s)
+            if wait_s > 0:
+                _t_img.sleep(wait_s)
+            try:
+                sub_r = _call_primary()
+                return sub_r, img_cfg, ""
+            except sup_adapters.ProviderError as retry_err:
+                first_err = retry_err
+
         fb_list = []
         if isinstance(fallback_cfg, (list, tuple)):
             fb_list = [x for x in fallback_cfg if isinstance(x, dict) and sup_config.is_configured(x)]
@@ -860,8 +895,10 @@ def _submit_image_with_fallback(img_ad, img_cfg, fallback_cfg, payload):
         prev_model = img_cfg.get("model") or "flagship"
         for idx_fb, fb in enumerate(fb_list):
             try:
+                fb_vendor = sup_call_logger.detect_vendor(fb.get("api_url"), fb.get("model"), "image")
                 fb_ad = sup_adapter.make_adapter("image", fb)
-                sub_fb = fb_ad.submit(payload)
+                with _rl_img.provider_slot(Session, fb_vendor, "image", max_concurrency=(2 if fb_vendor == "google" else 3)):
+                    sub_fb = fb_ad.submit(payload)
                 lbl = "降级主方案" if idx_fb == len(fb_list) - 1 else "降级备选"
                 return sub_fb, fb, ("旗舰生图(%s)%s(%s)：%s" % (prev_model, lbl, fb.get("model") or "fallback", str(last_err)[:110]))
             except sup_adapters.ProviderError as e_fb:

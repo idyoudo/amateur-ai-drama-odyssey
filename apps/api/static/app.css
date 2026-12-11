@@ -1007,8 +1007,8 @@ input.invalid,select.invalid{border-color:var(--bad);box-shadow:0 0 0 4px rgba(2
 .ep-prog-bar{height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin-bottom:12px}
 .ep-prog-bar>i{display:block;height:100%;border-radius:999px;background:var(--accent);transition:width .25s var(--ease)}
 .ep-prog-bar>i.done{background:var(--ok)}
-.ep-prog-steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
-@media (max-width:1100px){.ep-prog-steps{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.ep-prog-steps{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}
+@media (max-width:1280px){.ep-prog-steps{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (max-width:640px){.ep-prog-steps{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .ep-step{border:1px solid var(--line);border-radius:var(--radius-md);padding:9px 11px;background:var(--surface-2);
   cursor:pointer;text-align:left;transition:border-color .14s,background .14s;min-width:0}
@@ -1019,7 +1019,29 @@ input.invalid,select.invalid{border-color:var(--bad);box-shadow:0 0 0 4px rgba(2
 .ep-step.run{border-color:var(--accent-line);background:var(--accent-soft)}
 .ep-step.active-pulse{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .ep-step-top{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:var(--fs-meta);font-weight:600;color:var(--ink);margin-bottom:3px}
-.ep-step-det{font-size:11px;color:var(--dim);line-height:1.45;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.ep-step-det{font-size:var(--fs-meta);color:var(--dim);line-height:1.45;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.ep-step-mini{height:3px;border-radius:var(--radius-pill);background:var(--line);overflow:hidden;margin-top:6px}
+.ep-step-mini>i{display:block;height:100%;border-radius:var(--radius-pill);background:var(--accent);transition:width .25s var(--ease)}
+.ep-step.done .ep-step-mini>i{background:var(--ok)}
+.wf-pulse-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;margin-top:10px;border-radius:var(--radius-md);border:1px solid var(--line);background:var(--surface-2);font-size:var(--fs-sm);color:var(--ink-2)}
+.wf-pulse-bar.ok{border-color:var(--ok-line);background:var(--ok-soft)}
+.wf-pulse-bar.warn{border-color:var(--warn-line);background:var(--warn-soft)}
+.wf-pulse-bar.bad{border-color:var(--bad-line);background:var(--bad-soft)}
+.wf-dot{display:inline-block;width:8px;height:8px;border-radius:var(--radius-pill);background:var(--ok);flex:none}
+.wf-dot.wait{background:var(--accent)}
+.wf-dot.warn{background:var(--warn)}
+.wf-dot.bad{background:var(--bad)}
+.wf-drawer{margin-top:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--surface);font-size:var(--fs-sm)}
+.wf-drawer>summary{cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--ink-2);font-weight:500}
+.wf-inflight{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.wf-inflight-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:var(--radius-sm);border:1px solid var(--accent-line);background:var(--accent-soft);font-size:var(--fs-meta);color:var(--ink)}
+.wf-inflight-chip.warn{border-color:var(--warn-line);background:var(--warn-soft);color:var(--warn)}
+.wf-ev-list{display:flex;flex-direction:column;gap:4px;margin-top:8px;max-height:200px;overflow:auto}
+.wf-ev-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:var(--fs-meta);color:var(--ink-2);padding:3px 0;border-bottom:1px dashed var(--line)}
+.wf-ev-row:last-child{border-bottom:0}
+.wf-ev-row.ok{color:var(--ok)}
+.wf-ev-row.warn{color:var(--warn)}
+.wf-ev-row.error{color:var(--bad)}
 .ep-todo-bar{margin-top:10px;padding:10px 12px;border-radius:var(--radius-md);font-size:var(--fs-sm);line-height:1.6;display:flex;flex-direction:column;gap:6px}
 .ep-todo-bar.ok{background:var(--ok-soft);border:1px solid var(--ok-line);color:var(--ok)}
 .ep-todo-bar.warn{background:var(--warn-soft);border:1px solid var(--warn-line);color:var(--ink-2)}

@@ -92,6 +92,9 @@ class AsyncDbLogSink:
             project_id=rec.get("project_id"),
             episode_id=rec.get("episode_id"),
             shot_id=rec.get("shot_id"),
+            run_id=rec.get("run_id"),
+            stage_key=(str(rec.get("stage_key"))[:32] if rec.get("stage_key") else None),
+            item_id=rec.get("item_id"),
             call_date=str(rec.get("call_date") or _dt.datetime.utcnow().strftime("%Y-%m-%d"))[:10],
             started_at=rec.get("started_at") or _dt.datetime.utcnow(),
             ended_at=rec.get("ended_at") or _dt.datetime.utcnow(),
@@ -211,6 +214,7 @@ def make_db_log_sink(session_factory, db_url: Optional[str] = None) -> AsyncDbLo
 
 
 def _apply_filters(stmt, *, project_id=None, episode_id=None, shot_id=None,
+                   run_id=None, stage_key=None, item_id=None,
                    kind=None, vendor=None, model=None, action=None,
                    status=None, operation=None, date_from=None, date_to=None):
     M = jobs_db.ModelCallLog
@@ -220,6 +224,12 @@ def _apply_filters(stmt, *, project_id=None, episode_id=None, shot_id=None,
         stmt = stmt.where(M.episode_id == int(episode_id))
     if shot_id is not None:
         stmt = stmt.where(M.shot_id == int(shot_id))
+    if run_id is not None:
+        stmt = stmt.where(M.run_id == int(run_id))
+    if stage_key:
+        stmt = stmt.where(M.stage_key == str(stage_key).strip()[:32])
+    if item_id is not None:
+        stmt = stmt.where(M.item_id == int(item_id))
     if kind:
         stmt = stmt.where(M.kind == str(kind).strip())
     if vendor:
@@ -260,6 +270,9 @@ def _serialize_row(r: jobs_db.ModelCallLog, title_map: Dict[int, str]) -> Dict[s
         "project_title": title_map.get(r.project_id, "") if r.project_id is not None else "",
         "episode_id": r.episode_id,
         "shot_id": r.shot_id,
+        "run_id": r.run_id,
+        "stage_key": r.stage_key or "",
+        "item_id": r.item_id,
         "call_date": r.call_date,
         "started_at": _iso(r.started_at),
         "ended_at": _iso(r.ended_at),
@@ -293,6 +306,9 @@ def query_model_call_logs(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
+    item_id: Optional[int] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -304,12 +320,13 @@ def query_model_call_logs(
     limit: int = 50,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """分页查询模型调用日志明细（支持按项目/分集/镜头/日期/类型/模型/动作/状态过滤）。"""
+    """分页查询模型调用日志明细（支持按项目/分集/镜头/运行ID/阶段/日期/类型/模型/动作/状态过滤）。"""
     M = jobs_db.ModelCallLog
     lim = max(1, min(200, int(limit or 50)))
     off = max(0, int(offset or 0))
     filt = dict(
         project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+        run_id=run_id, stage_key=stage_key, item_id=item_id,
         kind=kind, vendor=vendor, model=model, action=action,
         status=status, operation=operation, date_from=date_from, date_to=date_to,
     )
@@ -340,6 +357,9 @@ def analyze_model_call_logs(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
+    item_id: Optional[int] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -353,6 +373,7 @@ def analyze_model_call_logs(
     M = jobs_db.ModelCallLog
     filt = dict(
         project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+        run_id=run_id, stage_key=stage_key, item_id=item_id,
         kind=kind, vendor=vendor, model=model, action=action,
         status=status, operation=operation, date_from=date_from, date_to=date_to,
     )
@@ -559,6 +580,9 @@ def export_model_call_logs_csv(
     project_id: Optional[int] = None,
     episode_id: Optional[int] = None,
     shot_id: Optional[int] = None,
+    run_id: Optional[int] = None,
+    stage_key: Optional[str] = None,
+    item_id: Optional[int] = None,
     kind: Optional[str] = None,
     vendor: Optional[str] = None,
     model: Optional[str] = None,
@@ -573,6 +597,7 @@ def export_model_call_logs_csv(
     M = jobs_db.ModelCallLog
     filt = dict(
         project_id=project_id, episode_id=episode_id, shot_id=shot_id,
+        run_id=run_id, stage_key=stage_key, item_id=item_id,
         kind=kind, vendor=vendor, model=model, action=action,
         status=status, operation=operation, date_from=date_from, date_to=date_to,
     )

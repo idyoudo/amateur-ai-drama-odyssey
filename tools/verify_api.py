@@ -928,8 +928,8 @@ r_prog0 = client.get("/api/dramas/%d/episodes/1/progress" % _empty_pid, headers=
 dp0 = r_prog0.json()
 check("未运行项目progress带run_pipeline触发器", r_prog0.status_code == 200
       and (dp0.get("next_action") or {}).get("trigger") == "run_pipeline")
-check("单集progress步骤按真实执行顺序(配音在视频前)且输出6态flow_state与export_ready",
-      [st.get("key") for st in (dp0.get("steps") or [])] == ["script", "storyboard", "keyframes", "voice", "video", "compose"]
+check("单集progress步骤按真实执行顺序(含显式资产锚定、配音在视频前)且输出6态flow_state与export_ready",
+      [st.get("key") for st in (dp0.get("steps") or [])] == ["script", "storyboard", "assets", "keyframes", "voice", "video", "compose"]
       and dp0.get("flow_state") == "idle"
       and dp0.get("export_ready") is False)
 client.put("/api/dramas/%d/quality-tier" % _empty_pid, headers=H, json={"quality_tier": "animatic_preview"})

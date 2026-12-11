@@ -46,10 +46,15 @@ def main():
     worker = Worker(queue, heartbeat_sec=hb_sec)
     poll_ms = float(os.environ.get("WORKER_POLL_MS", "1500"))
     cfg_ttl = float(os.environ.get("WORKER_CONFIG_TTL_SEC", "10"))
+    reconcile_sec = int(os.environ.get("WORKER_RECONCILE_SEC", "20"))
+    enable_reconciler = os.environ.get("WORKER_ENABLE_RECONCILER", "1").strip().lower() not in ("0", "false", "no")
     last_reclaim = 0
+    last_reconcile = 0
     cached_cfg = None
     cached_cfg_at = 0.0
-    print("worker started (poll %dms, lease %ds, hb %ds)" % (poll_ms, queue.lease_sec, hb_sec), flush=True)
+    print("worker started (poll %dms, lease %ds, hb %ds, reconcile %ds)" % (
+        poll_ms, queue.lease_sec, hb_sec, reconcile_sec if enable_reconciler else 0
+    ), flush=True)
     while True:
         now = int(time.time())
         if now - last_reclaim >= 30:
@@ -57,6 +62,18 @@ def main():
             if reclaimed:
                 print("reclaimed stale jobs=%s" % reclaimed, flush=True)
             last_reclaim = now
+        if enable_reconciler and reconcile_sec > 0 and (now - last_reconcile >= reconcile_sec):
+            try:
+                from apps.api.routers import shots as shots_router
+                from film.jobs import reconciler as video_reconciler
+                rec = video_reconciler.reconcile_inflight_videos(
+                    queue.session_factory, shots_router.refresh_shot_video, limit=8,
+                )
+                if rec.get("scanned"):
+                    print("reconciled videos=%s" % rec, flush=True)
+            except Exception as _rec_e:  # noqa: BLE001
+                print("reconcile warn=%s" % str(_rec_e)[:120], flush=True)
+            last_reconcile = now
         if cached_cfg is None or (time.time() - cached_cfg_at) >= cfg_ttl:
             cached_cfg = load_config(queue.session_factory)
             cached_cfg_at = time.time()
